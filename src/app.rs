@@ -3513,16 +3513,16 @@ fn filter_bar(ui: &mut egui::Ui, view: &mut ResponseView, recent: &mut Vec<Strin
             remember(recent, path);
         }
         if !recent.is_empty() {
-            ui.menu_button(t("Recent"), |ui| {
+            let button = icon_button(ui, icon::HISTORY, t("Recent"), None)
+                .on_hover_text(t("Filters used before"));
+            egui::Popup::menu(&button).show(|ui| {
                 for r in recent.iter() {
                     if ui.button(RichText::new(r).monospace()).clicked() {
                         view.filter = r.clone();
                         view.apply_filter();
                     }
                 }
-            })
-            .response
-            .on_hover_text(t("Filters used before"));
+            });
         }
         if !view.filter.is_empty()
             && icon_button(ui, icon::X, t("Show the whole body"), None)
@@ -5578,119 +5578,181 @@ impl App {
         let (mut show_runner, mut close_runner) = (false, false);
         let (mut show_capture, mut close_capture) = (false, false);
         let (mut show_folder, mut close_folder) = (None, None);
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, ed) in self.folders.iter().enumerate() {
-                    let unsaved = (ed.folder != ed.saved).then_some(ORANGE);
-                    let lit = folder && i == self.folder_at && !runner && !self.capture_shown;
-                    // As its page's heading, as the runner's chip is "Run: …".
-                    let name = match ed.dir.parent() == Some(&self.ws.collections()) {
-                        true => tf("Collection: {}", &[&ed.name]),
-                        false => tf("Folder: {}", &[&ed.name]),
-                    };
-                    if tab_label(ui, lit, name, unsaved).clicked() {
-                        show_folder = Some(i);
-                    }
-                    let x = icon_button(ui, icon::X, t("Close the folder settings"), None)
-                        .on_hover_text(t("Close the folder settings"));
-                    if x.clicked() {
-                        close_folder = Some(i);
-                    }
-                    ui.separator();
-                }
-                if self.capture_shown || self.capture.is_some() {
-                    if self.capture.as_ref().is_some_and(|c| c.server.is_some()) {
-                        dot(ui, GREEN);
-                    }
-                    show_capture = tab_label(ui, self.capture_shown, t("Capture"), None).clicked();
-                    close_capture = icon_button(ui, icon::X, t("Close the capture"), None)
-                        .on_hover_text(t("Stops capturing and drops what it captured"))
-                        .clicked();
-                    ui.separator();
-                }
-                if let Some(view) = &self.runner {
-                    if view.run.as_ref().is_some_and(RunState::running) {
-                        ui.spinner();
-                    }
-                    let text = tf("Run: {}", &[&view.title]);
-                    show_runner = tab_label(ui, runner, text, None).clicked();
-                    close_runner = icon_button(ui, icon::X, t("Close the runner"), None)
-                        .on_hover_text(t("Close the runner"))
-                        .clicked();
-                    ui.separator();
-                }
-                for (i, tab) in self.tabs.iter().enumerate() {
+        // No scroll bar under the tabs, as in Postman and the browsers: a bar there was a
+        // thick stripe through the title bar, and a mouse wheel didn't move it. The wheel
+        // scrolls the strip, the tab picked is brought into view, and a list at the end
+        // reaches every tab while they don't all fit.
+        let (overflow_id, seen_id) = (egui::Id::new("tabs-overflow"), egui::Id::new("tabs-seen"));
+        let overflow = ui.data(|d| d.get_temp(overflow_id)).unwrap_or(false);
+        let mut listed = None;
+        ui.horizontal(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let list_width = button_height(ui) + ui.spacing().item_spacing.x;
+            let room = ui.available_width() - if overflow { list_width } else { 0.0 };
+            let strip = egui::ScrollArea::horizontal()
+                .max_width(room)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, ed) in self.folders.iter().enumerate() {
+                            let unsaved = (ed.folder != ed.saved).then_some(ORANGE);
+                            let lit =
+                                folder && i == self.folder_at && !runner && !self.capture_shown;
+                            // As its page's heading, as the runner's chip is "Run: …".
+                            let name = match ed.dir.parent() == Some(&self.ws.collections()) {
+                                true => tf("Collection: {}", &[&ed.name]),
+                                false => tf("Folder: {}", &[&ed.name]),
+                            };
+                            if tab_label(ui, lit, name, unsaved).clicked() {
+                                show_folder = Some(i);
+                            }
+                            let x = tab_close(ui, t("Close the folder settings"))
+                                .on_hover_text(t("Close the folder settings"));
+                            if x.clicked() {
+                                close_folder = Some(i);
+                            }
+                            ui.separator();
+                        }
+                        if self.capture_shown || self.capture.is_some() {
+                            if self.capture.as_ref().is_some_and(|c| c.server.is_some()) {
+                                dot(ui, GREEN);
+                            }
+                            show_capture =
+                                tab_label(ui, self.capture_shown, t("Capture"), None).clicked();
+                            close_capture = tab_close(ui, t("Close the capture"))
+                                .on_hover_text(t("Stops capturing and drops what it captured"))
+                                .clicked();
+                            ui.separator();
+                        }
+                        if let Some(view) = &self.runner {
+                            if view.run.as_ref().is_some_and(RunState::running) {
+                                ui.spinner();
+                            }
+                            let text = tf("Run: {}", &[&view.title]);
+                            show_runner = tab_label(ui, runner, text, None).clicked();
+                            close_runner = tab_close(ui, t("Close the runner"))
+                                .on_hover_text(t("Close the runner"))
+                                .clicked();
+                            ui.separator();
+                        }
+                        for (i, tab) in self.tabs.iter().enumerate() {
+                            let is_active = active.as_ref() == Some(&tab.path);
+                            let open = match &tab.parked {
+                                _ if is_active => self.open.as_ref(),
+                                Some(p) => Some(&p.open),
+                                None => None,
+                            };
+                            // The whole tab lit, method and × too: the name alone read as one more
+                            // button in the strip. Painted under it once its size is known.
+                            let under = ui.painter().add(egui::Shape::Noop);
+                            let mut whole = egui::Rect::NOTHING;
+                            if let Some(o) = open {
+                                let m = &o.draft.method;
+                                whole = method_badge(ui, m, 0).rect;
+                            }
+                            let mut text = RichText::new(self.name_of(&tab.path));
+                            if tab.preview {
+                                text = text.italics();
+                            }
+                            let unsaved = open.is_some_and(Open::dirty).then_some(ORANGE);
+                            let label = tab_label(ui, is_active, text, unsaved)
+                                .on_hover_text(self.ws.display_name(&tab.path));
+                            if label.clicked() {
+                                show = Some(tab.path.clone());
+                            }
+                            label.context_menu(|ui| {
+                                let ctx = ui.ctx().clone();
+                                let shortcut = |s| shortcut_label(&ctx, s);
+                                let item =
+                                    menu_item(ui, Some(icon::COPY_PLUS), t("Duplicate request"))
+                                        .shortcut_text(shortcut(&DUPLICATE));
+                                if ui.add(item).clicked() {
+                                    menu = Some((i, Menu::Duplicate));
+                                }
+                                ui.separator();
+                                let item = menu_item(ui, Some(icon::X), t("Close tab"))
+                                    .shortcut_text(shortcut(&CLOSE_TAB));
+                                if ui.add(item).clicked() {
+                                    close = Some(tab.path.clone());
+                                }
+                                for (label, action) in [
+                                    (t("Close other tabs"), Menu::Others),
+                                    (t("Close tabs to the right"), Menu::Right),
+                                    (t("Close all tabs"), Menu::All),
+                                ] {
+                                    // One × says closing for the group; the words say which.
+                                    if ui.add(menu_item(ui, None, label)).clicked() {
+                                        menu = Some((i, action));
+                                    }
+                                }
+                                ui.separator();
+                                let item = menu_item(ui, Some(icon::UNDO), t("Reopen closed tab"))
+                                    .shortcut_text(shortcut(&REOPEN_TAB));
+                                if ui.add_enabled(!self.closed.is_empty(), item).clicked() {
+                                    menu = Some((i, Menu::Reopen));
+                                }
+                            });
+                            let key = shortcut_label(ui.ctx(), &CLOSE_TAB);
+                            let x = tab_close(ui, t("Close tab"))
+                                .on_hover_text(tf("Close ({})", &[&key]));
+                            if x.clicked() || label.middle_clicked() {
+                                close = Some(tab.path.clone());
+                            }
+                            if is_active {
+                                let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
+                                let rect = whole.union(label.rect).union(x.rect).expand(2.0);
+                                let shape = egui::Shape::rect_filled(rect, 4.0, fill);
+                                ui.painter().set(under, shape);
+                                // Once per tab picked, so the wheel can still move away from it.
+                                let seen = ui.data(|d| d.get_temp::<PathBuf>(seen_id));
+                                if seen.as_ref() != Some(&tab.path) {
+                                    ui.scroll_to_rect(rect, None);
+                                    ui.data_mut(|d| d.insert_temp(seen_id, tab.path.clone()));
+                                }
+                            }
+                            ui.separator();
+                        }
+                    });
+                });
+            let wider = strip.content_size.x > strip.inner_rect.width() + 0.5;
+            if wider != overflow {
+                ui.data_mut(|d| d.insert_temp(overflow_id, wider));
+                ui.ctx().request_repaint();
+            }
+            if !overflow {
+                return;
+            }
+            let button = icon_button(ui, icon::CHEVRON_DOWN, t("Open tabs"), None)
+                .on_hover_text(t("Open tabs"));
+            egui::Popup::menu(&button).show(|ui| {
+                for tab in &self.tabs {
                     let is_active = active.as_ref() == Some(&tab.path);
                     let open = match &tab.parked {
                         _ if is_active => self.open.as_ref(),
                         Some(p) => Some(&p.open),
                         None => None,
                     };
-                    // The whole tab lit, method and × too: the name alone read as one more
-                    // button in the strip. Painted under it once its size is known.
-                    let under = ui.painter().add(egui::Shape::Noop);
-                    let mut whole = egui::Rect::NOTHING;
-                    if let Some(o) = open {
-                        let m = &o.draft.method;
-                        whole = method_badge(ui, m, 0).rect;
-                    }
-                    let mut text = RichText::new(self.name_of(&tab.path));
-                    if tab.preview {
-                        text = text.italics();
-                    }
-                    let unsaved = open.is_some_and(Open::dirty).then_some(ORANGE);
-                    let label = tab_label(ui, is_active, text, unsaved)
-                        .on_hover_text(self.ws.display_name(&tab.path));
-                    if label.clicked() {
-                        show = Some(tab.path.clone());
-                    }
-                    label.context_menu(|ui| {
-                        let ctx = ui.ctx().clone();
-                        let shortcut = |s| shortcut_label(&ctx, s);
-                        let item = menu_item(ui, Some(icon::COPY_PLUS), t("Duplicate request"))
-                            .shortcut_text(shortcut(&DUPLICATE));
-                        if ui.add(item).clicked() {
-                            menu = Some((i, Menu::Duplicate));
+                    let picked = ui.horizontal(|ui| {
+                        // The method's column, so the names line up as in the sidebar.
+                        let m = open.map_or("", |o| o.draft.method.as_str());
+                        method_badge(ui, m, 4);
+                        let clicked = selectable_label(ui, is_active, self.name_of(&tab.path));
+                        if open.is_some_and(Open::dirty) {
+                            dot(ui, ORANGE);
                         }
-                        ui.separator();
-                        let item = menu_item(ui, Some(icon::X), t("Close tab"))
-                            .shortcut_text(shortcut(&CLOSE_TAB));
-                        if ui.add(item).clicked() {
-                            close = Some(tab.path.clone());
-                        }
-                        for (label, action) in [
-                            (t("Close other tabs"), Menu::Others),
-                            (t("Close tabs to the right"), Menu::Right),
-                            (t("Close all tabs"), Menu::All),
-                        ] {
-                            // One × says closing for the group; the words say which.
-                            if ui.add(menu_item(ui, None, label)).clicked() {
-                                menu = Some((i, action));
-                            }
-                        }
-                        ui.separator();
-                        let item = menu_item(ui, Some(icon::UNDO), t("Reopen closed tab"))
-                            .shortcut_text(shortcut(&REOPEN_TAB));
-                        if ui.add_enabled(!self.closed.is_empty(), item).clicked() {
-                            menu = Some((i, Menu::Reopen));
-                        }
+                        clicked.clicked()
                     });
-                    let key = shortcut_label(ui.ctx(), &CLOSE_TAB);
-                    let x = icon_button(ui, icon::X, t("Close tab"), None)
-                        .on_hover_text(tf("Close ({})", &[&key]));
-                    if x.clicked() || label.middle_clicked() {
-                        close = Some(tab.path.clone());
+                    if picked.inner {
+                        listed = Some(tab.path.clone());
                     }
-                    if is_active {
-                        let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
-                        let rect = whole.union(label.rect).union(x.rect).expand(2.0);
-                        let shape = egui::Shape::rect_filled(rect, 4.0, fill);
-                        ui.painter().set(under, shape);
-                    }
-                    ui.separator();
                 }
             });
         });
+        if let Some(path) = listed {
+            // Brought into view even when it's the one already picked.
+            ui.data_mut(|d| d.remove::<PathBuf>(seen_id));
+            show = Some(path);
+        }
         if let Some((i, action)) = menu {
             let paths = self.tabs.iter().map(|t| t.path.clone());
             let paths: Vec<PathBuf> = match action {
@@ -10559,7 +10621,12 @@ fn kv_table(
             } else {
                 t("Bulk Edit")
             };
-            if ui.small_button(label).clicked() {
+            // A toggle, lit while the text is shown, as hoppscotch's pencil.
+            let on = Some(bulk.is_some());
+            if icon_button(ui, icon::BULK, label, on)
+                .on_hover_text(label)
+                .clicked()
+            {
                 bulk = match bulk {
                     Some(_) => None,
                     None => Some(to_bulk(rows)),
@@ -10825,7 +10892,7 @@ fn json_editor(ui: &mut egui::Ui, text: &mut String, vars: &HashMap<String, Stri
         {
             *text = pretty;
         }
-        if ui.small_button(t("Minify")).clicked()
+        if minify(ui).clicked()
             && let Some(one) = http::minify_json(text)
         {
             *text = one;
@@ -11370,11 +11437,11 @@ fn graphql_editor(
             if ex.loading {
                 icon_label(ui, icon::HOURGLASS, None);
             } else {
-                let button = if ex.schema.is_some() {
-                    icon_button(ui, icon::REFRESH, t("Refresh"), None)
-                } else {
-                    ui.small_button(t("Fetch schema"))
+                let name = match ex.schema.is_some() {
+                    true => t("Refresh"),
+                    false => t("Fetch schema"),
                 };
+                let button = icon_button(ui, icon::REFRESH, name, None).on_hover_text(name);
                 fetch = button
                     .on_hover_text(t("Introspect using this request's URL, headers and auth"))
                     .clicked();
@@ -13891,7 +13958,8 @@ fn scripts_editor(
         if empty && ui.button(t("Insert template")).on_hover_text(template).clicked() {
             insert = Some(format!("{template}\n"));
         }
-        ui.menu_button(t("Snippets"), |ui| {
+        let button = icon_button(ui, icon::BRACES, t("Snippets"), None).on_hover_text(t("Snippets"));
+        egui::Popup::menu(&button).show(|ui| {
             for (name, code) in snippets {
                 if ui.button(t(name)).clicked() {
                     insert = Some((*code).to_owned());
@@ -14014,6 +14082,10 @@ fn beautify(ui: &mut egui::Ui) -> egui::Response {
     icon_button(ui, icon::WAND, t("Beautify"), None).on_hover_text(t("Beautify"))
 }
 
+fn minify(ui: &mut egui::Ui) -> egui::Response {
+    icon_button(ui, icon::MINIFY, t("Minify"), None).on_hover_text(t("Minify"))
+}
+
 fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
         .fill(Color32::from_rgb(40, 110, 200))
@@ -14111,9 +14183,12 @@ fn grpc_bar(
                             selectable_value(ui, &mut req.rpc, m.name.clone(), label);
                         }
                     });
-                if ui
-                    .add_enabled(!req.rpc.is_empty(), egui::Button::new(t("Fill body")))
-                    .on_hover_text(t("Replace the body with a request message, each field a random value of its type"))
+                let fill = ui.add_enabled_ui(!req.rpc.is_empty(), |ui| {
+                    icon_button(ui, icon::DICE, t("Fill body"), None)
+                });
+                let hint = t("Replace the body with a request message, each field a random value of its type");
+                if (fill.inner)
+                    .on_hover_text(format!("{}\n{hint}", t("Fill body")))
                     .clicked()
                 {
                     match crate::grpc::template(source, &req.rpc) {
@@ -15687,7 +15762,7 @@ fn composer(ui: &mut egui::Ui, c: &mut Compose, draft: &mut Request, can_send: b
             {
                 c.text = pretty;
             }
-            if ui.small_button(t("Minify")).clicked()
+            if minify(ui).clicked()
                 && let Some(one) = http::minify_json(&c.text)
             {
                 c.text = one;
@@ -16946,6 +17021,29 @@ pub(crate) fn icon_button(
         icon.paint(ui, r.rect, icon_size(ui), v.text_color());
     }
     r
+}
+
+/// A tab's ×: the icon alone, its square drawn only under the pointer. A framed square
+/// on every tab made the strip a row of grey boxes, heavier than the names.
+fn tab_close(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let side = button_height(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let v = ui.style().interact(&r);
+        let pointed = r.hovered() || r.is_pointer_button_down_on() || r.has_focus();
+        if pointed {
+            let back = rect.shrink(2.0);
+            ui.painter()
+                .rect_filled(back, v.corner_radius, v.weak_bg_fill);
+        }
+        let color = match pointed {
+            true => v.text_color(),
+            false => ui.visuals().weak_text_color(),
+        };
+        // Smaller than a toolbar's icons: it's beside a name, not a button of its own.
+        icon::X.paint(ui, rect, (icon_size(ui) * 0.8).round(), color);
+    }
+    named(r, label, None)
 }
 
 /// A find row's Aa, W and .* toggles; true when one was clicked.
@@ -18280,6 +18378,76 @@ mod ui_tests {
             let button = h.get_by_label(label).rect();
             assert!(button.right() <= right, "{label} {button:?} past {right}");
         }
+    }
+
+    /// Tabs that don't fit have no scroll bar under them, a stripe through the title bar,
+    /// but stay in reach: the one picked is brought into view, a mouse wheel's (vertical)
+    /// turn moves the strip, and the list at its end opens any of them.
+    #[test]
+    fn tabs_that_dont_fit_stay_in_reach_without_a_scroll_bar() {
+        let ws = workspace("tabstrip");
+        let dir = ws.collections();
+        let names: Vec<String> = (0..12)
+            .map(|i| format!("a request with a long name {i:02}"))
+            .collect();
+        let paths: Vec<PathBuf> = (names.iter())
+            .map(|n| ws.create_request(&dir, n).unwrap())
+            .collect();
+        let mut h = harness(ws);
+        h.run();
+        assert!(
+            h.query_by_label("Open tabs").is_none(),
+            "nothing to list yet"
+        );
+        for p in &paths {
+            h.state_mut().activate(p.clone(), true);
+            h.run();
+        }
+        h.run();
+        let left = egui::PanelState::load(&h.ctx, egui::Id::new("sidebar"))
+            .unwrap()
+            .outer_rect
+            .right();
+        let right = h.get_by_label("Open tabs").rect().left();
+        // The tree's label comes first, then the tab's.
+        let tab =
+            |h: &Harness<'_, App>, i: usize| h.get_all_by_label(&names[i]).nth(1).unwrap().rect();
+        let shown = |h: &Harness<'_, App>, i: usize| {
+            let r = tab(h, i);
+            r.left() >= left - 1.0 && r.right() <= right + 1.0
+        };
+        shot(&mut h, "43-tab-strip");
+        assert!(
+            shown(&h, 11),
+            "the last opened: {:?} in {left}..{right}",
+            tab(&h, 11)
+        );
+        assert!(!shown(&h, 0), "the first is scrolled out");
+
+        h.hover_at(tab(&h, 11).center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        // Scrolling is animated.
+        for _ in 0..60 {
+            h.step();
+        }
+        assert!(shown(&h, 0), "wheeled to the start: {:?}", tab(&h, 0));
+        assert!(!shown(&h, 11));
+
+        h.get_by_label("Open tabs").click();
+        h.run();
+        // The list's row comes after the tree's and the tab's.
+        h.get_all_by_label(&names[5]).last().unwrap().click();
+        for _ in 0..60 {
+            h.step();
+        }
+        assert_eq!(h.state().open.as_ref().unwrap().path, paths[5]);
+        assert!(shown(&h, 5), "picked from the list: {:?}", tab(&h, 5));
+        assert!(h.query_by_label("Open tabs").is_some());
     }
 
     #[test]

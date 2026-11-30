@@ -983,6 +983,7 @@ const ZH_TW: &[(&str, &str)] = &[
     ),
     ("Open in browser", "在瀏覽器開啟"),
     ("Open in new tab", "在新分頁開啟"),
+    ("Open tabs", "已開啟的分頁"),
     ("optional", "選填"),
     (
         "Optional CSV (with header row) or JSON array; one iteration per row",
