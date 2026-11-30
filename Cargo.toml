@@ -1,6 +1,6 @@
 [package]
 name = "apitool"
-version = "0.163.6"
+version = "0.163.7"
 edition = "2024"
 
 [dependencies]
