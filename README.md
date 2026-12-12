@@ -12,7 +12,21 @@ machines such as Citrix VDI. No installer: unzip and run.
 
 ## Install
 
-Download the archive for your system from
+With Homebrew (macOS, Linux) or Scoop (Windows):
+
+```sh
+brew install linzeyan/tools/apitool
+```
+
+```powershell
+scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/apitool
+```
+
+apitool updates itself in place, which bypasses the package manager: set Settings > Updates
+to "never" and upgrade with `brew upgrade apitool` or `scoop update apitool`.
+
+Or download the archive for your system from
 [Releases](https://github.com/linzeyan/testing/releases/latest), unpack it anywhere and run
 `apitool`.
 

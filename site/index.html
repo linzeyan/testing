@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>apitool：輕巧、免安裝的 Postman 風格 API 用戶端</title>
+<meta name="description" content="以 Rust 與 egui 打造的輕巧 API 用戶端，解壓縮就能執行。支援 REST、GraphQL、WebSocket、SSE、Socket.IO、MQTT、NATS、gRPC，相容 Postman，適合記憶體吃緊的環境。">
+<meta name="theme-color" content="#1f5cc4">
+<meta property="og:type" content="website">
+<meta property="og:title" content="apitool：輕巧、免安裝的 Postman 風格 API 用戶端">
+<meta property="og:description" content="解壓縮就能執行。REST、GraphQL、WebSocket、SSE、Socket.IO、MQTT、NATS、gRPC，相容 Postman，集合以純文字 TOML 儲存。">
+<meta property="og:url" content="https://linzeyan.github.io/testing/">
+<meta property="og:image" content="https://linzeyan.github.io/testing/icon-256.png">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-256.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="icon.svg" alt="" width="32" height="32">apitool</a>
+    <nav class="links" aria-label="頁面導覽">
+      <a href="#protocols">協定</a>
+      <a href="#features">功能</a>
+      <a href="#cli">CLI 與 MCP</a>
+      <a class="keep" href="#install">下載</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+<div class="wrap hero">
+  <div>
+    <p class="eyebrow">API CLIENT · RUST + EGUI</p>
+    <h1>解壓縮，就能送出<span class="tt"> request</span></h1>
+    <p class="lede">apitool 是 Postman 風格的 API 用戶端，專為 Citrix VDI 這類記憶體吃緊的環境設計。不用安裝程式，下載、解壓縮、執行。</p>
+    <div class="cta">
+      <a class="btn primary" href="#install">下載 apitool</a>
+      <a class="btn ghost" href="https://github.com/linzeyan/testing">GitHub</a>
+      <span class="ver">最新版 v0.163.7</span>
+    </div>
+  </div>
+
+  <div class="console" role="img" aria-label="apitool 的請求與回應示意：GET 請求回應 200，並通過一條斷言">
+    <div class="bar">
+      <span class="method">GET</span>
+      <span class="url"><span class="var">{{baseUrl}}</span>/users/<span class="var">:id</span></span>
+    </div>
+    <div class="body">
+      <div class="status"><span><b>200 OK</b></span><span>DNS · TCP · TLS · TTFB</span></div>
+<pre><span class="c">{</span>
+  <span class="k">"id"</span>: <span class="n">7</span>,
+  <span class="k">"name"</span>: <span class="s">"Ada"</span>
+<span class="c">}</span></pre>
+      <div class="tests"><b>PASS</b> res.status eq 200</div>
+    </div>
+  </div>
+</div>
+
+<section id="protocols" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>一個視窗，八種協定</h2>
+      <p>從一般的 HTTP 到串流與訊息佇列，都用同一套介面收發。</p>
+    </div>
+    <ul class="proto">
+      <li>HTTP</li>
+      <li>GraphQL<small>含 subscription</small></li>
+      <li>WebSocket</li>
+      <li>SSE</li>
+      <li>Socket.IO<small>2、3、4</small></li>
+      <li>MQTT<small>3.1.1、5</small></li>
+      <li>NATS<small>含 JetStream</small></li>
+      <li>gRPC<small>可用 reflection</small></li>
+    </ul>
+    <p class="note">gRPC 的方法來自執行時載入的 <code>.proto</code>，沒設定時改用伺服器 reflection。WebSocket、SSE、Socket.IO、MQTT 的訊息記錄可依收發方向與文字篩選，每則訊息都顯示毫秒級的時間。</p>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>為輕量與可版控而做</h2>
+      <p>不是把 Postman 縮小，而是把會吃記憶體的地方一個一個拿掉。</p>
+    </div>
+    <div class="grid three">
+      <article class="card">
+        <span class="tag">GUI · CLI · MCP</span>
+        <h3>三種用法</h3>
+        <p><code>apitool</code> 視窗、給 CI 用的 <code>apitool-cli</code>，以及給 LLM 用戶端的 MCP 伺服器。</p>
+      </article>
+      <article class="card">
+        <span class="tag">COMPATIBILITY</span>
+        <h3>相容 Postman</h3>
+        <p>匯入 Postman、OpenAPI、Insomnia 與 HAR，也能執行 <code>pm.*</code> 指令碼與 chai 測試。</p>
+      </article>
+      <article class="card">
+        <span class="tag">MEMORY</span>
+        <h3>省記憶體</h3>
+        <p>大型內容會截斷或直接串流寫入磁碟；負載測試讀完回應就丟掉內容，使用者再多也不吃 RAM。</p>
+      </article>
+      <article class="card">
+        <span class="tag">GIT</span>
+        <h3>適合 git</h3>
+        <p>集合、環境與全域變數以純文字 TOML 儲存，可選擇透過 GitHub 或 GitLab 儲存庫在兩台機器間同步。</p>
+      </article>
+      <article class="card">
+        <span class="tag">RUNNER</span>
+        <h3>集合執行器與模擬伺服器</h3>
+        <p>用 CSV 或 JSON 資料批次執行，輸出 JUnit XML；也能用已存的範例回應啟動模擬伺服器。</p>
+      </article>
+      <article class="card">
+        <span class="tag">CAPTURE</span>
+        <h3>流量擷取</h3>
+        <p>像 Proxyman 或 Charles 一樣擷取 HTTP 與 SOCKS 流量，可解密 HTTPS、套用 Map Local 等規則，並匯出 HAR。</p>
+      </article>
+    </div>
+    <p class="note">介面支援英文與正體中文（設定 &gt; 一般）。程式會每天檢查一次新版本，並提供原地更新，頻率可在「設定 &gt; 更新」調整。</p>
+  </div>
+</section>
+
+<section id="import" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>匯入與匯出</h2>
+      <p>從匯入圖示、<code>Ctrl+O</code> 貼上內容、輸入路徑，或直接拖放檔案。curl 指令貼進網址列即可匯入。</p>
+    </div>
+    <div class="tablewrap formats">
+      <table>
+        <thead><tr><th>格式</th><th>匯入內容</th></tr></thead>
+        <tbody>
+          <tr><td>Postman v2.1 / v3</td><td>集合、環境與全域變數；v3 含整個工作區資料夾</td></tr>
+          <tr><td>OpenAPI 3 / Swagger 2</td><td>JSON 或 YAML；一個操作一個請求，一個標籤一個資料夾</td></tr>
+          <tr><td>Insomnia v4 / v5</td><td>資料夾、認證、指令碼與環境</td></tr>
+          <tr><td>HAR</td><td>每個主機一個資料夾，回應存成範例</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">匯出支援 Postman v2.1、Insomnia v4、OpenAPI 3.1、Markdown、HAR 1.2 與 cURL；「Code」可把請求轉成 curl、Python、fetch、Go、Rust 等十六種寫法。</p>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>下載</h2>
+      <p>用 Homebrew（macOS、Linux）或 Scoop（Windows）：</p>
+<pre class="block">brew install linzeyan/tools/apitool</pre>
+<pre class="block">scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/apitool</pre>
+      <p>apitool 會自己原地更新，這會繞過套件管理工具：請把「設定 &gt; 更新」設成「從不」，改用 <code>brew upgrade apitool</code> 或 <code>scoop update apitool</code> 升級。</p>
+      <p>或從 <a href="https://github.com/linzeyan/testing/releases/latest">Releases</a> 下載對應系統的壓縮檔，解壓到任何位置後執行 <code>apitool</code>。最新版為 <a href="https://github.com/linzeyan/testing/releases/tag/v0.163.7">v0.163.7</a>。</p>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>系統</th><th>壓縮檔</th></tr></thead>
+        <tbody>
+          <tr><td>Windows x64</td><td><code>apitool-v&lt;version&gt;-x86_64-pc-windows-msvc.zip</code></td></tr>
+          <tr><td>macOS（Apple 晶片）</td><td><code>apitool-v&lt;version&gt;-aarch64-apple-darwin.tar.gz</code></td></tr>
+          <tr><td>macOS（Intel）</td><td><code>apitool-v&lt;version&gt;-x86_64-apple-darwin.tar.gz</code></td></tr>
+          <tr><td>Linux x64</td><td><code>apitool-v&lt;version&gt;-x86_64-unknown-linux-gnu.tar.gz</code></td></tr>
+          <tr><td>Linux arm64</td><td><code>apitool-v&lt;version&gt;-aarch64-unknown-linux-gnu.tar.gz</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">每個壓縮檔都包含 <code>apitool</code>（GUI）與 <code>apitool-cli</code>（執行器、文件、模擬伺服器與 MCP 伺服器）。</p>
+    <div class="stack" style="margin-top:28px">
+      <p>以 stable Rust 從原始碼建置：</p>
+<pre class="block">cargo build --release --locked   <span class="c"># target/release/apitool and apitool-cli</span></pre>
+    </div>
+  </div>
+</section>
+
+<section id="cli" class="alt">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2>CLI 與 MCP</h2>
+      <p>同一份工作區，視窗能開，CI 與 LLM 用戶端也能用。</p>
+    </div>
+    <div class="two">
+<pre class="block">apitool-cli &lt;folder|request&gt; [options]
+apitool-cli docs [folder] [-o api.md]
+apitool-cli mock [folder] [--port 3000]
+apitool-cli mcp [--window]</pre>
+<pre class="block">{ "mcpServers": { "apitool": {
+    "command": "C:\\tools\\apitool\\apitool-cli.exe",
+    "args": ["mcp", "--workspace",
+             "C:\\tools\\apitool\\workspace"] } } }</pre>
+    </div>
+    <p class="note">結束碼：<code>0</code> 全部通過，<code>1</code> 有失敗，<code>2</code> 無法執行。「設定 &gt; MCP」提供可複製的 Claude Code、Claude Desktop 與 Cursor 設定。</p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>apitool v0.163.7</span>
+    <nav aria-label="頁尾連結">
+      <a href="https://github.com/linzeyan/testing">GitHub</a>
+      <a href="https://github.com/linzeyan/testing/releases/latest">Releases</a>
+      <a href="https://github.com/linzeyan/testing/blob/main/README.md">README (English)</a>
+      <a href="https://github.com/linzeyan/testing/blob/main/README.zh-TW.md">README（正體中文）</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

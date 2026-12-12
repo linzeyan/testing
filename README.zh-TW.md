@@ -12,7 +12,21 @@
 
 ## 安裝
 
-從 [Releases](https://github.com/linzeyan/testing/releases/latest) 下載對應系統的壓縮檔，解壓到
+用 Homebrew（macOS、Linux）或 Scoop（Windows）：
+
+```sh
+brew install linzeyan/tools/apitool
+```
+
+```powershell
+scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/apitool
+```
+
+apitool 會自己原地更新，這會繞過套件管理工具：請把「設定 > 更新」設成「從不」，改用
+`brew upgrade apitool` 或 `scoop update apitool` 升級。
+
+或從 [Releases](https://github.com/linzeyan/testing/releases/latest) 下載對應系統的壓縮檔，解壓到
 任何位置後執行 `apitool`。
 
 | 系統 | 壓縮檔 |
