@@ -28,6 +28,7 @@ use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
     streams, to_bulk, var_lines,
 };
+use crate::workbench::forms::{self, SettingMark, SettingRows};
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
     LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, remember,
@@ -2306,10 +2307,8 @@ impl App {
             .rev()
             .collect();
         let mut folder_clicked: Option<PathBuf> = None;
-        // An environment's (`Some(None)`: the globals') settings asked for.
-        let mut env_clicked: Option<Option<String>> = None;
-        // Opened on its Auth tab: asked for from an inherited auth.
-        let mut folder_auth = false;
+        // Where the inherited auth is set asked for.
+        let mut auth_source = false;
         let mut rename = false;
         // Before `streaming`: whether a gRPC method streams comes from its proto.
         let grpc_source = (open.draft.method == "GRPC").then(|| {
@@ -2772,32 +2771,11 @@ impl App {
                     ReqTab::Auth => {
                         let d = &mut open.draft;
                         let inherited = d.inherited.auth.as_ref();
-                        if auth_editor(ui, &mut d.auth, &all_vars, inherited, &d.method, "")
-                            && let Some((from, _)) = inherited
-                        {
-                            match from {
-                                Source::Folder(name) => {
-                                    folder_clicked = (open.path.ancestors())
-                                        .find(|dir| store::folder_name(&root, dir) == *name)
-                                        .map(Path::to_path_buf);
-                                }
-                                Source::Environment(name) => env_clicked = Some(Some(name.clone())),
-                                Source::Globals => env_clicked = Some(None),
-                            }
-                            folder_auth = true;
-                        }
+                        auth_source =
+                            auth_editor(ui, &mut d.auth, &all_vars, inherited, &d.method, "");
                     }
                     ReqTab::Scripts => {
-                        let json_response = match self.wb.response.as_ref().map(|s| &s.result) {
-                            Some(Ok(view))
-                                if (view.head.headers.iter()).any(|(k, v)| {
-                                    k.eq_ignore_ascii_case("content-type") && v.contains("json")
-                                }) =>
-                            {
-                                Some(view.raw())
-                            }
-                            _ => None,
-                        };
+                        let json_response = self.wb.response.as_ref().and_then(|s| s.json_body());
                         scripts_editor(
                             ui,
                             &mut self.wb.script_tab,
@@ -2820,13 +2798,20 @@ impl App {
                         ui.weak(t(ASSERTS_HINT));
                     }
                     ReqTab::Settings => {
-                        let (d, timeout) = (&mut open.draft, self.wb.network.timeout_secs);
+                        let d = &mut open.draft;
+                        let at = (self.wb.network.timeout_secs, d.settings_unchanged());
                         let (s, above) = (&mut d.settings, &d.inherited);
-                        match d.method.as_str() {
-                            "MQTT" => mqtt_settings(ui, &mut d.mqtt, s, above, timeout),
-                            "NATS" => nats_settings(ui, &mut d.nats, s, above, timeout),
-                            "SOCKETIO" => socketio_settings(ui, &mut d.socketio, s, above, timeout),
-                            method => settings_editor(ui, s, above, method, timeout),
+                        let reset = match d.method.as_str() {
+                            "MQTT" => mqtt_settings(ui, &mut d.mqtt, s, above, at),
+                            "NATS" => nats_settings(ui, &mut d.nats, s, above, at),
+                            "SOCKETIO" => socketio_settings(ui, &mut d.socketio, s, above, at),
+                            method => {
+                                settings_editor(ui, s, above, method, at.0);
+                                false
+                            }
+                        };
+                        if reset {
+                            d.reset_settings();
                         }
                     }
                     ReqTab::Topics => {
@@ -3123,19 +3108,9 @@ impl App {
         if let Some(dir) = folder_clicked {
             self.wb.reveal = Some(dir.clone());
             self.wb.open_folder_editor(dir.clone());
-            if folder_auth
-                && let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at)
-                && ed.dir == dir
-            {
-                ed.tab = FolderTab::Auth;
-            }
         }
-        if let Some(env) = env_clicked {
-            self.open_env_editor(env, &[]);
-            if folder_auth && let Some(ed) = &mut self.wb.env_editor {
-                // Not the Variables tab's blank row: it isn't drawn on this one.
-                (ed.tab, self.focus_request) = (FolderTab::Auth, None);
-            }
+        if auth_source {
+            self.wb.open_auth_source();
         }
         if rename && let Some(open) = &self.wb.open {
             let path = open.path.clone();
@@ -7270,96 +7245,15 @@ fn auth_editor(
     method: &str,
     salt: &str,
 ) -> bool {
-    let (user, pass) = (String::new, String::new);
-    let kinds = [
-        (t("Inherit from parent"), Auth::Inherit),
-        (t("No auth"), Auth::None),
-        (t("Bearer token"), Auth::Bearer { token: user() }),
-        (
-            t("Basic auth"),
-            Auth::Basic {
-                username: user(),
-                password: pass(),
-            },
-        ),
-        (
-            t("Digest auth"),
-            Auth::Digest {
-                username: user(),
-                password: pass(),
-            },
-        ),
-        (t("OAuth 2.0"), Auth::OAuth2(model::OAuth2::default())),
-        (
-            t("API key"),
-            Auth::ApiKey {
-                key: user(),
-                value: pass(),
-                in_query: false,
-            },
-        ),
-        (t("AWS Signature"), Auth::AwsV4(model::AwsV4::default())),
-        (
-            t("OAuth 1.0"),
-            Auth::OAuth1(model::OAuth1 {
-                signature_method: "HMAC-SHA1".into(),
-                consumer_key: user(),
-                consumer_secret: pass(),
-                ..Default::default()
-            }),
-        ),
-        (
-            t("JWT Bearer"),
-            Auth::Jwt(model::Jwt {
-                algorithm: "HS256".into(),
-                secret: pass(),
-                payload: model::JWT_CLAIMS.into(),
-                ..Default::default()
-            }),
-        ),
-        (
-            t("Hawk"),
-            Auth::Hawk(model::Hawk {
-                algorithm: "sha256".into(),
-                ..Default::default()
-            }),
-        ),
-        (
-            t("Akamai EdgeGrid"),
-            Auth::EdgeGrid(model::EdgeGrid::default()),
-        ),
-        (t("NTLM"), Auth::Ntlm(model::Ntlm::default())),
-    ];
-    let label_of = |a: &Auth| {
-        let d = std::mem::discriminant(a);
-        kinds
-            .iter()
-            .find(|(_, k)| std::mem::discriminant(k) == d)
-            .map_or("", |(l, _)| *l)
-    };
-    // MQTT signs in with a username and password and nothing else; Digest and NTLM
-    // answer an HTTP challenge, which a stream or a gRPC call never gets to see.
-    let offered = |kind: &Auth| match method {
-        "MQTT" => matches!(kind, Auth::Inherit | Auth::None | Auth::Basic { .. }),
-        // A token too; a credentials file or an NKey is in its Settings.
-        "NATS" => matches!(
-            kind,
-            Auth::Inherit | Auth::None | Auth::Basic { .. } | Auth::Bearer { .. }
-        ),
-        m if model::is_streaming(m) || m == "GRPC" => {
-            !matches!(kind, Auth::Digest { .. } | Auth::Ntlm(_))
-        }
-        _ => true,
-    };
-    let current = std::mem::discriminant(&*auth);
     combo("auth")
         .width(160.0)
-        .selected_text(label_of(auth))
+        .selected_text(forms::auth_label(auth))
         .show_ui(ui, |ui| {
-            for (label, kind) in kinds.iter().filter(|(_, k)| offered(k)) {
-                let same = std::mem::discriminant(kind) == current;
-                if selectable_label(ui, same, *label).clicked() && !same {
-                    *auth = kind.clone();
+            let kinds = forms::auth_kinds().into_iter();
+            for (label, kind) in kinds.filter(|(_, k)| forms::auth_offered(method, k)) {
+                let same = forms::same_kind(&kind, auth);
+                if selectable_label(ui, same, label).clicked() && !same {
+                    *auth = kind;
                 }
             }
         });
@@ -7692,141 +7586,41 @@ fn auth_editor(
                 }
             }
         });
-    if let Auth::OAuth2(o) = &*auth {
-        // Looked up as Send stores it: keyed by the resolved grant parameters.
-        let mut missing = Vec::new();
-        let mut r = |s: &str| model::resolve(s, vars, &mut missing);
-        let key = model::OAuth2 {
-            grant: o.grant,
-            token_url: r(&o.token_url),
-            client_id: r(&o.client_id),
-            scope: r(&o.scope),
-            username: r(&o.username),
-            ..Default::default()
-        };
-        if let Some((token, left)) = crate::auth::token_status(&key) {
-            ui.horizontal_wrapped(|ui| {
-                match left.is_zero() {
-                    true => ui.label(t("The token has expired; Send gets a new one.")),
-                    false => {
-                        let chars: Vec<char> = token.chars().collect();
-                        let short = match chars.len() > 16 {
-                            true => format!(
-                                "{}…{}",
-                                String::from_iter(&chars[..8]),
-                                String::from_iter(&chars[chars.len() - 4..])
-                            ),
-                            false => token.clone(),
-                        };
-                        let mins = left.as_secs().div_ceil(60).to_string();
-                        ui.label(tf("Token {}, expires in {} min", &[&short, &mins]))
-                    }
-                };
-                if icon_button(ui, icon::COPY, t("Copy"), None)
-                    .on_hover_text(t("Copy"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(token.clone());
-                }
-                let forget = icon_button(ui, icon::TRASH, t("Forget"), None);
-                if forget
-                    .on_hover_text(t("The next Send signs in from the start"))
-                    .clicked()
-                {
-                    crate::auth::forget(&key);
-                }
-            });
-        }
+    if let Auth::OAuth2(o) = &*auth
+        && let Some((key, token, line)) = forms::oauth2_token(o, vars)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(line);
+            if icon_button(ui, icon::COPY, t("Copy"), None)
+                .on_hover_text(t("Copy"))
+                .clicked()
+            {
+                ui.ctx().copy_text(token);
+            }
+            let forget = icon_button(ui, icon::TRASH, t("Forget"), None);
+            if forget
+                .on_hover_text(t("The next Send signs in from the start"))
+                .clicked()
+            {
+                crate::auth::forget(&key);
+            }
+        });
     }
     let mut follow = false;
-    match auth {
-        Auth::Inherit => match inherited {
-            Some((from, a)) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(tf("Uses {} from {}.", &[&label_of(a), &source_label(from)]));
-                    // From a request only: a folder's or an environment's has edits of its
-                    // own that going to where its parent's is set would leave behind.
-                    let settings = match from {
-                        Source::Folder(f) if f.contains('/') => t("Folder settings…"),
-                        Source::Folder(_) => t("Collection settings…"),
-                        Source::Environment(_) => t("Environment settings…"),
-                        Source::Globals => t("Globals…"),
-                    };
-                    follow = !method.is_empty() && ui.link(settings).clicked();
-                });
-            }
-            None => {
-                ui.weak(t("Nothing above sets auth, so none is sent."));
-            }
-        },
-        Auth::None => {
-            ui.weak(t("Sent without credentials, whatever is set above."));
+    match forms::auth_note(auth) {
+        Some(note) => {
+            ui.weak(note);
         }
-        Auth::OAuth2(o) if o.grant == model::Grant::AuthorizationCode => {
-            ui.weak(t(
-                "Send opens your browser to sign in (with PKCE); the token is then reused until \
-                 it expires or is rejected. Register the redirect URI with the provider; the \
-                 client secret is only for confidential clients.",
-            ));
-        }
-        Auth::OAuth2(o) if o.grant == model::Grant::Implicit => {
-            ui.weak(t(
-                "Send opens your browser to sign in; the provider hands the token straight back \
-                 to this machine. It is reused until it expires or is rejected, then you sign in \
-                 again (the implicit grant has no refresh tokens).",
-            ));
-        }
-        Auth::OAuth2(_) => {
-            ui.weak(t(
-                "The token is fetched on Send and reused until it expires or is rejected.",
-            ));
-        }
-        Auth::OAuth1(_) => {
-            ui.weak(t(
-                "Each Send is signed over its method, URL, query and form body with a fresh \
-                 nonce and timestamp. Get the access token from the provider's sign-in flow \
-                 first and paste it here.",
-            ));
-        }
-        Auth::Jwt(_) => {
-            ui.weak(t(
-                "Signed on each Send and sent as Authorization: Bearer. Variables work in the \
-                 payload ({{$timestamp}} for iat); keep the secret in a secret environment.",
-            ));
-        }
-        Auth::AwsV4(_) => {
-            ui.weak(t(
-                "Each Send is signed over its URL, headers and body. A signature lasts 15 \
-                 minutes, so a copied snippet stops working after that. A body streamed from a \
-                 file is sent as UNSIGNED-PAYLOAD, which S3 accepts.",
-            ));
-        }
-        Auth::Hawk(_) => {
-            ui.weak(t(
-                "Each Send is signed over its method, URL and host with a fresh nonce and \
-                 timestamp; the payload hash adds the body and its content type. A body \
-                 streamed from a file isn't hashed.",
-            ));
-        }
-        Auth::EdgeGrid(_) => {
-            ui.weak(t(
-                "Each Send is signed over its method, URL, the headers to sign and a POST's \
-                 body (up to max body) with a fresh nonce and timestamp. The tokens and host \
-                 are in your .edgerc.",
-            ));
-        }
-        Auth::Ntlm(_) => {
-            ui.weak(t(
-                "Send signs in with NTLMv2 over HTTP/1.1: a challenge and answer on one \
-                 connection, so the body goes twice. Through a proxy only https:// URLs work \
-                 (a plain HTTP proxy may switch connections), and servers that only offer \
-                 Kerberos aren't supported.",
-            ));
-        }
-        _ => {
-            ui.weak(t(
-                "Tip: use {{variables}} from a secret environment so credentials never reach git.",
-            ));
+        None => {
+            let (says, link) = forms::inherited_auth(inherited);
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(says);
+                // From a request only: a folder's or an environment's has edits of its
+                // own that going to where its parent's is set would leave behind.
+                if let Some(link) = link {
+                    follow = !method.is_empty() && ui.link(link).clicked();
+                }
+            });
         }
     }
     follow
@@ -7875,8 +7669,7 @@ fn docs_editor(ui: &mut egui::Ui, description: &mut String) {
         ui.weak(t(
             "Markdown. A folder's right-click menu exports these docs as Markdown or OpenAPI.",
         ));
-        // Offered, not shown in the box: grey text there read as docs already written.
-        let template = t("## What it's for\n\n## When to use it\n\n## What comes back\n");
+        let template = t(forms::DOCS_TEMPLATE);
         if description.is_empty()
             && ui
                 .button(t("Insert template"))
@@ -8157,13 +7950,14 @@ fn kv_editor(
     op
 }
 
+/// True when Reset was pressed; `unchanged` greys it.
 fn nats_settings(
     ui: &mut egui::Ui,
     n: &mut model::Nats,
     s: &mut model::Settings,
     inherited: &Inherited,
-    default_timeout_secs: u64,
-) {
+    (default_timeout_secs, unchanged): (u64, bool),
+) -> bool {
     egui::Grid::new("nats-settings")
         .num_columns(3)
         .spacing([16.0, 10.0])
@@ -8214,24 +8008,20 @@ fn nats_settings(
                 connection_rows(ui, s, "NATS", default_timeout_secs, mark)
             });
         });
-    if reset_button(
-        ui,
-        n.with_default_connection() == *n && s.is_default(),
-        inherited,
-    ) {
-        (*n, *s) = (n.with_default_connection(), Default::default());
-    }
+    let reset = reset_button(ui, unchanged, inherited);
     ui.add_space(8.0);
     ui.weak(t("Username and password go in Auth (Basic), a token in Auth (Bearer). tls:// requires TLS, with the network settings' certificates; nats:// upgrades when the server asks. NATS connects directly: the proxy settings don't apply."));
+    reset
 }
 
+/// As `nats_settings`.
 fn mqtt_settings(
     ui: &mut egui::Ui,
     m: &mut model::Mqtt,
     s: &mut model::Settings,
     inherited: &Inherited,
-    default_timeout_secs: u64,
-) {
+    (default_timeout_secs, unchanged): (u64, bool),
+) -> bool {
     egui::Grid::new("mqtt-settings")
         .num_columns(3)
         .spacing([16.0, 10.0])
@@ -8332,12 +8122,10 @@ fn mqtt_settings(
             });
         });
     // As every other kind's Settings tab has; topics and what to publish stay.
-    let reset = m.with_default_connection();
-    if reset_button(ui, s.is_default() && reset == *m, inherited) {
-        (*m, *s) = (reset, model::Settings::default());
-    }
+    let reset = reset_button(ui, unchanged, inherited);
     ui.add_space(8.0);
     ui.weak(t("Username and password go in Auth (Basic). ws:// and wss:// carry MQTT over WebSocket (path as the broker says, often /mqtt). mqtts:// and wss:// use the certificate settings in Network settings, and the connection goes through its proxy."));
+    reset
 }
 
 /// MQTT 5's own publish properties, above the user properties.
@@ -8374,13 +8162,14 @@ fn publish_properties(ui: &mut egui::Ui, m: &mut model::Mqtt) {
         });
 }
 
+/// As `nats_settings`.
 fn socketio_settings(
     ui: &mut egui::Ui,
     s: &mut model::SocketIo,
     settings: &mut model::Settings,
     inherited: &Inherited,
-    default_timeout_secs: u64,
-) {
+    (default_timeout_secs, unchanged): (u64, bool),
+) -> bool {
     egui::Grid::new("socketio-settings")
         .num_columns(3)
         .spacing([16.0, 10.0])
@@ -8422,9 +8211,7 @@ fn socketio_settings(
                 connection_rows(ui, s, "SOCKETIO", default_timeout_secs, mark)
             });
         });
-    if reset_button(ui, s.is_default() && settings.is_default(), inherited) {
-        (*s, *settings) = Default::default();
-    }
+    reset_button(ui, unchanged, inherited)
 }
 
 /// For a request, a folder or an environment ("*").
@@ -8457,36 +8244,30 @@ fn inherited_settings(
     inherited: &Inherited,
     rows: impl FnOnce(&mut egui::Ui, &mut model::Settings, &mut Mark),
 ) {
-    let mut before = inherited.settings.clone();
-    before.overlay(own);
+    let before = own.in_effect(&inherited.settings);
     let mut edited = before.clone();
     let mut unset: Vec<String> = Vec::new();
     {
         let own = &*own;
-        let mut mark = |ui: &mut egui::Ui, fields: &[&str]| {
-            let from = (fields.iter()).find_map(|f| inherited.settings_from.get(*f));
-            if fields.iter().any(|f| own.owns(f)) {
-                let back = match from {
-                    Some(from) => tf("Set here. Use the value from {}", &[&source_label(from)]),
-                    None => t("Set here. Reset to the default").to_owned(),
-                };
+        let mut mark = |ui: &mut egui::Ui, fields: &[&str]| match forms::setting_mark(
+            own, inherited, fields,
+        ) {
+            SettingMark::Here(back) => {
                 if icon_button(ui, icon::RESET, &back, None)
                     .on_hover_text(&back)
                     .clicked()
                 {
                     unset.extend(fields.iter().map(|f| f.to_string()));
                 }
-            } else if let Some(from) = from {
-                ui.weak(tf("from {}", &[&source_label(from)]));
             }
+            SettingMark::From(from) => {
+                ui.weak(from);
+            }
+            SettingMark::None => {}
         };
         rows(ui, &mut edited, &mut mark);
     }
-    for f in model::Settings::FIELDS {
-        if !edited.same(&before, f) {
-            own.set(&edited, f, &inherited.settings);
-        }
-    }
+    own.keep_edits(&before, &edited, &inherited.settings);
     for f in unset {
         own.unset(&f);
     }
@@ -8496,10 +8277,7 @@ fn inherited_settings(
 /// settings from above, what's set here goes and theirs apply.
 fn reset_button(ui: &mut egui::Ui, default: bool, inherited: &Inherited) -> bool {
     ui.add_space(8.0);
-    let label = match inherited.settings_from.is_empty() {
-        true => t("Reset to defaults"),
-        false => t("Use the inherited settings"),
-    };
+    let label = forms::reset_label(inherited);
     (ui.add_enabled(!default, egui::Button::new(label))).clicked()
 }
 
@@ -8527,14 +8305,16 @@ fn connection_rows(
     mark: &mut Mark,
 ) {
     use model::HttpVersion;
-    let all = method == "*";
-    let (sse, grpc, mqtt) = (method == "SSE", method == "GRPC", method == "MQTT");
-    // A NATS connection has MQTT's rows less the message size, which its server sets.
-    let nats = method == "NATS";
-    let (sse, grpc, mqtt) = (all || sse, all || grpc, all || mqtt || nats);
-    // A WebSocket handshake is HTTP/1.1, as gRPC is HTTP/2, whatever is picked.
-    let ws = all || matches!(method, "WS" | "SOCKETIO");
-    let http = all || !(sse || grpc || mqtt || ws);
+    let kinds = SettingRows::of(method);
+    let SettingRows {
+        all,
+        http,
+        sse,
+        ws,
+        grpc,
+        mqtt,
+        nats,
+    } = kinds;
     if http || sse {
         setting_label(ui, t("HTTP version"), &["http_version"], mark);
         let name = |v: HttpVersion| match v {
@@ -8638,30 +8418,9 @@ fn connection_rows(
         ui.end_row();
     }
 
-    let (name, hint) = match method {
-        "WS" | "SOCKETIO" => (
-            t("Handshake timeout"),
-            t("How long connecting may take; 0 uses the network settings' timeout"),
-        ),
-        "MQTT" | "NATS" => (
-            t("Connect timeout"),
-            t("How long connecting may take; 0 uses the network settings' timeout"),
-        ),
-        "SSE" => (
-            t("Response timeout"),
-            t("How long the server may take to start the stream; 0 waits as long as it takes"),
-        ),
-        "GRPC" => (
-            t("Deadline"),
-            t("The call fails past it; 0 uses the network settings' timeout, or none for a stream"),
-        ),
-        _ => (t("Timeout"), t("0 uses the network settings' timeout")),
-    };
+    let (name, hint) = SettingRows::timeout(method);
     setting_label(ui, name, &["timeout_ms"], mark);
-    let default = match sse && !all {
-        true => t("None").to_owned(),
-        false => tf("Default ({} s)", &[&default_timeout_secs]),
-    };
+    let default = kinds.timeout_default(default_timeout_secs);
     ui.add(
         egui::DragValue::new(&mut s.timeout_ms)
             .range(0..=3_600_000)
@@ -8775,16 +8534,7 @@ fn connection_rows(
 
     if ws || grpc || (mqtt && !nats) {
         setting_label(ui, t("Maximum message size"), &["max_message_mb"], mark);
-        let own = match method {
-            "GRPC" => crate::http::MAX_BODY,
-            "MQTT" => crate::mqtt::MAX_PACKET,
-            _ => crate::stream::WS_MAX_MESSAGE,
-        };
-        // Each kind has its own; a folder's applies to all of them.
-        let default = match all {
-            true => t("Default").to_owned(),
-            false => tf("Default ({} MB)", &[&(own >> 20)]),
-        };
+        let default = kinds.max_message_default(method);
         // MQTT's own ceiling is 256 MB.
         ui.add(
             egui::DragValue::new(&mut s.max_message_mb)
@@ -9008,60 +8758,6 @@ fn shortcut_list(ui: &mut egui::Ui, all: bool) {
     });
 }
 
-const PRE_SNIPPETS: &[(&str, &str)] = &[
-    (
-        n_("Set a request header"),
-        "pm.request.headers.upsert({ key: \"X-Request-Id\", value: Date.now() });\n",
-    ),
-    (
-        n_("Set an environment variable"),
-        "pm.environment.set(\"timestamp\", Date.now());\n",
-    ),
-    (
-        n_("Log a variable"),
-        "console.log(pm.environment.get(\"host\"));\n",
-    ),
-    (
-        n_("Put a cookie in the jar"),
-        "pm.cookies.jar().set(\"https://\" + pm.environment.get(\"host\"), \"session\", \"abc\");\n",
-    ),
-    (
-        n_("Fetch a token first"),
-        "pm.sendRequest({\n    url: pm.variables.replaceIn(\"{{baseUrl}}/token\"),\n    method: \"POST\",\n    body: { mode: \"raw\", raw: { id: pm.environment.get(\"clientId\") }, options: { raw: { language: \"json\" } } }\n}, function (err, res) {\n    if (err) throw err;\n    pm.environment.set(\"token\", res.json().token);\n});\n",
-    ),
-];
-
-const POST_SNIPPETS: &[(&str, &str)] = &[
-    (
-        n_("Status code is 200"),
-        "pm.test(\"Status code is 200\", function () {\n    pm.response.to.have.status(200);\n});\n",
-    ),
-    (
-        n_("Response time is below 500 ms"),
-        "pm.test(\"Response time is below 500 ms\", function () {\n    pm.expect(pm.response.responseTime).to.be.below(500);\n});\n",
-    ),
-    (
-        n_("JSON body has a property"),
-        "pm.test(\"Body has id\", function () {\n    const json = pm.response.json();\n    pm.expect(json).to.have.property(\"id\");\n});\n",
-    ),
-    (
-        n_("Body matches a JSON schema"),
-        "const schema = {\n    type: \"object\",\n    required: [\"id\"],\n    properties: {\n        id: { type: \"integer\" }\n    }\n};\npm.test(\"Body matches the schema\", function () {\n    pm.response.to.have.jsonSchema(schema);\n});\n",
-    ),
-    (
-        n_("Header is present"),
-        "pm.test(\"Content-Type is present\", function () {\n    pm.response.to.have.header(\"Content-Type\");\n});\n",
-    ),
-    (
-        n_("Cookie is set"),
-        "pm.test(\"Session cookie is set\", function () {\n    pm.expect(pm.cookies.has(\"session\")).to.be.true;\n});\n",
-    ),
-    (
-        n_("Save a JSON value to the environment"),
-        "pm.environment.set(\"token\", pm.response.json().token);\n",
-    ),
-];
-
 /// The tabs a folder and an environment share, after their Variables.
 fn scope_tabs(ui: &mut egui::Ui, tab: &mut FolderTab, scope: &Scope) {
     let rows = |list: &[KeyValue]| {
@@ -9195,21 +8891,27 @@ fn scripts_editor(
         ui.separator();
         let (snippets, template, empty) = match tab {
             ScriptTab::Pre => (
-                PRE_SNIPPETS,
-                t("// Runs before the request is sent.\n// pm.request, pm.environment, pm.variables, console.log"),
+                forms::PRE_SNIPPETS,
+                t(forms::PRE_TEMPLATE),
                 pre_request.is_empty(),
             ),
             ScriptTab::Post => (
-                POST_SNIPPETS,
-                t("// Runs after the response arrives.\n// pm.test(name, fn), pm.expect(...), pm.response.json()"),
+                forms::POST_SNIPPETS,
+                t(forms::POST_TEMPLATE),
                 tests.is_empty(),
             ),
         };
         // Offered, not shown in the box: grey text there read as a script already set.
-        if empty && ui.button(t("Insert template")).on_hover_text(template).clicked() {
+        if empty
+            && ui
+                .button(t("Insert template"))
+                .on_hover_text(template)
+                .clicked()
+        {
             insert = Some(format!("{template}\n"));
         }
-        let button = icon_button(ui, icon::BRACES, t("Snippets"), None).on_hover_text(t("Snippets"));
+        let button =
+            icon_button(ui, icon::BRACES, t("Snippets"), None).on_hover_text(t("Snippets"));
         egui::Popup::menu(&button).show(|ui| {
             for (name, code) in snippets {
                 if ui.button(t(name)).clicked() {
@@ -9232,7 +8934,9 @@ fn scripts_editor(
         // Nothing to pick: a script that isn't JavaScript runs as TypeScript.
         // Cut short when the row has no room for it, not run past the pane's edge.
         ui.add(egui::Label::new(RichText::new("JavaScript · TypeScript").weak()).truncate())
-            .on_hover_text(t("TypeScript's types are stripped before it runs; they aren't checked."));
+            .on_hover_text(t(
+                "TypeScript's types are stripped before it runs; they aren't checked.",
+            ));
     });
     let above = match tab {
         ScriptTab::Pre => &inherited.pre_request,
@@ -9247,13 +8951,7 @@ fn scripts_editor(
         ScriptTab::Post => (tests, "tests-script"),
     };
     if let Some(code) = insert {
-        if !text.is_empty() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push('\n');
-        }
-        text.push_str(&code);
+        forms::add_code(text, &code);
     }
     // A pasted library (lodash, moment) can be past MAX_EDIT.
     let id = match salt {
@@ -11080,13 +10778,7 @@ fn response_ui(
 fn examples_editor(ui: &mut egui::Ui, examples: &mut Vec<Example>) {
     let mut remove = None;
     for (i, ex) in examples.iter_mut().enumerate() {
-        // One saved from a response is named "200 OK": the status once, not "200 · 200 OK".
-        let status = ex.status.to_string();
-        let title = match ex.name.starts_with(&status) {
-            true => ex.name.clone(),
-            false => format!("{status} · {}", ex.name),
-        };
-        let title = RichText::new(title).color(status_color(ex.status));
+        let title = RichText::new(forms::example_title(ex)).color(status_color(ex.status));
         egui::CollapsingHeader::new(title)
             .id_salt(("example", i))
             .show(ui, |ui| {
@@ -17059,7 +16751,7 @@ mod ui_tests {
     /// that can't be published to is refused before it reaches the broker.
     #[test]
     fn mqtt_subscribes_publishes_and_disconnects() {
-        let mut h = mqtt_request("mqtt", crate::mqtt::tests::broker());
+        let mut h = mqtt_request("mqtt", apitool_core::mqtt::tests::broker());
         h.run();
         assert!(h.query_by_label("Params").is_none(), "MQTT has no query");
         // Only the will is set, and the tab says so.
@@ -17328,7 +17020,7 @@ mod ui_tests {
     /// echoes them back.
     #[test]
     fn mqtt_5_publishes_user_properties() {
-        let mut h = mqtt_request("mqtt5", crate::mqtt::tests::broker_v5());
+        let mut h = mqtt_request("mqtt5", apitool_core::mqtt::tests::broker_v5());
         let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
         (m.client_id, m.v5, m.topic) = ("tester".into(), true, "cmd".into());
         let mut off = KeyValue::new("off", "x");

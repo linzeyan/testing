@@ -2,17 +2,21 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+mod auth;
 mod cookies;
 mod dialog;
+mod docs_tab;
 mod find;
 mod folder;
 mod import;
 mod kv;
 mod preview;
 mod protocols;
+mod req_settings;
 mod request;
 mod response;
 mod runner;
+mod scripts;
 mod settings;
 mod sidebar;
 mod stream;
@@ -25,6 +29,7 @@ gpui_kit::assets::icon_assets!(
     [
         ArrowUpDown,
         Bookmark,
+        Braces,
         Copy,
         CopyPlus,
         Download,

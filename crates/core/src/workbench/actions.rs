@@ -1408,6 +1408,40 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// Opens the page that sets the auth the open request inherits, on its Auth tab: the
+    /// nearest folder that sets it, or the environment (or the globals).
+    pub fn open_auth_source(&mut self) {
+        let Some(open) = &self.open else { return };
+        let Some((from, _)) = &open.draft.inherited.auth else {
+            return;
+        };
+        let env = match from {
+            Source::Folder(name) => {
+                let root = self.ws.collections();
+                let Some(dir) = (open.path.ancestors())
+                    .find(|dir| store::folder_name(&root, dir) == *name)
+                    .map(Path::to_path_buf)
+                else {
+                    return;
+                };
+                self.reveal = Some(dir.clone());
+                self.open_folder_editor(dir.clone());
+                if let Some(ed) = self.folders.get_mut(self.folder_at)
+                    && ed.dir == dir
+                {
+                    ed.tab = FolderTab::Auth;
+                }
+                return;
+            }
+            Source::Environment(name) => Some(name.clone()),
+            Source::Globals => None,
+        };
+        self.open_env_editor(env, &[]);
+        if let Some(ed) = &mut self.env_editor {
+            ed.tab = FolderTab::Auth;
+        }
+    }
+
     /// The folder page in front, or last in front.
     pub fn folder_editor(&self) -> Option<&FolderEditor> {
         self.folders.get(self.folder_at)

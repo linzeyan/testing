@@ -108,16 +108,7 @@ impl ReqTab {
             ReqTab::Asserts => (tab(count(&d.asserts), t("Asserts")), false),
             // How the request connects, whatever its kind; MQTT and Socket.IO add their own
             // protocol's settings.
-            ReqTab::Settings => {
-                let default = d.settings.is_default()
-                    && match method {
-                        "MQTT" => d.mqtt.with_default_connection() == d.mqtt,
-                        "NATS" => d.nats.with_default_connection() == d.nats,
-                        "SOCKETIO" => d.socketio.is_default(),
-                        _ => true,
-                    };
-                (t("Settings").to_owned(), !default)
-            }
+            ReqTab::Settings => (t("Settings").to_owned(), !d.settings_unchanged()),
             ReqTab::Docs => (t("Docs").to_owned(), !d.description.trim().is_empty()),
             ReqTab::Topics => {
                 let topics = d.mqtt.topics.iter();

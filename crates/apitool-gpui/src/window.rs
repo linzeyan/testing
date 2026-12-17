@@ -23,11 +23,15 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Styled
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::auth::AuthForm;
+use crate::docs_tab::{DocsForm, ExamplesForm};
 use crate::folder::FolderFields;
 use crate::import::ImportFields;
 use crate::kv::KvTable;
+use crate::req_settings::SettingsForm;
 use crate::response::ResponsePane;
 use crate::runner::RunnerFields;
+use crate::scripts::ScriptsForm;
 use crate::settings::SettingsFields;
 use crate::stream::StreamUi;
 use crate::{theme, tree_menu};
@@ -130,6 +134,11 @@ pub struct ApiWindow {
     pub headers: Entity<KvTable>,
     pub vars: Entity<KvTable>,
     pub asserts: Entity<KvTable>,
+    pub auth: Entity<AuthForm>,
+    pub scripts: Entity<ScriptsForm>,
+    pub settings: Entity<SettingsForm>,
+    pub docs: Entity<DocsForm>,
+    pub examples: Entity<ExamplesForm>,
     /// The request whose draft the fields show.
     shown: Option<PathBuf>,
     pub(crate) resp: ResponsePane,
@@ -167,6 +176,8 @@ impl ApiWindow {
                 }
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.wb.receive(&this.repaint.clone());
+                    // A token granted on Send outlives the window.
+                    this.wb.save_tokens();
                     this.sync(window, cx);
                     cx.notify();
                 });
@@ -204,6 +215,11 @@ impl ApiWindow {
                 cx,
             )
         });
+        let auth = cx.new(|_| AuthForm::new("auth"));
+        let scripts = cx.new(|cx| ScriptsForm::new("scripts", window, cx));
+        let settings = cx.new(|_| SettingsForm::new("settings"));
+        let docs = cx.new(|cx| DocsForm::new("docs", window, cx));
+        let examples = cx.new(|_| ExamplesForm::new());
         let subscriptions = vec![
             cx.subscribe_in(&url, window, Self::url_event),
             cx.subscribe(&tree, Self::tree_event),
@@ -226,6 +242,11 @@ impl ApiWindow {
             }),
             cx.subscribe_in(&resp.find, window, Self::find_event),
             cx.subscribe_in(&resp.filter, window, Self::json_filter_event),
+            cx.subscribe_in(&auth, window, Self::auth_event),
+            cx.subscribe_in(&scripts, window, Self::scripts_event),
+            cx.subscribe_in(&settings, window, Self::settings_event),
+            cx.subscribe_in(&docs, window, Self::docs_event),
+            cx.subscribe_in(&examples, window, Self::examples_event),
         ];
         let streams = StreamUi::new(window, cx);
         let settings_ui = SettingsFields::new(window, cx);
@@ -256,6 +277,11 @@ impl ApiWindow {
             headers,
             vars,
             asserts,
+            auth,
+            scripts,
+            settings,
+            docs,
+            examples,
             shown: None,
             resp,
             narrow: false,

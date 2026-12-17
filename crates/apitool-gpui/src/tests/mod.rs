@@ -8,6 +8,8 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 
 use crate::window::ApiWindow;
 
+mod auth;
+mod req_tabs;
 mod response;
 mod stream;
 mod tabs;

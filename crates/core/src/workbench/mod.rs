@@ -4,6 +4,7 @@ pub mod actions;
 pub mod background;
 pub mod dialogs;
 pub mod editor;
+pub mod forms;
 pub mod log;
 pub mod mcp;
 pub mod open;
