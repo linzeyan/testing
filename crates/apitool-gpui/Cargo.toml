@@ -1,0 +1,13 @@
+[package]
+name = "apitool-gpui"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+gpui-kit = { version = "=1.0.0", features = ["tree-sitter"] }
+lsp-types = "0.97"
+
+[dev-dependencies]
+gpui-kit = { version = "=1.0.0", features = ["tree-sitter", "test-support"] }

@@ -40,13 +40,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      # Clippy on the Makefile's LINT_RUST, as `make check` lints: on stable, each new Rust
-      # brought lints that failed main and not the Mac (1.100, 2026-11-27). Installed before
-      # stable, which the last install leaves as the default for build and test.
       - id: pin
         if: matrix.check
         shell: bash
-        run: echo "v=$(sed -n 's/^LINT_RUST *:= *//p' Makefile)" >>"$GITHUB_OUTPUT"
+        run: echo "v=$(sed -n 's/^rust *= *"\(.*\)"$/\1/p' mise.toml)" >>"$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         if: matrix.check
         with:
@@ -89,9 +86,12 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && dir=$(cygpath -w "$dir")
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/nats-server" --version
+      - name: GPUI's Linux libraries
+        if: matrix.check && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Clippy
         if: matrix.check
-        run: cargo +${{ steps.pin.outputs.v }} clippy --locked --all-targets -- -D warnings
+        run: cargo +${{ steps.pin.outputs.v }} clippy --workspace --locked --all-targets -- -D warnings
       - name: Test
         if: matrix.check
         shell: bash
@@ -101,7 +101,7 @@ jobs:
         # the pipe, before the annotation.
         run: |
           set +e +o pipefail
-          cargo test --locked 2>&1 | tee test.log
+          cargo test --workspace --locked 2>&1 | tee test.log
           code=${PIPESTATUS[0]}
           if [ "$code" -ne 0 ]; then
             msg=$(grep -E -A 6 'panicked at|^---- |^error' test.log | head -80)

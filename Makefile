@@ -16,43 +16,46 @@ VERSION ?=
 export CARGO_PROFILE_RELEASE_LTO           ?= false
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?= 16
 
-# The one pin for rustfmt and clippy, here and in CI (release.yml reads this line for its
-# clippy, which lints the Windows and Linux cfg code this Mac can't; verify.sh too). Bump
-# it on purpose, with the fixes.
-LINT_RUST := 1.97
+RUN     := mise exec --
 
 .DEFAULT_GOAL := help
-.PHONY: help build run test lint fmt check shots clean release
+.PHONY: help setup build run run-gpui test lint fmt check shots clean release
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
-build: ## Dev build
-	cargo build
+setup: ## Install the pinned toolchain (mise.toml)
+	mise install
 
-run: ## Build and launch
-	cargo run
+build: ## Dev build of both editions
+	$(RUN) cargo build --workspace
+
+run: ## Build and launch the egui edition
+	$(RUN) cargo run
+
+run-gpui: ## Build and launch the GPUI edition
+	$(RUN) cargo run -p apitool-gpui
 
 # The JetStream and key-value tests need nats-server on PATH or a running docker
 # (src/nats.rs, `real`); without either they fail rather than skip.
 test: ## Unit and UI tests
-	cargo test --no-fail-fast
+	$(RUN) cargo test --workspace --no-fail-fast
 
 lint: ## Format and lint checks
-	cargo +$(LINT_RUST) fmt --check
-	cargo +$(LINT_RUST) clippy --all-targets -- -D warnings
+	$(RUN) cargo fmt --check
+	$(RUN) cargo clippy --workspace --all-targets -- -D warnings
 
 fmt: ## Format in place, with the rustfmt lint checks against
-	cargo +$(LINT_RUST) fmt
+	$(RUN) cargo fmt
 
 # verify.sh adds what `lint test` can't: clippy for Windows through cargo-xwin, a log per
 # step and a summary that fails on a skipped step.
 check: ## Everything CI gates on: fmt, clippy, tests, Windows clippy
-	$(BASH5) docs/scripts/verify.sh -o $(OUT)/verify </dev/null
+	$(RUN) $(BASH5) docs/scripts/verify.sh -o $(OUT)/verify </dev/null
 
 shots: ## Screenshot tour of every screen into /tmp/apitool-shots
-	APITOOL_SHOTS=1 cargo test --lib ux_tour -- --ignored
+	APITOOL_SHOTS=1 $(RUN) cargo test --lib ux_tour -- --ignored
 
 clean: ## Remove build output
 	rm -rf $(OUT) target
