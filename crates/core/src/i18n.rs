@@ -857,6 +857,7 @@ const ZH_TW: &[(&str, &str)] = &[
     ("media types the client takes", "用戶端接受的媒體類型"),
     ("Message", "訊息"),
     ("Message (JSON)", "訊息（JSON）"),
+    ("Method", "方法"),
     (
         "Method Not Allowed: the URL exists but not for this method.",
         "Method Not Allowed：URL 存在，但不支援此方法。",

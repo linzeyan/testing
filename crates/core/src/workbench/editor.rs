@@ -322,3 +322,22 @@ pub fn url_edited(draft: &mut Request) -> Option<Result<String, String>> {
     draft.path_vars_from_url();
     said
 }
+
+/// GRAPHQL is a POST whose body is always a query, and the one way to send one: a switch
+/// either way carries the query over, as the JSON that goes out. True when the request
+/// just became a GraphQL one, whose query is what to show.
+pub fn fit_body(draft: &mut Request) -> bool {
+    let gql = draft.method == "GRAPHQL";
+    if gql == matches!(draft.body, model::Body::GraphQL { .. }) {
+        return false;
+    }
+    let body = std::mem::take(&mut draft.body);
+    // Not to a stream or gRPC: the query's JSON went out as a handshake body, an auth
+    // payload or a request message nobody wrote.
+    let http = !model::is_streaming(&draft.method) && draft.method != "GRPC";
+    draft.body = match gql || http {
+        true => body.graphql_switched(gql),
+        false => model::Body::None,
+    };
+    gql
+}

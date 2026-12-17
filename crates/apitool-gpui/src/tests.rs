@@ -360,3 +360,26 @@ fn filter_narrows_the_tree(cx: &mut TestAppContext) {
     });
     assert_eq!(rows, ["api", "orders"]);
 }
+
+/// Picking GraphQL from the method menu makes the body a query, as egui's picker does.
+#[gpui_kit::test]
+fn picking_graphql_makes_the_body_a_query(cx: &mut TestAppContext) {
+    let (ws, path) = workspace("method", "https://example.test/graphql");
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    click("method", handle, cx);
+    let graphql = apitool_core::model::METHODS
+        .iter()
+        .position(|m| *m == "GRAPHQL")
+        .unwrap();
+    // The separator above GraphQL is a row of the menu too.
+    cx.update_window(handle.into(), |_, window, cx| window.click(graphql + 1, cx))
+        .unwrap();
+    settle(handle, cx);
+    let (method, query) = view.read_with(cx, |v, _| {
+        let d = &v.wb.open.as_ref().unwrap().draft;
+        let query = matches!(d.body, apitool_core::model::Body::GraphQL { .. });
+        (d.method.clone(), query)
+    });
+    assert_eq!((method.as_str(), query), ("GRAPHQL", true));
+}

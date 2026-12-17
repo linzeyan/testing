@@ -2673,22 +2673,8 @@ impl App {
             });
             ui.horizontal(|ui| {
                 method_picker(ui, &mut open.draft.method, pending.is_some() || live);
-                // GRAPHQL is a POST whose body is always a query, and the one way to send
-                // one: a switch either way carries the query over, as the JSON that goes out.
-                let gql = open.draft.method == "GRAPHQL";
-                if gql != matches!(open.draft.body, Body::GraphQL { .. }) {
-                    let body = std::mem::take(&mut open.draft.body);
-                    // Not to a stream or gRPC: the query's JSON went out as a handshake
-                    // body, an auth payload or a request message nobody wrote.
-                    let http =
-                        !model::is_streaming(&open.draft.method) && open.draft.method != "GRPC";
-                    open.draft.body = match gql || http {
-                        true => body.graphql_switched(gql),
-                        false => Body::None,
-                    };
-                    if gql {
-                        self.wb.req_tab = ReqTab::Body;
-                    }
+                if crate::workbench::editor::fit_body(&mut open.draft) {
+                    self.wb.req_tab = ReqTab::Body;
                 }
                 let button = [80.0, 22.0];
                 // gRPC answers aren't read as an HTTP body, so they can't go to a file.
