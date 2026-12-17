@@ -2358,6 +2358,7 @@ mod tests {
             include_str!("workbench/response.rs"),
             include_str!("workbench/log.rs"),
             include_str!("workbench/runner.rs"),
+            include_str!("workbench/switcher.rs"),
             include_str!("workbench/text.rs"),
         ];
         let mut wrapped = std::collections::BTreeSet::new();

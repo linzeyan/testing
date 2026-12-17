@@ -32,6 +32,7 @@ use crate::workbench::response::{
     remember, shown_view, unhide, wrap_rows,
 };
 use crate::workbench::runner::{RunSetup, RunState, RunnerView, run_order, tree_requests};
+use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
@@ -9066,54 +9067,6 @@ fn run_item_ui(ui: &mut egui::Ui, item: &RunItem, open: bool) -> bool {
     clicked
 }
 
-#[derive(Clone)]
-enum Go {
-    Request(PathBuf),
-    /// Opens its settings.
-    Folder(PathBuf),
-    Env(String),
-    Action(Action),
-}
-
-/// What a button somewhere already does, for whoever's hands are on the keyboard.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Action {
-    NewRequest,
-    NewFolder,
-    NewEnv,
-    Globals,
-    RunCollection,
-    Capture,
-    ImportAny,
-    Network,
-    Cookies,
-    Sidebar,
-    SideBySide,
-    Response,
-    Settings,
-    Shortcuts,
-}
-
-const ACTIONS: [(&str, Action); 14] = [
-    (n_("New request"), Action::NewRequest),
-    (n_("New collection"), Action::NewFolder),
-    (n_("New environment"), Action::NewEnv),
-    (n_("Edit globals"), Action::Globals),
-    (n_("Run all collections"), Action::RunCollection),
-    (n_("Capture traffic (HTTP or SOCKS proxy)"), Action::Capture),
-    (n_("Import (Postman, OpenAPI, Swagger)"), Action::ImportAny),
-    (
-        n_("Network settings (proxy, certificates)"),
-        Action::Network,
-    ),
-    (n_("Cookies"), Action::Cookies),
-    (n_("Show or hide the sidebar"), Action::Sidebar),
-    (n_("Side by side or stacked"), Action::SideBySide),
-    (n_("Show or hide the response"), Action::Response),
-    (n_("Settings (theme, fonts, text size)"), Action::Settings),
-    (n_("Keyboard shortcuts"), Action::Shortcuts),
-];
-
 impl App {
     /// Asks for its name, in the folder last clicked in the tree, else beside the open
     /// request: where the user is working. The dialog can still pick another.
@@ -9191,110 +9144,6 @@ impl App {
             Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
         }
     }
-}
-
-/// What Ctrl+K can jump to or do: (label, badge, target, a request's URL). Requests and
-/// folders are labelled by their place in the tree, so two "get user"s in different folders
-/// can be told apart.
-fn switch_targets(
-    nodes: &[Node],
-    root: &Path,
-    envs: &[String],
-) -> Vec<(String, String, Go, String)> {
-    // "folder/sub/name": folders by their path, a request by its name in its folder's.
-    fn walk(nodes: &[Node], at: &str, out: &mut Vec<(String, String, Go, String)>) {
-        let label = |name: &str| match at {
-            "" => name.to_owned(),
-            at => format!("{at}/{name}"),
-        };
-        for node in nodes {
-            match node {
-                Node::Folder {
-                    name,
-                    path,
-                    children,
-                    ..
-                } => {
-                    let go = Go::Folder(path.clone());
-                    out.push((label(name), "DIR".to_owned(), go, String::new()));
-                    walk(children, &label(name), out);
-                }
-                Node::Request {
-                    name,
-                    path,
-                    method,
-                    url,
-                    ..
-                } => {
-                    let go = Go::Request(path.clone());
-                    out.push((label(name), method.clone(), go, url.clone()));
-                }
-            }
-        }
-    }
-    let _ = root;
-    let mut out = Vec::new();
-    walk(nodes, "", &mut out);
-    let envs = envs.iter().map(|e| {
-        (
-            e.clone(),
-            "ENV".to_owned(),
-            Go::Env(e.clone()),
-            String::new(),
-        )
-    });
-    out.extend(envs);
-    out.extend((ACTIONS.iter()).map(|(label, a)| {
-        (
-            t(label).to_owned(),
-            "CMD".to_owned(),
-            Go::Action(*a),
-            String::new(),
-        )
-    }));
-    out
-}
-
-/// Case-insensitive: `query`'s letters in `label` in order, or None. Lower ranks first: a
-/// plain substring before scattered letters, then the earlier match, then the shorter label.
-fn fuzzy(label: &str, query: &str) -> Option<(bool, usize, usize)> {
-    let (label, query) = (label.to_lowercase(), query.trim().to_lowercase());
-    if let Some(at) = label.find(&query) {
-        return Some((false, at, label.len()));
-    }
-    let mut rest = label.chars();
-    let scattered = query.chars().filter(|c| !c.is_whitespace());
-    scattered
-        .clone()
-        .all(|c| rest.any(|l| l == c))
-        .then_some((true, 0, label.len()))
-}
-
-/// The tree with only the requests whose name contains `query` (lowercase), and the
-/// folders leading to them. A folder whose own name matches keeps all it holds.
-fn filtered(nodes: &[Node], query: &str) -> Vec<Node> {
-    let hit = |name: &str| name.to_lowercase().contains(query);
-    nodes
-        .iter()
-        .filter_map(|node| match node {
-            Node::Folder { name, .. } if hit(name) => Some(node.clone()),
-            Node::Folder {
-                name,
-                path,
-                children,
-                sort,
-            } => {
-                let children = filtered(children, query);
-                (!children.is_empty()).then(|| Node::Folder {
-                    name: name.clone(),
-                    path: path.clone(),
-                    children,
-                    sort: *sort,
-                })
-            }
-            Node::Request { name, .. } => hit(name).then(|| node.clone()),
-        })
-        .collect()
 }
 
 /// A tree row as drawn this frame: where a drop lands, and the order Shift+click picks in.
@@ -9572,12 +9421,6 @@ fn shortcut_label(ctx: &egui::Context, k: &KeyboardShortcut) -> String {
         Some(mods) => format!("{mods}{}", k.logical_key.symbol_or_name()),
         None => text,
     }
-}
-
-/// Without what's inside another of them: a folder moved or deleted takes it along.
-fn outermost(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let inside = |p: &PathBuf| paths.iter().any(|q| q != p && p.starts_with(q));
-    paths.iter().filter(|p| !inside(p)).cloned().collect()
 }
 
 /// Where something held at height `y` goes: beside a request by its nearer half; beside a
@@ -20123,18 +19966,6 @@ mod ui_tests {
         h.key_press(Key::Enter);
         h.run();
         assert_eq!(h.state().open.as_ref().map(|o| o.path.clone()), Some(zeta));
-    }
-
-    #[test]
-    fn fuzzy_ranks_whole_words_before_scattered_letters() {
-        assert_eq!(fuzzy("users/get user", "adm"), None);
-        let mut labels = ["admin/get user", "users/get", "orders/target"];
-        labels.sort_by_key(|l| fuzzy(l, "get").unwrap());
-        // Earlier first ("target" holds "get" late); the same place goes to the shorter.
-        assert_eq!(labels, ["users/get", "admin/get user", "orders/target"]);
-        assert!(fuzzy("admin/get user", "adm get").is_some_and(|r| r.0));
-        assert!(fuzzy("orders/target", "ordtar").is_some_and(|r| r.0));
-        assert!(fuzzy("orders/get", "get") < fuzzy("orders/gxext", "get"));
     }
 
     #[test]
