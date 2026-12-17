@@ -2355,6 +2355,8 @@ mod tests {
             include_str!("store.rs"),
             include_str!("sync.rs"),
             include_str!("net.rs"),
+            include_str!("workbench/response.rs"),
+            include_str!("workbench/text.rs"),
         ];
         let mut wrapped = std::collections::BTreeSet::new();
         for src in sources {
