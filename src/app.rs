@@ -31,6 +31,7 @@ use crate::workbench::response::{
     Find, LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
     remember, shown_view, unhide, wrap_rows,
 };
+use crate::workbench::runner::{RunSetup, RunState, RunnerView, run_order, tree_requests};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
@@ -814,94 +815,6 @@ impl Format {
             n => fill(why, &[&n]),
         };
         Ok((text, left))
-    }
-}
-
-/// Collection runner pane. Settings persist while the pane is open; results are summaries only.
-struct RunnerView {
-    scope: PathBuf,
-    title: String,
-    iterations: usize,
-    data_path: String,
-    delay_ms: u64,
-    /// The scope's requests in run order, each ticked to run or not.
-    order: Vec<(PathBuf, bool)>,
-    bail: bool,
-    /// Kept by scope in `App::run_options`.
-    options: RunOptions,
-    only_failures: bool,
-    error: String,
-    run: Option<RunState>,
-}
-
-impl RunnerView {
-    fn setup(&self) -> RunSetup {
-        RunSetup {
-            paths: (self.order.iter().filter(|(_, on)| *on))
-                .map(|(p, _)| p.clone())
-                .collect(),
-            data_path: self.data_path.clone(),
-            iterations: self.iterations,
-            delay_ms: self.delay_ms,
-            bail: self.bail,
-            options: self.options.clone(),
-        }
-    }
-}
-
-/// What a run starts from: the pane's settings, or for Run again the shown run's, which
-/// the pane may have been changed from since.
-#[derive(Clone, Default)]
-struct RunSetup {
-    /// The ticked requests in run order; loaded from disk as each run starts.
-    paths: Vec<PathBuf>,
-    data_path: String,
-    iterations: usize,
-    delay_ms: u64,
-    /// Ends at the first failure (`RunPlan::bail`).
-    bail: bool,
-    options: RunOptions,
-}
-
-struct RunState {
-    id: u64,
-    started: Instant,
-    finished: Option<Duration>,
-    total: usize,
-    /// At most MAX_RUN_ROWS, oldest first; the counters below cover the whole run.
-    items: VecDeque<RunItem>,
-    done: usize,
-    failed: usize,
-    /// Passed, run.
-    tests: (usize, usize),
-    setup: RunSetup,
-    /// The row in `items` showing its saved response.
-    open: Option<usize>,
-    abort: tokio::task::AbortHandle,
-}
-
-/// Results the runner pane keeps: a data file of 100 000 rows would otherwise hold every
-/// row in RAM and lay all of them out each frame.
-const MAX_RUN_ROWS: usize = 1000;
-
-impl RunState {
-    fn running(&self) -> bool {
-        self.finished.is_none()
-    }
-
-    /// Past MAX_RUN_ROWS the oldest passing row goes: failures are what's looked for.
-    fn push(&mut self, item: RunItem) {
-        self.done += 1;
-        self.failed += usize::from(item.failed());
-        self.tests.0 += item.tests.iter().filter(|t| t.passed).count();
-        self.tests.1 += item.tests.len();
-        self.items.push_back(item);
-        if self.items.len() > MAX_RUN_ROWS {
-            let oldest = self.items.iter().position(|i| !i.failed()).unwrap_or(0);
-            self.items.remove(oldest);
-            // The open row stays open as rows above it go, and closes with its own.
-            self.open = (self.open.filter(|&o| o != oldest)).map(|o| o - usize::from(o > oldest));
-        }
     }
 }
 
@@ -8952,38 +8865,6 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
             ));
             ui.end_row();
         });
-}
-
-/// The requests under `scope` with their methods, in tree order.
-fn tree_requests(nodes: &[Node], scope: &Path) -> Vec<(PathBuf, String)> {
-    fn walk(nodes: &[Node], scope: &Path, out: &mut Vec<(PathBuf, String)>) {
-        for node in nodes {
-            match node {
-                Node::Folder { children, .. } => walk(children, scope, out),
-                Node::Request { path, method, .. } if path.starts_with(scope) => {
-                    out.push((path.clone(), method.clone()))
-                }
-                Node::Request { .. } => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(nodes, scope, &mut out);
-    out
-}
-
-/// The runner's order: the `kept` requests still in the tree, as kept, then the tree's
-/// other requests in its order, ticked.
-fn run_order(tree: &[(PathBuf, String)], kept: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
-    let there: HashSet<&PathBuf> = tree.iter().map(|(p, _)| p).collect();
-    let mut order: Vec<_> = (kept.iter())
-        .filter(|(p, _)| there.contains(p))
-        .cloned()
-        .collect();
-    let placed: HashSet<PathBuf> = order.iter().map(|(p, _)| p.clone()).collect();
-    let new = tree.iter().filter(|(p, _)| !placed.contains(p));
-    order.extend(new.map(|(p, _)| (p.clone(), true)));
-    order
 }
 
 /// The runner's request list: tick what runs, drag a row by its grip to reorder. True
@@ -19898,17 +19779,6 @@ mod ui_tests {
         assert_eq!(set, 0, "no Set as variable under the environment editor");
     }
 
-    /// A request moved or deleted since the order was set drops out of it; one added since
-    /// joins at the end, ticked, so it isn't silently left out of the run.
-    #[test]
-    fn the_run_order_keeps_what_was_set_and_adds_new_requests_ticked() {
-        let p = PathBuf::from;
-        let tree = [("a", "GET"), ("b", "GET"), ("new", "POST")].map(|(n, m)| (p(n), m.into()));
-        let kept = [(p("b"), false), (p("gone"), true), (p("a"), true)];
-        let want = [(p("b"), false), (p("a"), true), (p("new"), true)];
-        assert_eq!(run_order(&tree, &kept), want);
-    }
-
     /// Variables, headers and every other key/value table reorder by dragging a row's grip,
     /// as Postman's do: the order is what a later variable overrides and what's sent. The
     /// row moves whole (ticked or not, its description), never below the blank row, and the
@@ -20182,54 +20052,6 @@ mod ui_tests {
         assert_eq!(run(&mut h, "Run"), ["second"]);
         h.run();
         assert_eq!(last(&h).as_deref(), Some("second"), "kept");
-    }
-
-    /// A long data-driven run keeps a bounded list, but the counts cover every row and
-    /// no failure is pushed out by passes.
-    #[test]
-    fn a_long_run_keeps_its_failures_and_counts_everything() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut run = RunState {
-            id: 0,
-            started: Instant::now(),
-            finished: None,
-            total: 0,
-            items: VecDeque::new(),
-            done: 0,
-            failed: 0,
-            tests: (0, 0),
-            setup: Default::default(),
-            open: None,
-            abort: rt.spawn(async {}).abort_handle(),
-        };
-        for i in 0..3 * MAX_RUN_ROWS {
-            run.push(RunItem {
-                iteration: i,
-                name: "r".into(),
-                method: "GET".into(),
-                status: Ok((200, 1)),
-                tests: vec![crate::script::TestResult {
-                    name: "ok".into(),
-                    passed: i % 100 != 0,
-                    error: None,
-                }],
-                response: None,
-            });
-            if i == 100 {
-                run.open = Some(run.items.len() - 1);
-            }
-        }
-        // A row opened while the run goes on stays the one open as rows above it go.
-        assert_eq!(run.items[run.open.unwrap()].iteration, 100);
-        assert_eq!(run.items.len(), MAX_RUN_ROWS);
-        assert_eq!((run.done, run.failed), (3 * MAX_RUN_ROWS, 30));
-        assert_eq!(run.tests, (3 * MAX_RUN_ROWS - 30, 3 * MAX_RUN_ROWS));
-        let failures = run.items.iter().filter(|i| i.failed()).count();
-        assert_eq!(
-            failures, 30,
-            "the first failure, from row 0, is still there"
-        );
-        assert_eq!(run.items.back().unwrap().iteration, 3 * MAX_RUN_ROWS - 1);
     }
 
     /// Another kind of request opens on its main tab, not on the tab read in the last one
