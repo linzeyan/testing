@@ -18,11 +18,8 @@ use eframe::egui::{
 use crate::app::{find_options, icon_button};
 use crate::i18n::{t, tf};
 use crate::icons as icon;
+use crate::workbench::response::{MAX_HITS, hits, pattern};
 use crate::workbench::syntax::Lang;
-
-/// Enough to step through: one letter in a 16 MiB body would otherwise keep millions of
-/// 8-byte offsets. The response's find stops there too.
-pub const MAX_HITS: usize = 10_000;
 
 /// A selection in chars, `start <= end`, as the commands take and give it back.
 pub type Sel = (usize, usize);
@@ -386,35 +383,6 @@ pub fn line_span(text: &str, at: usize) -> Range<usize> {
         true => lines.start..lines.end + 1,
         false => lines,
     }
-}
-
-/// The find box's pattern as a regex: escaped unless it is one, whole words by ASCII
-/// boundaries (Unicode ones push the regex crate off its fast engine on non-ASCII text).
-pub fn pattern(
-    query: &str,
-    case: bool,
-    word: bool,
-    regex: bool,
-) -> Result<regex::Regex, regex::Error> {
-    let pattern = match regex {
-        true => query.to_owned(),
-        false => regex::escape(query),
-    };
-    let pattern = match word {
-        true => format!(r"(?-u:\b)(?:{pattern})(?-u:\b)"),
-        false => pattern,
-    };
-    regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!case)
-        .build()
-}
-
-/// Every non-empty match, up to `MAX_HITS`: empty ones (`a*`) would mark every position.
-pub fn hits(re: &regex::Regex, text: &str) -> Vec<Range<usize>> {
-    (re.find_iter(text).filter(|m| !m.is_empty()))
-        .map(|m| m.range())
-        .take(MAX_HITS)
-        .collect()
 }
 
 /// Replaces the matches at `ranges` (from `hits`), `$1` and `${name}` expanded in a

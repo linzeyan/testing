@@ -1,20 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use apitool_core::i18n::t;
 use apitool_core::store::Workspace;
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
 use apitool_core::workbench::editor::url_edited;
-use apitool_core::workbench::palette::{ORANGE, method_rgb, status_rgb};
+use apitool_core::workbench::palette::{ORANGE, method_rgb};
 use apitool_core::workbench::sidebar::DropAt;
-use apitool_core::workbench::text::{human_size, short_method};
+use apitool_core::workbench::text::short_method;
 use apitool_core::workbench::{Repaint, Workbench};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
-use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::TreeState;
@@ -25,12 +26,13 @@ use gpui_kit::*;
 use crate::folder::FolderFields;
 use crate::import::ImportFields;
 use crate::kv::KvTable;
+use crate::response::ResponsePane;
 use crate::runner::RunnerFields;
 use crate::settings::SettingsFields;
 use crate::stream::StreamUi;
 use crate::{theme, tree_menu};
 
-pub type Bench = Workbench<(), ()>;
+pub type Bench = Workbench<Arc<RenderImage>, ()>;
 
 actions!(
     apitool,
@@ -47,9 +49,15 @@ actions!(
         Confirm,
         Dismiss,
         OpenSettings,
-        ImportAny
+        ImportAny,
+        FindInResponse,
+        ToggleResponse,
+        SideBySide
     ]
 );
+
+/// Narrower than this, the response goes under the request whatever `side_by_side` says.
+const NARROW: f32 = 1000.0;
 
 pub fn bind(cx: &mut App) {
     let mac = cx.platform_info().is_mac();
@@ -82,7 +90,16 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(key("cmd-o", "ctrl-o"), ImportAny, Some("ApiWindow")),
         KeyBinding::new("enter", Confirm, Some("Question")),
         KeyBinding::new("escape", Dismiss, Some("Question")),
+        KeyBinding::new(key("cmd-f", "ctrl-f"), FindInResponse, Some("ApiWindow")),
+        // VS Code's key for its bottom panel.
+        KeyBinding::new(key("cmd-j", "ctrl-j"), ToggleResponse, Some("ApiWindow")),
+        KeyBinding::new(
+            key("cmd-alt-v", "ctrl-alt-v"),
+            SideBySide,
+            Some("ApiWindow"),
+        ),
     ]);
+    crate::find::bind(cx);
 }
 
 pub struct ApiWindow {
@@ -115,8 +132,9 @@ pub struct ApiWindow {
     pub asserts: Entity<KvTable>,
     /// The request whose draft the fields show.
     shown: Option<PathBuf>,
-    /// What the response pane shows: status, body length, time.
-    shown_response: Option<(u16, usize, Duration)>,
+    pub(crate) resp: ResponsePane,
+    /// The main area is too narrow for the response beside the request.
+    pub(crate) narrow: bool,
     pub focus: FocusHandle,
     pub(crate) question: FocusHandle,
     pub name: Entity<InputState>,
@@ -164,6 +182,7 @@ impl ApiWindow {
         let url =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/users"));
         let response = cx.new(|cx| EditorState::new(window, cx).line_number(true));
+        let resp = Self::new_response_pane(&response, window, cx);
         let name = cx.new(|cx| InputState::new(window, cx));
         let folder = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let params = cx.new(|cx| KvTable::new("params", true, window, cx));
@@ -205,6 +224,8 @@ impl ApiWindow {
                 this.sync(window, cx);
                 cx.notify();
             }),
+            cx.subscribe_in(&resp.find, window, Self::find_event),
+            cx.subscribe_in(&resp.filter, window, Self::json_filter_event),
         ];
         let streams = StreamUi::new(window, cx);
         let settings_ui = SettingsFields::new(window, cx);
@@ -236,7 +257,8 @@ impl ApiWindow {
             vars,
             asserts,
             shown: None,
-            shown_response: None,
+            resp,
+            narrow: false,
             focus,
             question: cx.focus_handle(),
             name,
@@ -313,24 +335,7 @@ impl ApiWindow {
         if self.shown_tree != self.wb.tree_changes {
             self.reload_tree(cx);
         }
-        let view = self
-            .wb
-            .response
-            .as_ref()
-            .and_then(|s| s.result.as_ref().ok());
-        let key = view.map(|v| (v.head.status, v.text.len(), v.head.elapsed));
-        if key != self.shown_response {
-            let text = view.map_or(String::new(), |v| v.text.clone());
-            let lang = match view.is_some_and(|v| v.json) {
-                true => "json",
-                false => "text",
-            };
-            self.response.update(cx, |r, cx| {
-                r.set_highlighter(lang, cx);
-                r.set_value(text, window, cx);
-            });
-            self.shown_response = key;
-        }
+        self.sync_response(window, cx);
         self.sync_request(window, cx);
         self.sync_stream(window, cx);
         self.sync_folder(window, cx);
@@ -503,77 +508,95 @@ impl ApiWindow {
         }
     }
 
+    /// The request and its response: beside it or under it (stacked when narrow), or
+    /// folded to a strip or a bar.
+    fn split(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let beside = self.wb.side_by_side && !self.narrow;
+        if self.wb.hide_response {
+            let request = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.request_pane(cx));
+            let folded = self.folded_response(beside, cx);
+            return match beside {
+                true => div()
+                    .id("split-folded")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(request)
+                    .child(folded),
+                false => div()
+                    .id("split-folded")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(request)
+                    .child(folded),
+            }
+            .into_any_element();
+        }
+        let request = resizable_panel().size_range(px(160.)..Pixels::MAX);
+        let body = match self.streaming() {
+            true => self.stream_pane(cx),
+            false => self.response_pane(cx),
+        };
+        let response = resizable_panel().size_range(px(120.)..Pixels::MAX).child(
+            div()
+                .id("response-pane")
+                .test_support()
+                .size_full()
+                .child(body),
+        );
+        match beside {
+            true => h_resizable("split-side")
+                .child(
+                    request.child(
+                        div()
+                            .id("request-pane")
+                            .test_support()
+                            .size_full()
+                            .child(self.request_pane(cx)),
+                    ),
+                )
+                .child(response)
+                .into_any_element(),
+            false => v_resizable("split")
+                .child(
+                    request.size(px(420.)).child(
+                        div()
+                            .id("request-pane")
+                            .test_support()
+                            .size_full()
+                            .child(self.request_pane(cx)),
+                    ),
+                )
+                .child(response)
+                .into_any_element(),
+        }
+    }
+
     fn method_of(&self, path: &Path) -> Option<String> {
         self.methods
             .get(path.display().to_string().as_str())
             .cloned()
     }
-
-    fn response_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.wb.response.as_ref();
-        let line = match shown.map(|s| &s.result) {
-            Some(Ok(view)) => {
-                let h = &view.head;
-                div()
-                    .flex()
-                    .gap_3()
-                    .text_sm()
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(theme::color(status_rgb(h.status)))
-                            .child(format!("{} {}", h.status, h.reason)),
-                    )
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} ms", h.elapsed.as_millis())),
-                    )
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(human_size(view.raw_size)),
-                    )
-            }
-            Some(Err(e)) => div()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(e.clone()),
-            None => div(),
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(div().px_3().py_2().child(line))
-            .child(match shown {
-                Some(_) => Editor::new(&self.response)
-                    .readonly(true)
-                    .flex_1()
-                    .into_any_element(),
-                None => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t("Send the request to see its response here."))
-                    .into_any_element(),
-            })
-    }
 }
 
 impl Render for ApiWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_rpcs();
-        let response = match self.streaming() {
-            true => self.stream_pane(cx),
-            false => self.response_pane(cx).into_any_element(),
-        };
+        let sidebar = if self.wb.hide_sidebar { 0. } else { 260. };
+        self.narrow = f32::from(window.viewport_size().width) - sidebar < NARROW;
         let page = match (self.folder_in_front(), self.runner_in_front()) {
             (_, true) => self.runner_page(cx),
             (true, _) => self.folder_page(cx),
+            _ => None,
+        };
+        let split = match (&page, &self.wb.open) {
+            (None, Some(_)) => Some(self.split(cx)),
             _ => None,
         };
         let main = match self.wb.open {
@@ -585,20 +608,7 @@ impl Render for ApiWindow {
                 .flex()
                 .flex_col()
                 .child(self.tab_bar(cx))
-                .child(
-                    v_resizable("split")
-                        .child(
-                            resizable_panel()
-                                .size(px(420.))
-                                .size_range(px(160.)..Pixels::MAX)
-                                .child(self.request_pane(cx)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(px(120.)..Pixels::MAX)
-                                .child(response),
-                        ),
-                ),
+                .children(split),
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -634,6 +644,9 @@ impl Render for ApiWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(None, w, cx)))
             .on_action(cx.listener(|this, _: &ImportAny, w, cx| this.open_import(w, cx)))
+            .on_action(cx.listener(|this, _: &FindInResponse, w, cx| this.open_find(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleResponse, w, cx| this.toggle_response(w, cx)))
+            .on_action(cx.listener(|this, _: &SideBySide, w, cx| this.toggle_side_by_side(w, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if this.folder_in_front() {
                     this.wb.close_folder_page(this.wb.folder_at);

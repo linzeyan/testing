@@ -4,11 +4,14 @@ use gpui_kit::{AssetSource, Result, SharedString};
 
 mod cookies;
 mod dialog;
+mod find;
 mod folder;
 mod import;
 mod kv;
+mod preview;
 mod protocols;
 mod request;
+mod response;
 mod runner;
 mod settings;
 mod sidebar;
@@ -21,6 +24,7 @@ gpui_kit::assets::icon_assets!(
     Extra,
     [
         ArrowUpDown,
+        Bookmark,
         Copy,
         CopyPlus,
         Download,
@@ -33,6 +37,8 @@ gpui_kit::assets::icon_assets!(
         LayersPlus,
         PanelLeft,
         Pencil,
+        RotateCcwClock,
+        TextWrap,
         Trash,
         Undo2,
         Upload

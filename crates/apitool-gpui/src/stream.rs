@@ -455,7 +455,7 @@ impl ApiWindow {
     }
 
     /// Redraws once a second while connected, for the connection's clock.
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick_live(&mut self, cx: &mut Context<Self>) {
         if self.streams.ticking {
             return;
         }
@@ -552,7 +552,7 @@ impl ApiWindow {
         }
         self.streams.rows = count;
         if live {
-            self.tick(cx);
+            self.tick_live(cx);
         }
 
         let state = match live {
