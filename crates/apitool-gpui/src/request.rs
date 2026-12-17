@@ -222,8 +222,10 @@ impl ApiWindow {
             .unwrap_or_default();
         let pending = (self.wb.open.as_ref())
             .is_some_and(|o| self.wb.pending.iter().any(|p| p.path == o.path));
-        let live = (self.wb.stream.as_ref())
-            .is_some_and(|s| s.live && self.wb.open.as_ref().is_some_and(|o| o.path == s.path));
+        let session = (self.wb.stream.as_ref())
+            .filter(|s| self.wb.open.as_ref().is_some_and(|o| o.path == s.path));
+        let live = session.is_some_and(|s| s.live);
+        let half_close = session.is_some_and(|s| s.grpc.is_some() && s.outgoing.is_some());
         let this = cx.entity().downgrade();
         let current = method.clone();
         let picker = Button::new("method")
@@ -271,14 +273,53 @@ impl ApiWindow {
             .py_2()
             .child(picker)
             .child(div().flex_1().child(Input::new(&self.url)))
-            .child(
-                Button::new("send")
-                    .primary()
-                    .label(t("Send"))
-                    .loading(pending)
-                    .disabled(self.wb.open.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            )
+            .child(self.send_button(pending, live, half_close, cx))
+    }
+
+    /// Send, or Connect for a stream; while it goes on, what ends it.
+    fn send_button(
+        &self,
+        pending: bool,
+        live: bool,
+        half_close: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let stop = cx.listener(move |this, _, window, cx| {
+            match live {
+                true => this.wb.disconnect(),
+                false => this.wb.cancel(),
+            }
+            this.sync(window, cx);
+            cx.notify();
+        });
+        if half_close {
+            return Button::new("end-stream")
+                .outline()
+                .label(t("End stream"))
+                .tooltip(t("Stop sending; the server can still reply"))
+                .on_click(stop);
+        }
+        if pending || live {
+            let (id, label) = match live {
+                true => ("disconnect", t("Disconnect")),
+                false => ("cancel", t("Cancel")),
+            };
+            return Button::new(id).outline().label(label).on_click(stop);
+        }
+        let d = self.wb.open.as_ref().map(|o| &o.draft);
+        let ready = d.is_some_and(|d| d.method != "GRPC" || !d.rpc.trim().is_empty());
+        let label = match self.streaming() {
+            true => t("Connect"),
+            false => t("Send"),
+        };
+        Button::new("send")
+            .primary()
+            .label(label)
+            .disabled(!ready)
+            .when(!ready && d.is_some(), |b| {
+                b.tooltip(t("Pick a method first (↻ asks the server for them)"))
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
     }
 
     fn req_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -358,6 +399,10 @@ impl ApiWindow {
                 .child(self.asserts.clone())
                 .child(note(t(ASSERTS_HINT)))
                 .into_any_element(),
+            ReqTab::Topics => self.topics_tab(cx),
+            ReqTab::Subjects => self.subjects_tab(cx),
+            ReqTab::Kv => self.kv_tab(cx),
+            ReqTab::Properties => self.properties_tab(cx),
             _ => div().into_any_element(),
         }
     }
@@ -369,6 +414,7 @@ impl ApiWindow {
             .flex_col()
             .child(self.title_row(cx))
             .child(self.url_bar(cx))
+            .child(self.grpc_bar(cx))
             .child(self.req_tabs(cx))
             .child(
                 div()

@@ -19,7 +19,7 @@ use crate::model::{
 use crate::net::{self, Network, ProxyMode};
 use crate::runner::{RunItem, RunOptions};
 use crate::store::{self, Node, Workspace};
-use crate::stream::{self, Event};
+use crate::stream;
 use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::actions::follow;
 use crate::workbench::background::capture_view;
@@ -10490,14 +10490,8 @@ fn stream_ui(
                 for row in rows {
                     let i = filtered.map_or(row, |hits| (hits[row] - log.dropped) as usize);
                     let (at, event) = &log.events[i];
-                    let (badge, color, text) = match event {
-                        Event::Open(t) => ("OPEN", GREEN, t),
-                        Event::Info(t) => ("INFO", Color32::GRAY, t),
-                        Event::In(t) => ("IN", Color32::from_rgb(90, 160, 230), t),
-                        Event::Out(t) => ("OUT", ORANGE, t),
-                        Event::Closed(t) => ("CLOSED", Color32::GRAY, t),
-                        Event::Error(t) => ("ERROR", RED, t),
-                    };
+                    let (badge, color, text) = crate::workbench::palette::event_badge(event);
+                    let color = color.map_or(Color32::GRAY, |[r, g, b]| Color32::from_rgb(r, g, b));
                     let n = log.dropped + i as u64;
                     ui.horizontal(|ui| {
                         ui.set_height(row_h);
@@ -12325,6 +12319,7 @@ mod ui_tests {
     use super::*;
     use crate::script::TestResult;
     use crate::store::{HistoryEntry, State};
+    use crate::stream::Event;
     use crate::workbench::log::{Log, LogFilter};
     use crate::workbench::mcp::reach;
     use crate::workbench::open::MAX_PARKED_RESPONSE;
@@ -15619,22 +15614,7 @@ mod ui_tests {
     /// beside Send goes out as bytes, and the log narrows to received messages and to text.
     #[test]
     fn stream_messages_are_saved_and_the_log_filtered() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let Ok(mut ws) = tungstenite::accept(s) else {
-                        return;
-                    };
-                    while let Ok(m) = ws.read() {
-                        if (m.is_text() || m.is_binary()) && ws.send(m).is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
+        let addr = crate::stream::tests::ws_echo();
         let ws = workspace("stream-filter");
         let path = ws.create_request(&ws.collections(), "socket").unwrap();
         let req = Request {

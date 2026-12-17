@@ -4,8 +4,10 @@ use gpui_kit::{AssetSource, Result, SharedString};
 
 mod dialog;
 mod kv;
+mod protocols;
 mod request;
 mod sidebar;
+mod stream;
 mod theme;
 mod window;
 

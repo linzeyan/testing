@@ -1681,6 +1681,27 @@ pub mod tests {
         );
     }
 
+    /// A WebSocket server that sends back every text and binary message it gets.
+    pub fn ws_echo() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(s) else {
+                        return;
+                    };
+                    while let Ok(m) = ws.read() {
+                        if (m.is_text() || m.is_binary()) && ws.send(m).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
     /// A Socket.IO 2 server (Engine.IO 3) mounted at /rt/ (with `path: "/rt"`). It says
     /// 40 for "/" unasked, answers the client's pings, and drops a client that misses
     /// them for pingInterval + pingTimeout, as engine.io 3 does; after two pings it
