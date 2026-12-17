@@ -2355,6 +2355,7 @@ mod tests {
             include_str!("store.rs"),
             include_str!("sync.rs"),
             include_str!("net.rs"),
+            include_str!("workbench/mcp.rs"),
             include_str!("workbench/response.rs"),
             include_str!("workbench/editor.rs"),
             include_str!("workbench/log.rs"),

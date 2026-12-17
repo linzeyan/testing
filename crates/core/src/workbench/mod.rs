@@ -2,6 +2,7 @@
 
 pub mod editor;
 pub mod log;
+pub mod mcp;
 pub mod response;
 pub mod runner;
 pub mod switcher;
