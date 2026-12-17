@@ -22,7 +22,7 @@ use crate::store::{self, Node, Workspace};
 use crate::stream::{self, Event};
 use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::background::capture_view;
-use crate::workbench::dialogs::{Dialog, Doomed, EnvEditor, NameKind, Next, TreeAction};
+use crate::workbench::dialogs::{Dialog, Doomed, EnvEditor, NameKind, TreeAction};
 use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
     streams, to_bulk, var_lines,
@@ -144,7 +144,10 @@ const MAX_LINE: usize = 4096;
 // Status colours are shared by both themes: each keeps 3:1 contrast on the dark and the
 // light background alike.
 const RED: Color32 = Color32::from_rgb(220, 80, 80);
-const ORANGE: Color32 = Color32::from_rgb(200, 120, 0);
+const ORANGE: Color32 = {
+    let [r, g, b] = crate::workbench::palette::ORANGE;
+    Color32::from_rgb(r, g, b)
+};
 /// A dot in this says something is set inside (a body, auth, scripts); ORANGE's says
 /// unsaved edits. The Send button's blue.
 /// macOS's system blue (light), deep enough for white text on the dark theme too.
@@ -2870,26 +2873,12 @@ impl App {
                 } else {
                     url
                 };
-                // Pasting a curl command (e.g. devtools "Copy as cURL") imports it, like Postman.
-                if url.changed() && open.draft.url.trim_start().starts_with("curl ") {
-                    match crate::curl::from_curl(&open.draft.url) {
-                        Ok(r) => {
-                            let d = &mut open.draft;
-                            (d.method, d.url, d.params) = (r.method, r.url, r.params);
-                            (d.headers, d.body, d.auth) = (r.headers, r.body, r.auth);
-                            d.settings = r.settings;
-                            self.wb.status = t("Imported curl command").into();
-                        }
-                        Err(e) => {
-                            let e = tf("curl import: {}", &[&e]);
-                            (self.wb.status, self.wb.failed) = (e.clone(), e);
-                        }
-                    }
-                } else if url.changed() {
-                    open.draft.params_from_url();
-                }
                 if url.changed() {
-                    open.draft.path_vars_from_url();
+                    match crate::workbench::editor::url_edited(&mut open.draft) {
+                        Some(Ok(said)) => self.wb.status = said,
+                        Some(Err(e)) => (self.wb.status, self.wb.failed) = (e.clone(), e),
+                        None => {}
+                    }
                 }
                 if url.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     send = true;
@@ -3846,22 +3835,7 @@ impl App {
                         let discard = ui.button(t("Discard")).clicked();
                         cancel = ui.button(t("Cancel")).clicked();
                         if save || discard {
-                            then = Some(Box::new(move |app, _| {
-                                if save && !app.wb.save() {
-                                    return; // keep the dialog; the status bar shows why
-                                }
-                                let Some(Dialog::Unsaved(next)) = app.wb.dialog.take() else {
-                                    return;
-                                };
-                                match next {
-                                    Next::Open(path, draft) => app.wb.force_open_with(path, draft),
-                                    Next::Close(path) => {
-                                        if let Some(i) = app.wb.tab_index(&path) {
-                                            app.wb.drop_tab(i);
-                                        }
-                                    }
-                                }
-                            }));
+                            then = Some(Box::new(move |app, _| app.wb.answer_unsaved(save)));
                         }
                     });
                 }

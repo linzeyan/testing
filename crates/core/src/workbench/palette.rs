@@ -1,9 +1,9 @@
-//! The colours both editions give methods and statuses, as RGB.
+//! The colours both editions give methods, statuses and unsaved marks, as RGB.
 
 pub type Rgb = [u8; 3];
 
 const GREEN: Rgb = [40, 150, 70];
-const ORANGE: Rgb = [200, 120, 0];
+pub const ORANGE: Rgb = [200, 120, 0];
 const RED: Rgb = [220, 80, 80];
 const BLUE: Rgb = [70, 140, 230];
 

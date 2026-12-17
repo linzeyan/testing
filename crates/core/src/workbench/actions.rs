@@ -479,6 +479,25 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// Save or Discard in the unsaved-changes question, then what it held up. A failed
+    /// save keeps the question; the status bar says why.
+    pub fn answer_unsaved(&mut self, save: bool) {
+        if save && !self.save() {
+            return;
+        }
+        let Some(Dialog::Unsaved(next)) = self.dialog.take() else {
+            return;
+        };
+        match next {
+            Next::Open(path, draft) => self.force_open_with(path, draft),
+            Next::Close(path) => {
+                if let Some(i) = self.tab_index(&path) {
+                    self.drop_tab(i);
+                }
+            }
+        }
+    }
+
     pub fn tab_dirty(&self, i: usize) -> bool {
         let path = &self.tabs[i].path;
         match &self.tabs[i].parked {

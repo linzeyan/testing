@@ -981,6 +981,10 @@ const ZH_TW: &[(&str, &str)] = &[
         "On: a clicked field joins the query, so one query can ask for several. Off: a root field replaces the query.",
         "開啟：點的欄位會加進查詢，一個查詢可同時查多個。關閉：點根欄位會取代整個查詢。",
     ),
+    (
+        "Open a request from the list, or make one with New request.",
+        "從列表開啟請求，或用「新增請求」建立一個。",
+    ),
     ("Open in browser", "在瀏覽器開啟"),
     ("Open in new tab", "在新分頁開啟"),
     ("Open tabs", "已開啟的分頁"),
@@ -1218,6 +1222,10 @@ const ZH_TW: &[(&str, &str)] = &[
         "傳送時會開啟瀏覽器登入，提供者會把權杖直接交回本機。權杖會重複使用直到過期或被拒，之後需重新登入（implicit 授權沒有 refresh token）。",
     ),
     ("Send request", "傳送請求"),
+    (
+        "Send the request to see its response here.",
+        "傳送請求後，回應會顯示在這裡。",
+    ),
     (
         "Send stored cookies and keep the ones the server sets",
         "送出已存的 Cookie，並保留伺服器設定的 Cookie",
@@ -2368,6 +2376,7 @@ mod tests {
             include_str!("workbench/vars.rs"),
             include_str!("workbench/actions.rs"),
             include_str!("workbench/background.rs"),
+            include_str!("../../apitool-gpui/src/window.rs"),
         ];
         let mut wrapped = std::collections::BTreeSet::new();
         for src in sources {

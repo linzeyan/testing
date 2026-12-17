@@ -299,3 +299,26 @@ pub fn streams(req: &Request, rpcs: &Rpcs) -> bool {
         || rpc_of(req, rpcs).is_some_and(|r| r.client_streaming || r.server_streaming)
         || stream::subscribes(req)
 }
+
+/// What typing into the URL field does beyond the text. A pasted curl command (devtools
+/// "Copy as cURL") is imported, as in Postman; otherwise the query table follows the URL.
+/// Gives the status line for an import: `Ok` to show, `Err` a failure.
+pub fn url_edited(draft: &mut Request) -> Option<Result<String, String>> {
+    let said = match draft.url.trim_start().starts_with("curl ") {
+        true => Some(match crate::curl::from_curl(&draft.url) {
+            Ok(r) => {
+                (draft.method, draft.url, draft.params) = (r.method, r.url, r.params);
+                (draft.headers, draft.body, draft.auth) = (r.headers, r.body, r.auth);
+                draft.settings = r.settings;
+                Ok(t("Imported curl command").to_owned())
+            }
+            Err(e) => Err(tf("curl import: {}", &[&e])),
+        }),
+        false => {
+            draft.params_from_url();
+            None
+        }
+    };
+    draft.path_vars_from_url();
+    said
+}
