@@ -265,3 +265,98 @@ fn cmd_enter_and_enter_send(cx: &mut TestAppContext) {
         );
     }
 }
+
+fn type_into(
+    input: gpui_kit::EntityId,
+    text: &str,
+    handle: WindowHandle<Root>,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("input", input), cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    settle(handle, cx);
+}
+
+/// Cmd+N asks for a name, then the new request opens in a tab, beside the open one.
+#[gpui_kit::test]
+fn new_request_asks_its_name_and_opens_beside_the_open_one(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("new", "https://example.test/users");
+    let api = ws.create_folder(&ws.collections(), "api").unwrap();
+    let inner = ws.create_request(&api, "health").unwrap();
+    let (handle, view) = open(ws, cx);
+    show(&view, inner, handle, cx);
+    press("secondary-n", handle, cx);
+    let asked = view.read_with(cx, |v, _| v.wb.dialog.is_some());
+    assert!(asked);
+    cx.update_window(handle.into(), |_, window, cx| window.input("orders", cx))
+        .unwrap();
+    settle(handle, cx);
+    press("enter", handle, cx);
+    let (dialog, open, name, tabs) = view.read_with(cx, |v, _| {
+        let open = v.wb.open.as_ref().map(|o| o.path.clone()).unwrap();
+        let name = v.wb.name_of(&open);
+        (v.wb.dialog.is_some(), open, name, v.wb.tabs.len())
+    });
+    assert!(!dialog);
+    assert_eq!(name, "orders");
+    assert_eq!(open.parent(), Some(api.as_path()));
+    // The clean preview tab "health" was in gives way to it.
+    assert_eq!(tabs, 1);
+}
+
+/// Escape leaves the name dialog and makes nothing.
+#[gpui_kit::test]
+fn escape_cancels_a_new_request(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("cancel", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    press("secondary-n", handle, cx);
+    cx.update_window(handle.into(), |_, window, cx| window.input("orders", cx))
+        .unwrap();
+    settle(handle, cx);
+    press("escape", handle, cx);
+    let (dialog, requests) = view.read_with(cx, |v, _| (v.wb.dialog.is_some(), v.wb.names.len()));
+    assert_eq!((dialog, requests), (false, 1));
+}
+
+/// The collection button makes a top-level folder under the name typed.
+#[gpui_kit::test]
+fn new_collection_button_makes_a_top_level_folder(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("collection", "https://example.test/users");
+    let top = ws.collections();
+    let (handle, view) = open(ws, cx);
+    click("new-collection", handle, cx);
+    cx.update_window(handle.into(), |_, window, cx| window.input("billing", cx))
+        .unwrap();
+    settle(handle, cx);
+    click("name-submit", handle, cx);
+    let made = view.read_with(cx, |v, _| v.wb.ws.exists(&top.join("billing")));
+    assert!(made);
+    let rows = view.read_with(cx, |v, cx| {
+        let tree = v.tree.read(cx);
+        (0..)
+            .map_while(|i| tree.entry(i).map(|e| e.item().label.to_string()))
+            .collect::<Vec<_>>()
+    });
+    assert!(rows.contains(&"billing".to_owned()), "{rows:?}");
+}
+
+/// Typing in the filter leaves only the requests whose names match, their folders open.
+#[gpui_kit::test]
+fn filter_narrows_the_tree(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("filter", "https://example.test/users");
+    let api = ws.create_folder(&ws.collections(), "api").unwrap();
+    ws.create_request(&api, "orders").unwrap();
+    let (handle, view) = open(ws, cx);
+    let filter = view.read_with(cx, |v, _| v.filter.entity_id());
+    type_into(filter, "ORD", handle, cx);
+    let rows = view.read_with(cx, |v, cx| {
+        let tree = v.tree.read(cx);
+        (0..)
+            .map_while(|i| tree.entry(i).map(|e| e.item().label.to_string()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows, ["api", "orders"]);
+}

@@ -1,5 +1,33 @@
+use std::borrow::Cow;
+
+use gpui_kit::{AssetSource, Result, SharedString};
+
+mod dialog;
+mod sidebar;
 mod theme;
 mod window;
+
+gpui_kit::assets::icon_assets!(Extra, [FilePlus, LayersPlus]);
+
+/// The component icons, and the few more the window uses.
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match Extra.load(path)? {
+            Some(svg) => Ok(Some(svg)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut all = gpui_kit::assets::Assets.list(path)?;
+        all.extend(Extra.list(path)?);
+        all.sort();
+        all.dedup();
+        Ok(all)
+    }
+}
 
 fn main() {
     let ws = match apitool_core::store::open_workspace(None) {
@@ -9,12 +37,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            window::open(ws, cx);
-        });
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        window::open(ws, cx);
+    });
 }
 
 #[cfg(test)]

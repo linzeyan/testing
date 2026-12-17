@@ -1,0 +1,232 @@
+use apitool_core::i18n::{t, tf};
+use apitool_core::workbench::dialogs::Dialog;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::window::{ApiWindow, Confirm, Dismiss};
+
+type Folders = SelectState<Vec<SharedString>>;
+
+impl ApiWindow {
+    /// Fills the name dialog's fields when it opens, and moves the focus into a dialog and
+    /// back out of it.
+    pub(crate) fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let naming = matches!(self.wb.dialog, Some(Dialog::Name { .. }));
+        if naming && !self.naming {
+            self.folders = self.wb.name_folders();
+            let labels: Vec<SharedString> = (self.folders.iter())
+                .map(|(label, _)| label.clone().into())
+                .collect();
+            let at = match &mut self.wb.dialog {
+                Some(Dialog::Name { kind, .. }) => (kind.folder_mut().map(|f| f.clone()))
+                    .and_then(|f| self.folders.iter().position(|(_, p)| *p == f)),
+                _ => None,
+            };
+            self.folder.update(cx, |select, cx| {
+                select.set_items(labels, window, cx);
+                select.set_selected_index(at.map(IndexPath::new), window, cx);
+            });
+            let name = match &self.wb.dialog {
+                Some(Dialog::Name { name, .. }) => name.clone(),
+                _ => String::new(),
+            };
+            self.name.update(cx, |input, cx| {
+                input.set_value(name, window, cx);
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        self.naming = naming;
+        let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_)));
+        if asking && !self.question.is_focused(window) {
+            window.focus(&self.question, cx);
+        } else if self.wb.dialog.is_none()
+            && (self.question.is_focused(window)
+                || self.name.read(cx).focus_handle(cx).is_focused(window))
+        {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(crate) fn name_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (InputEvent::Change, Some(Dialog::Name { name, .. })) = (event, &mut self.wb.dialog)
+        {
+            *name = input.read(cx).value().to_string();
+        }
+    }
+
+    pub(crate) fn folder_event(
+        &mut self,
+        _: &Entity<Folders>,
+        event: &SelectEvent<Vec<SharedString>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let SelectEvent::Confirm(Some(label)) = event else {
+            return;
+        };
+        let picked = self
+            .folders
+            .iter()
+            .find(|(l, _)| l.as_str() == label.as_ref());
+        if let (Some((_, path)), Some(Dialog::Name { kind, .. })) = (picked, &mut self.wb.dialog)
+            && let Some(folder) = kind.folder_mut()
+        {
+            *folder = path.clone();
+        }
+    }
+
+    /// Enter in a dialog: what its main button does.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.wb.dialog {
+            Some(Dialog::Unsaved(_)) => self.wb.answer_unsaved(true),
+            Some(Dialog::Name { .. }) => drop(self.wb.submit_name()),
+            _ => {}
+        }
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wb.dialog = None;
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wb.answer_unsaved(false);
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    fn card(cx: &App) -> Div {
+        div()
+            .w(px(360.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(cx.theme().radius_lg)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+    }
+
+    fn buttons(cancel: Button, rest: impl IntoIterator<Item = Button>) -> Div {
+        div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(cancel)
+            .children(rest)
+    }
+
+    fn unsaved_card(&self, cx: &mut Context<Self>) -> Div {
+        let name = self.wb.open.as_ref().map(|o| o.name()).unwrap_or_default();
+        Self::card(cx)
+            .child(div().font_semibold().child(t("Unsaved changes")))
+            .child(
+                div()
+                    .text_sm()
+                    .child(tf("Save changes to \"{}\"?", &[&name])),
+            )
+            .child(Self::buttons(
+                Button::new("unsaved-cancel")
+                    .label(t("Cancel"))
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                [
+                    Button::new("unsaved-discard")
+                        .label(t("Discard"))
+                        .on_click(cx.listener(|this, _, w, cx| this.discard(w, cx))),
+                    Button::new("unsaved-save")
+                        .primary()
+                        .label(t("Save"))
+                        .on_click(cx.listener(|this, _, w, cx| this.confirm(w, cx))),
+                ],
+            ))
+    }
+
+    fn name_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Some(Dialog::Name { kind, error, .. }) = &self.wb.dialog else {
+            return None;
+        };
+        let label = |text: &'static str| div().w(px(56.)).flex_none().text_sm().child(text);
+        let field = |name: &'static str, input: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(label(name))
+                .child(div().flex_1().child(input))
+        };
+        let card = Self::card(cx)
+            .child(
+                div()
+                    .font_semibold()
+                    .child(kind.title(&self.wb.ws.collections())),
+            )
+            .when(!self.folders.is_empty(), |card| {
+                card.child(field(
+                    t("Folder"),
+                    Select::new(&self.folder).into_any_element(),
+                ))
+            })
+            .child(field(t("Name"), Input::new(&self.name).into_any_element()))
+            .when(!error.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+            })
+            .child(Self::buttons(
+                Button::new("name-cancel")
+                    .label(t("Cancel"))
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                [Button::new("name-submit")
+                    .primary()
+                    .label(kind.verb())
+                    .on_click(cx.listener(|this, _, w, cx| this.confirm(w, cx)))],
+            ));
+        Some(card)
+    }
+
+    /// The dialog the workbench asks for, over the window. Kinds without a GPUI screen yet
+    /// show nothing.
+    pub(crate) fn dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let card = match &self.wb.dialog {
+            Some(Dialog::Unsaved(_)) => self.unsaved_card(cx),
+            Some(Dialog::Name { .. }) => self.name_card(cx)?,
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("dialog")
+                .key_context("Question")
+                .track_focus(&self.question)
+                .on_action(cx.listener(|this, _: &Confirm, w, cx| this.confirm(w, cx)))
+                .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::hsla(0., 0., 0., 0.3))
+                .child(card),
+        )
+    }
+}

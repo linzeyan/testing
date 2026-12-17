@@ -57,6 +57,8 @@ pub struct Workbench<I, U> {
     pub history_filter: String,
     /// Sidebar filter: requests whose name contains it, and the folders leading to them.
     pub tree_filter: String,
+    /// Counts `set_tree` calls, so a view keeping its own copy of the tree knows to rebuild it.
+    pub tree_changes: u64,
     /// Rows picked with Ctrl or Shift+click; empty while just the open request is.
     pub tree_picked: Vec<PathBuf>,
     /// Set by a drop: the folders above it open on the next frame, so it stays in sight.
@@ -224,6 +226,7 @@ impl<I, U> Workbench<I, U> {
             show_history: false,
             history_filter: String::new(),
             tree_filter: String::new(),
+            tree_changes: 0,
             tree_picked: Vec::new(),
             reveal: None,
             closed: Vec::new(),

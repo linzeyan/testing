@@ -1,10 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use apitool_core::i18n::{t, tf};
-use apitool_core::store::{Node, Workspace};
-use apitool_core::workbench::dialogs::Dialog;
+use apitool_core::i18n::t;
+use apitool_core::store::Workspace;
 use apitool_core::workbench::editor::url_edited;
 use apitool_core::workbench::palette::{ORANGE, method_rgb, status_rgb};
 use apitool_core::workbench::text::{human_size, short_method};
@@ -12,9 +11,9 @@ use apitool_core::workbench::{Repaint, Workbench};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::list::ListItem;
+use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::tree::TreeState;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
@@ -27,7 +26,14 @@ pub type Bench = Workbench<(), ()>;
 
 actions!(
     apitool,
-    [SendRequest, SaveRequest, CloseTab, Confirm, Dismiss]
+    [
+        SendRequest,
+        SaveRequest,
+        CloseTab,
+        NewRequest,
+        Confirm,
+        Dismiss
+    ]
 );
 
 pub fn bind(cx: &mut App) {
@@ -41,6 +47,7 @@ pub fn bind(cx: &mut App) {
         ),
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveRequest, Some("ApiWindow")),
         KeyBinding::new(key("cmd-w", "ctrl-w"), CloseTab, Some("ApiWindow")),
+        KeyBinding::new(key("cmd-n", "ctrl-n"), NewRequest, Some("ApiWindow")),
         KeyBinding::new("enter", Confirm, Some("Question")),
         KeyBinding::new("escape", Dismiss, Some("Question")),
     ]);
@@ -50,7 +57,12 @@ pub struct ApiWindow {
     pub wb: Bench,
     repaint: Repaint,
     pub tree: Entity<TreeState>,
-    methods: HashMap<SharedString, String>,
+    pub(crate) methods: HashMap<SharedString, String>,
+    /// Folders the user opened in the tree, by id; kept across rebuilds.
+    pub(crate) expanded: HashSet<SharedString>,
+    /// `wb.tree_changes` the tree was last built from.
+    pub(crate) shown_tree: u64,
+    pub filter: Entity<InputState>,
     pub url: Entity<InputState>,
     pub response: Entity<EditorState>,
     /// The request whose draft the fields show.
@@ -58,36 +70,14 @@ pub struct ApiWindow {
     /// What the response pane shows: status, body length, time.
     shown_response: Option<(u16, usize, Duration)>,
     pub focus: FocusHandle,
-    question: FocusHandle,
+    pub(crate) question: FocusHandle,
+    pub name: Entity<InputState>,
+    pub(crate) folder: Entity<SelectState<Vec<SharedString>>>,
+    /// The name dialog's folders, as its Select lists them.
+    pub(crate) folders: Vec<(String, PathBuf)>,
+    /// The name dialog's fields hold the dialog's values.
+    pub(crate) naming: bool,
     _subscriptions: Vec<Subscription>,
-}
-
-/// Folders holding the open request start expanded, so it's in sight.
-fn tree_items(
-    nodes: &[Node],
-    open: Option<&Path>,
-    methods: &mut HashMap<SharedString, String>,
-) -> Vec<TreeItem> {
-    (nodes.iter())
-        .map(|node| match node {
-            Node::Folder {
-                name,
-                path,
-                children,
-                ..
-            } => TreeItem::new(path.display().to_string(), name.clone())
-                .folder(true)
-                .expanded(open.is_some_and(|o| o.starts_with(path)))
-                .children(tree_items(children, open, methods)),
-            Node::Request {
-                name, path, method, ..
-            } => {
-                let id: SharedString = path.display().to_string().into();
-                methods.insert(id.clone(), method.clone());
-                TreeItem::new(id, name.clone())
-            }
-        })
-        .collect()
 }
 
 impl ApiWindow {
@@ -114,27 +104,40 @@ impl ApiWindow {
         })
         .detach();
 
-        let mut methods = HashMap::new();
-        let open = wb.open.as_ref().map(|o| o.path.as_path());
-        let items = tree_items(&wb.tree, open, &mut methods);
-        let tree = cx.new(|cx| TreeState::new(cx).items(items));
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter by name")));
         let url =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/users"));
         let response = cx.new(|cx| EditorState::new(window, cx).line_number(true));
-        let subscriptions = vec![cx.subscribe_in(&url, window, Self::url_event)];
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let folder = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&url, window, Self::url_event),
+            cx.subscribe(&tree, Self::tree_event),
+            cx.subscribe_in(&filter, window, Self::filter_event),
+            cx.subscribe_in(&name, window, Self::name_event),
+            cx.subscribe_in(&folder, window, Self::folder_event),
+        ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
             wb,
             repaint,
             tree,
-            methods,
+            methods: HashMap::new(),
+            expanded: HashSet::new(),
+            shown_tree: u64::MAX,
+            filter,
             url,
             response,
             shown: None,
             shown_response: None,
             focus,
             question: cx.focus_handle(),
+            name,
+            folder,
+            folders: Vec::new(),
+            naming: false,
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -171,7 +174,7 @@ impl ApiWindow {
     }
 
     /// Puts what the workbench holds into the fields that keep their own copy.
-    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self
             .wb
             .open
@@ -181,6 +184,13 @@ impl ApiWindow {
             let url = open.as_ref().map_or(String::new(), |(_, u)| u.clone());
             self.url.update(cx, |u, cx| u.set_value(url, window, cx));
             self.shown = open.map(|(p, _)| p);
+            if let Some(path) = self.shown.clone() {
+                self.reveal(&path);
+            }
+            self.shown_tree = u64::MAX;
+        }
+        if self.shown_tree != self.wb.tree_changes {
+            self.reload_tree(cx);
         }
         let view = self
             .wb
@@ -200,38 +210,17 @@ impl ApiWindow {
             });
             self.shown_response = key;
         }
-        let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_)));
-        if asking && !self.question.is_focused(window) {
-            window.focus(&self.question, cx);
-        } else if !asking && self.question.is_focused(window) {
-            window.focus(&self.focus, cx);
-        }
+        self.sync_dialog(window, cx);
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wb.save();
-        self.reload_tree(cx);
-        cx.notify();
-    }
-
-    fn reload_tree(&mut self, cx: &mut Context<Self>) {
-        let open = self.wb.open.as_ref().map(|o| o.path.as_path());
-        let items = tree_items(&self.wb.tree, open, &mut self.methods);
-        self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
-    }
-
-    pub fn close_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.wb.close_tab(&path);
         self.sync(window, cx);
         cx.notify();
     }
 
-    fn answer(&mut self, save: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
-        match save {
-            Some(save) => self.wb.answer_unsaved(save),
-            None => self.wb.dialog = None,
-        }
-        self.reload_tree(cx);
+    pub fn close_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.wb.close_tab(&path);
         self.sync(window, cx);
         cx.notify();
     }
@@ -248,7 +237,7 @@ impl ApiWindow {
         cx.notify();
     }
 
-    fn method_label(method: &str) -> Div {
+    pub(crate) fn method_label(method: &str) -> Div {
         let color = method_rgb(method).map_or(gpui_kit::hsla(0., 0., 0.55, 1.), theme::color);
         div()
             .w(px(40.))
@@ -257,47 +246,6 @@ impl ApiWindow {
             .font_semibold()
             .text_color(color)
             .child(short_method(method).to_owned())
-    }
-
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let methods = self.methods.clone();
-        let open = self.wb.open.as_ref().map(|o| o.path.display().to_string());
-        div()
-            .id("sidebar")
-            .w(px(260.))
-            .h_full()
-            .flex_none()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(tree(&self.tree, move |ix, entry, _, _, _| {
-                let item = entry.item();
-                let id = item.id.clone();
-                let mark = match (entry.is_folder(), entry.is_expanded()) {
-                    (true, true) => "▾",
-                    (true, false) => "▸",
-                    _ => "",
-                };
-                let row = div().flex().items_center().gap_1().text_sm();
-                let row = match methods.get(&id) {
-                    Some(method) => row.child(Self::method_label(method)),
-                    None => row.child(div().w(px(12.)).child(mark)),
-                };
-                let this = this.clone();
-                let request = methods.contains_key(&id);
-                ListItem::new(("row", ix))
-                    .selected(open.as_deref() == Some(id.as_ref()))
-                    .pl(px(8. + 14. * entry.depth() as f32))
-                    .py(px(2.))
-                    .child(row.child(item.label.clone()))
-                    .on_click(move |_, window, cx| {
-                        if request {
-                            let path = PathBuf::from(id.as_ref());
-                            let _ = this.update(cx, |this, cx| this.open(path, window, cx));
-                        }
-                    })
-            }))
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -441,71 +389,6 @@ impl ApiWindow {
     }
 }
 
-impl ApiWindow {
-    fn question(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if !matches!(self.wb.dialog, Some(Dialog::Unsaved(_))) {
-            return None;
-        }
-        let name = self.wb.open.as_ref().map(|o| o.name()).unwrap_or_default();
-        let card = div()
-            .w(px(360.))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .rounded(cx.theme().radius_lg)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .child(div().font_semibold().child(t("Unsaved changes")))
-            .child(
-                div()
-                    .text_sm()
-                    .child(tf("Save changes to \"{}\"?", &[&name])),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("unsaved-cancel")
-                            .label(t("Cancel"))
-                            .on_click(cx.listener(|this, _, w, cx| this.answer(None, w, cx))),
-                    )
-                    .child(
-                        Button::new("unsaved-discard").label(t("Discard")).on_click(
-                            cx.listener(|this, _, w, cx| this.answer(Some(false), w, cx)),
-                        ),
-                    )
-                    .child(
-                        Button::new("unsaved-save")
-                            .primary()
-                            .label(t("Save"))
-                            .on_click(cx.listener(|this, _, w, cx| this.answer(Some(true), w, cx))),
-                    ),
-            );
-        Some(
-            div()
-                .id("question")
-                .key_context("Question")
-                .track_focus(&self.question)
-                .on_action(cx.listener(|this, _: &Confirm, w, cx| this.answer(Some(true), w, cx)))
-                .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.answer(None, w, cx)))
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui_kit::hsla(0., 0., 0., 0.3))
-                .child(card),
-        )
-    }
-}
-
 impl Render for ApiWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = match self.wb.open {
@@ -532,7 +415,12 @@ impl Render for ApiWindow {
             .key_context("ApiWindow")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SendRequest, w, cx| this.send(w, cx)))
-            .on_action(cx.listener(|this, _: &SaveRequest, _, cx| this.save(cx)))
+            .on_action(cx.listener(|this, _: &SaveRequest, w, cx| this.save(w, cx)))
+            .on_action(cx.listener(|this, _: &NewRequest, w, cx| {
+                this.wb.new_request();
+                this.sync(w, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if let Some(open) = &this.wb.open {
                     let path = open.path.clone();
@@ -546,7 +434,7 @@ impl Render for ApiWindow {
             .text_color(cx.theme().foreground)
             .child(self.sidebar(cx))
             .child(main)
-            .children(self.question(cx))
+            .children(self.dialog(cx))
     }
 }
 

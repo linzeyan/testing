@@ -21,8 +21,9 @@ use crate::runner::{RunItem, RunOptions};
 use crate::store::{self, Node, Workspace};
 use crate::stream::{self, Event};
 use crate::varedit::{self, Complete, Picked, var_edit};
+use crate::workbench::actions::follow;
 use crate::workbench::background::capture_view;
-use crate::workbench::dialogs::{Dialog, Doomed, EnvEditor, NameKind, TreeAction};
+use crate::workbench::dialogs::{Dialog, Doomed, NameKind, TreeAction};
 use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
     streams, to_bulk, var_lines,
@@ -349,43 +350,9 @@ impl App {
         Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
     }
 
-    /// `add` appends empty rows for these keys, e.g. the undefined names in the URL.
     fn open_env_editor(&mut self, env: Option<String>, add: &[String]) {
-        let loaded = self.wb.ws.load_env(env.as_deref()).and_then(|vars| {
-            let scope = self.wb.ws.load_scope(env.as_deref())?;
-            let parent = match env {
-                Some(_) => {
-                    Inherited::default().under(Source::Globals, &self.wb.ws.load_scope(None)?)
-                }
-                None => Inherited::default(),
-            };
-            Ok((vars, scope, parent))
-        });
-        match loaded {
-            Ok(((mut shared, secret), scope, parent)) => {
-                let saved = (shared.clone(), secret.clone(), scope.clone());
-                for key in add {
-                    shared.push(KeyValue::new(key.clone(), ""));
-                }
-                // Ready to type: the value of the first added row, else the blank row's key.
-                let (row, col) = match add.len() {
-                    0 => (shared.len(), 0),
-                    n => (shared.len() - n, 1),
-                };
-                self.focus_request = Some(egui::Id::new(("env-shared", row, col)));
-                self.wb.env_editor = Some(EnvEditor {
-                    env,
-                    shared,
-                    secret,
-                    scope,
-                    saved,
-                    parent,
-                    tab: FolderTab::Vars,
-                    error: String::new(),
-                    confirm_discard: false,
-                });
-            }
-            Err(e) => self.wb.fail(e),
+        if let Some(cell) = self.wb.open_env_editor(env, add) {
+            self.focus_request = Some(egui::Id::new(("env-shared", cell.0, cell.1)));
         }
     }
 
@@ -471,29 +438,10 @@ impl App {
         }
     }
 
-    /// Keeps tabs (and their unsaved drafts) pointing at moved or renamed files.
     fn follow_move(&mut self, old: &Path, new: &Path) {
-        let moved = |p: &mut PathBuf| {
-            if p == old {
-                *p = new.to_owned();
-            } else if let Ok(rest) = p.strip_prefix(old) {
-                *p = new.join(rest);
-            }
-        };
-        let parked = self.wb.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
-        let opens = self.wb.open.iter_mut().chain(parked.map(|p| &mut p.open));
-        opens.for_each(|o| moved(&mut o.path));
-        self.wb.tabs.iter_mut().for_each(|t| moved(&mut t.path));
-        self.wb.closed.iter_mut().for_each(|(p, _)| moved(p));
+        self.wb.follow_move(old, new);
         // The same request still: it keeps its undo history.
-        self.editing.iter_mut().for_each(moved);
-        self.wb.tree_folder.iter_mut().for_each(moved);
-        for ed in &mut self.wb.folders {
-            moved(&mut ed.dir);
-            ed.name = store::folder_name(&self.wb.ws.collections(), &ed.dir);
-        }
-        // Folders' names are where a request's inherited parts say they're from.
-        self.wb.refresh_inherited();
+        self.editing.iter_mut().for_each(|p| follow(p, old, new));
     }
 
     /// After a drag and drop in the tree, with where each went; a reorder in place keeps
@@ -532,104 +480,13 @@ impl App {
         }
     }
 
-    /// Like Postman: the original keeps what was saved, and this tab, response included,
-    /// becomes the new request.
-    fn save_as(&mut self, old: &Path, folder: &Path, name: &str) -> Result<PathBuf, String> {
-        let new = store::new_request_in(folder);
-        let name = store::request_name(name)?;
-        let Some(open) = self.wb.open.as_mut().filter(|o| o.path == old) else {
-            return Err(t("The request isn't open any more").into());
-        };
-        open.draft.name = name;
-        self.wb.ws.save_request(&new, &open.draft)?;
-        open.saved = open.draft.clone();
-        self.follow_move(old, &new);
-        // Another folder passes down other variables, auth and scripts.
-        self.wb.refresh_inherited();
-        self.wb.reveal = Some(new.clone());
-        self.wb.status = tf("Saved as \"{}\"", &[&self.wb.ws.display_name(&new)]);
-        Ok(new)
-    }
-
     fn submit_name(&mut self) {
-        let Some(Dialog::Name { kind, name, .. }) = &mut self.wb.dialog else {
-            return;
-        };
-        let name = name.trim().to_owned();
-        let result = match kind {
-            NameKind::NewRequest(dir) => self.wb.ws.create_request(dir, &name).map(Some),
-            NameKind::Captured { folder, request } => (self.wb.ws.create_request(folder, &name))
-                .and_then(|path| {
-                    request.name = name.clone();
-                    self.wb.ws.save_request(&path, request).map(|()| Some(path))
-                }),
-            NameKind::NewFolder(dir) => self.wb.ws.create_folder(dir, &name).map(|_| None),
-            // Never overwrite: an existing name would silently wipe that environment.
-            NameKind::NewEnv | NameKind::DuplicateEnv(_) if self.wb.envs.contains(&name) => {
-                Err(tf("Environment \"{}\" already exists", &[&name]))
-            }
-            NameKind::NewEnv => self.wb.ws.save_env(Some(&name), &[], &[]).map(|()| None),
-            NameKind::DuplicateEnv(from) => self
-                .wb
-                .ws
-                .load_env(Some(from))
-                .and_then(|(shared, secret)| self.wb.ws.save_env(Some(&name), &shared, &secret))
-                .and_then(|()| {
-                    self.wb
-                        .ws
-                        .save_scope(Some(&name), &self.wb.ws.load_scope(Some(from))?)
-                })
-                .map(|()| None),
-            NameKind::Rename(old) => {
-                let old = old.clone();
-                self.wb.ws.rename(&old, &name).map(|new| {
-                    self.follow_move(&old, &new);
-                    // A request's name is a field of it: its tab saves what it holds, so
-                    // a tab still holding the old name put it back on the next Ctrl+S.
-                    if store::is_request(&new)
-                        && let Ok(stored) = self.wb.ws.load_request(&new)
-                    {
-                        let parked = self.wb.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
-                        let opens = self.wb.open.iter_mut().chain(parked.map(|p| &mut p.open));
-                        for o in opens.filter(|o| o.path == new) {
-                            o.saved.name.clone_from(&stored.name);
-                            o.draft.name.clone_from(&stored.name);
-                        }
-                    }
-                    None
-                })
-            }
-            NameKind::SaveAs { old, folder } => {
-                let (old, folder) = (old.clone(), folder.clone());
-                self.save_as(&old, &folder, &name).map(|_| None)
-            }
-            NameKind::NewVar { .. } if name.is_empty() => Err(t("A variable needs a name").into()),
-            NameKind::NewVar { env, value, secret } => {
-                let (env, value, secret) = (env.clone(), value.clone(), *secret);
-                self.wb
-                    .set_var(env.as_deref(), &name, &value, secret)
-                    .map(|()| None)
-            }
-        };
-        let Some(Dialog::Name { kind, error, .. }) = &mut self.wb.dialog else {
-            return;
-        };
-        match result {
-            Err(e) => *error = e,
-            Ok(created) => {
-                let new_env = matches!(kind, NameKind::NewEnv | NameKind::DuplicateEnv(_));
-                self.wb.dialog = None;
-                self.wb.reload();
-                self.wb.save_state();
-                if new_env {
-                    self.wb.set_env(Some(name.clone()));
-                    // A new environment is only useful once it has variables.
-                    self.open_env_editor(Some(name), &[]);
-                }
-                if let Some(path) = created {
-                    self.wb.activate(path, true);
-                }
-            }
+        let named = self.wb.submit_name();
+        if let Some((old, new)) = named.moved {
+            self.editing.iter_mut().for_each(|p| follow(p, &old, &new));
+        }
+        if let Some(cell) = named.env_cell {
+            self.focus_request = Some(egui::Id::new(("env-shared", cell.0, cell.1)));
         }
     }
 }
@@ -3579,6 +3436,7 @@ impl App {
             Some(Dialog::Confirm(Doomed::Cookies)) => self.wb.cookies.rows().len(),
             _ => 0,
         };
+        let folders = self.wb.name_folders();
         let Some(dialog) = &mut self.wb.dialog else {
             return;
         };
@@ -3595,22 +3453,6 @@ impl App {
             _ => Vec::new(),
         };
         let tabs: Vec<&PathBuf> = self.wb.tabs.iter().map(|t| &t.path).collect();
-        let folders: Vec<(String, PathBuf)> = match dialog {
-            Dialog::Name {
-                kind: NameKind::SaveAs { .. } | NameKind::NewRequest(_) | NameKind::Captured { .. },
-                ..
-            } => {
-                let root = self.wb.ws.collections();
-                let mut found = vec![(t("(top level)").to_owned(), root.clone())];
-                let all = switch_targets(&self.wb.tree, &root, &[]).into_iter();
-                found.extend(all.filter_map(|(label, _, go, _)| match go {
-                    Go::Folder(dir) => Some((label, dir)),
-                    _ => None,
-                }));
-                found
-            }
-            _ => Vec::new(),
-        };
         // One id per kind of dialog: shared, the next dialog inherited the last one's
         // remembered sizes (the shortcut list opened 160 px tall after Import).
         let id = egui::Id::new(("dialog", std::mem::discriminant(dialog)));
@@ -3633,16 +3475,7 @@ impl App {
             ui.set_width(dialog_width(ui, width));
             match dialog {
                 Dialog::Name { kind, name, error } => {
-                    ui.heading(match kind {
-                        NameKind::NewRequest(_) | NameKind::Captured { .. } => t("New request"),
-                        NameKind::NewFolder(dir) if *dir == collections => t("New collection"),
-                        NameKind::NewFolder(_) => t("New folder"),
-                        NameKind::Rename(_) => t("Rename"),
-                        NameKind::SaveAs { .. } => t("Save as"),
-                        NameKind::NewEnv => t("New environment"),
-                        NameKind::DuplicateEnv(_) => t("Duplicate environment"),
-                        NameKind::NewVar { .. } => t("New variable"),
-                    });
+                    ui.heading(kind.title(&collections));
                     if let NameKind::NewVar { value, secret, .. } = kind {
                         ui.label(RichText::new(clip(value, 120)).monospace().weak());
                         ui.checkbox(secret, t("Secret")).on_hover_text(t(
@@ -3657,10 +3490,7 @@ impl App {
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            if let NameKind::SaveAs { folder, .. }
-                            | NameKind::NewRequest(folder)
-                            | NameKind::Captured { folder, .. } = kind
-                            {
+                            if let Some(folder) = kind.folder_mut() {
                                 let shown = (folders.iter())
                                     .find(|(_, p)| p == folder)
                                     .map_or("", |(label, _)| label.as_str());
@@ -3693,13 +3523,7 @@ impl App {
                     if !error.is_empty() {
                         ui.colored_label(RED, error.as_str());
                     }
-                    // The verb, as Postman and Hoppscotch label it: "OK" said nothing of
-                    // what happens, and wasn't translated.
-                    let verb = match kind {
-                        NameKind::Rename(_) => t("Rename"),
-                        NameKind::SaveAs { .. } | NameKind::DuplicateEnv(_) => t("Save"),
-                        _ => t("Create"),
-                    };
+                    let verb = kind.verb();
                     ui.horizontal(|ui| {
                         if ui.add(primary(verb)).clicked() || enter {
                             then = Some(Box::new(|app, _| app.submit_name()));

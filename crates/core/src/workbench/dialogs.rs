@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::t;
 use crate::model::{Folder, Inherited, KeyValue, Request, Scope, SortBy};
 use crate::workbench::editor::Format;
 use crate::workbench::tabs::FolderTab;
@@ -29,6 +30,51 @@ pub enum NameKind {
         folder: PathBuf,
         request: Box<Request>,
     },
+}
+
+impl NameKind {
+    /// `collections`: the workspace's top folder, where a new folder is a collection.
+    pub fn title(&self, collections: &std::path::Path) -> &'static str {
+        match self {
+            Self::NewRequest(_) | Self::Captured { .. } => t("New request"),
+            Self::NewFolder(dir) if dir == collections => t("New collection"),
+            Self::NewFolder(_) => t("New folder"),
+            Self::Rename(_) => t("Rename"),
+            Self::SaveAs { .. } => t("Save as"),
+            Self::NewEnv => t("New environment"),
+            Self::DuplicateEnv(_) => t("Duplicate environment"),
+            Self::NewVar { .. } => t("New variable"),
+        }
+    }
+
+    /// The verb, as Postman and Hoppscotch label it: "OK" said nothing of what happens,
+    /// and wasn't translated.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Self::Rename(_) => t("Rename"),
+            Self::SaveAs { .. } | Self::DuplicateEnv(_) => t("Save"),
+            _ => t("Create"),
+        }
+    }
+
+    /// The folder it goes in, for those that ask for one.
+    pub fn folder_mut(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::SaveAs { folder, .. }
+            | Self::NewRequest(folder)
+            | Self::Captured { folder, .. } => Some(folder),
+            _ => None,
+        }
+    }
+}
+
+/// What a submitted name did that the window may follow up on.
+#[derive(Default)]
+pub struct Named {
+    /// A rename or Save as: from, to.
+    pub moved: Option<(PathBuf, PathBuf)>,
+    /// A new environment's editor opened, this cell (row, column) ready to type in.
+    pub env_cell: Option<(usize, usize)>,
 }
 
 pub enum Next {

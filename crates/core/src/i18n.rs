@@ -2377,6 +2377,8 @@ mod tests {
             include_str!("workbench/actions.rs"),
             include_str!("workbench/background.rs"),
             include_str!("../../apitool-gpui/src/window.rs"),
+            include_str!("../../apitool-gpui/src/sidebar.rs"),
+            include_str!("../../apitool-gpui/src/dialog.rs"),
         ];
         let mut wrapped = std::collections::BTreeSet::new();
         for src in sources {

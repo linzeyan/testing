@@ -6,17 +6,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::Workbench;
-use super::dialogs::{Dialog, Doomed, FolderEditor, NameKind, Next};
+use super::dialogs::{Dialog, Doomed, EnvEditor, FolderEditor, NameKind, Named, Next};
 use super::editor::Format;
 use super::mcp::reach;
 use super::open::{MAX_PARKED_RESPONSE, Open, Parked, Tab};
 use super::response::{Shown, external_type};
 use super::runner::{RunState, RunnerView, run_order, tree_requests};
+use super::switcher::{Go, switch_targets};
 use super::tabs::{FolderTab, ReqTab};
 use super::tasks::{McpHost, Pending};
 use super::text::{human_size, leaf_name};
 use crate::i18n::{t, tf};
-use crate::model::{Example, Request};
+use crate::model::{Example, Inherited, KeyValue, Request, Source};
 use crate::net;
 use crate::runner::{self, Outcome};
 use crate::script::Changes;
@@ -479,6 +480,194 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// `add` appends empty rows for these keys, e.g. the undefined names in the URL. Gives
+    /// the cell (row, column) ready to type in: the value of the first added row, else the
+    /// blank row's key.
+    pub fn open_env_editor(
+        &mut self,
+        env: Option<String>,
+        add: &[String],
+    ) -> Option<(usize, usize)> {
+        let loaded = self.ws.load_env(env.as_deref()).and_then(|vars| {
+            let scope = self.ws.load_scope(env.as_deref())?;
+            let parent = match env {
+                Some(_) => Inherited::default().under(Source::Globals, &self.ws.load_scope(None)?),
+                None => Inherited::default(),
+            };
+            Ok((vars, scope, parent))
+        });
+        match loaded {
+            Ok(((mut shared, secret), scope, parent)) => {
+                let saved = (shared.clone(), secret.clone(), scope.clone());
+                for key in add {
+                    shared.push(KeyValue::new(key.clone(), ""));
+                }
+                let cell = match add.len() {
+                    0 => (shared.len(), 0),
+                    n => (shared.len() - n, 1),
+                };
+                self.env_editor = Some(EnvEditor {
+                    env,
+                    shared,
+                    secret,
+                    scope,
+                    saved,
+                    parent,
+                    tab: FolderTab::Vars,
+                    error: String::new(),
+                    confirm_discard: false,
+                });
+                Some(cell)
+            }
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
+
+    /// Keeps tabs (and their unsaved drafts) pointing at moved or renamed files.
+    pub fn follow_move(&mut self, old: &Path, new: &Path) {
+        let moved = |p: &mut PathBuf| follow(p, old, new);
+        let parked = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
+        let opens = self.open.iter_mut().chain(parked.map(|p| &mut p.open));
+        opens.for_each(|o| moved(&mut o.path));
+        self.tabs.iter_mut().for_each(|t| moved(&mut t.path));
+        self.closed.iter_mut().for_each(|(p, _)| moved(p));
+        self.tree_folder.iter_mut().for_each(moved);
+        for ed in &mut self.folders {
+            moved(&mut ed.dir);
+            ed.name = store::folder_name(&self.ws.collections(), &ed.dir);
+        }
+        // Folders' names are where a request's inherited parts say they're from.
+        self.refresh_inherited();
+    }
+
+    /// Like Postman: the original keeps what was saved, and this tab, response included,
+    /// becomes the new request.
+    pub fn save_as(&mut self, old: &Path, folder: &Path, name: &str) -> Result<PathBuf, String> {
+        let new = store::new_request_in(folder);
+        let name = store::request_name(name)?;
+        let Some(open) = self.open.as_mut().filter(|o| o.path == old) else {
+            return Err(t("The request isn't open any more").into());
+        };
+        open.draft.name = name;
+        self.ws.save_request(&new, &open.draft)?;
+        open.saved = open.draft.clone();
+        self.follow_move(old, &new);
+        // Another folder passes down other variables, auth and scripts.
+        self.refresh_inherited();
+        self.reveal = Some(new.clone());
+        self.status = tf("Saved as \"{}\"", &[&self.ws.display_name(&new)]);
+        Ok(new)
+    }
+
+    /// Where the name dialog can put what it makes, when it asks for a folder: the top
+    /// level, then every folder, by path.
+    pub fn name_folders(&self) -> Vec<(String, PathBuf)> {
+        let asks = matches!(&self.dialog, Some(Dialog::Name { kind, .. }) if matches!(
+            kind,
+            NameKind::SaveAs { .. } | NameKind::NewRequest(_) | NameKind::Captured { .. }
+        ));
+        if !asks {
+            return Vec::new();
+        }
+        let root = self.ws.collections();
+        let mut found = vec![(t("(top level)").to_owned(), root.clone())];
+        let all = switch_targets(&self.tree, &root, &[]).into_iter();
+        found.extend(all.filter_map(|(label, _, go, _)| match go {
+            Go::Folder(dir) => Some((label, dir)),
+            _ => None,
+        }));
+        found
+    }
+
+    /// Does what the name dialog was for. A failure stays in the dialog, under the name.
+    pub fn submit_name(&mut self) -> Named {
+        let mut named = Named::default();
+        let Some(Dialog::Name { kind, name, .. }) = &mut self.dialog else {
+            return named;
+        };
+        let name = name.trim().to_owned();
+        let result = match kind {
+            NameKind::NewRequest(dir) => self.ws.create_request(dir, &name).map(Some),
+            NameKind::Captured { folder, request } => (self.ws.create_request(folder, &name))
+                .and_then(|path| {
+                    request.name = name.clone();
+                    self.ws.save_request(&path, request).map(|()| Some(path))
+                }),
+            NameKind::NewFolder(dir) => self.ws.create_folder(dir, &name).map(|_| None),
+            // Never overwrite: an existing name would silently wipe that environment.
+            NameKind::NewEnv | NameKind::DuplicateEnv(_) if self.envs.contains(&name) => {
+                Err(tf("Environment \"{}\" already exists", &[&name]))
+            }
+            NameKind::NewEnv => self.ws.save_env(Some(&name), &[], &[]).map(|()| None),
+            NameKind::DuplicateEnv(from) => self
+                .ws
+                .load_env(Some(from))
+                .and_then(|(shared, secret)| self.ws.save_env(Some(&name), &shared, &secret))
+                .and_then(|()| {
+                    self.ws
+                        .save_scope(Some(&name), &self.ws.load_scope(Some(from))?)
+                })
+                .map(|()| None),
+            NameKind::Rename(old) => {
+                let old = old.clone();
+                self.ws.rename(&old, &name).map(|new| {
+                    self.follow_move(&old, &new);
+                    // A request's name is a field of it: its tab saves what it holds, so
+                    // a tab still holding the old name put it back on the next Ctrl+S.
+                    if store::is_request(&new)
+                        && let Ok(stored) = self.ws.load_request(&new)
+                    {
+                        let parked = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
+                        let opens = self.open.iter_mut().chain(parked.map(|p| &mut p.open));
+                        for o in opens.filter(|o| o.path == new) {
+                            o.saved.name.clone_from(&stored.name);
+                            o.draft.name.clone_from(&stored.name);
+                        }
+                    }
+                    named.moved = Some((old, new));
+                    None
+                })
+            }
+            NameKind::SaveAs { old, folder } => {
+                let (old, folder) = (old.clone(), folder.clone());
+                self.save_as(&old, &folder, &name).map(|new| {
+                    named.moved = Some((old, new));
+                    None
+                })
+            }
+            NameKind::NewVar { .. } if name.is_empty() => Err(t("A variable needs a name").into()),
+            NameKind::NewVar { env, value, secret } => {
+                let (env, value, secret) = (env.clone(), value.clone(), *secret);
+                self.set_var(env.as_deref(), &name, &value, secret)
+                    .map(|()| None)
+            }
+        };
+        let Some(Dialog::Name { kind, error, .. }) = &mut self.dialog else {
+            return named;
+        };
+        match result {
+            Err(e) => *error = e,
+            Ok(created) => {
+                let new_env = matches!(kind, NameKind::NewEnv | NameKind::DuplicateEnv(_));
+                self.dialog = None;
+                self.reload();
+                self.save_state();
+                if new_env {
+                    self.set_env(Some(name.clone()));
+                    // A new environment is only useful once it has variables.
+                    named.env_cell = self.open_env_editor(Some(name), &[]);
+                }
+                if let Some(path) = created {
+                    self.activate(path, true);
+                }
+            }
+        }
+        named
+    }
+
     /// Save or Discard in the unsaved-changes question, then what it held up. A failed
     /// save keeps the question; the status bar says why.
     pub fn answer_unsaved(&mut self, save: bool) {
@@ -825,6 +1014,7 @@ impl<I, U> Workbench<I, U> {
         self.names.clear();
         walk(&tree, &mut self.names);
         self.tree = tree;
+        self.tree_changes += 1;
     }
 
     /// A request's or folder's name as the tree shows it.
@@ -1270,5 +1460,14 @@ impl<I, U> Workbench<I, U> {
             || self.runner.is_some() && self.runner_shown
             || self.folder_shown && self.folder_editor().is_some();
         self.code && !page && self.open.is_some()
+    }
+}
+
+/// `p`, or where it is now that `old` moved to `new`.
+pub fn follow(p: &mut PathBuf, old: &Path, new: &Path) {
+    if p == old {
+        *p = new.to_owned();
+    } else if let Ok(rest) = p.strip_prefix(old) {
+        *p = new.join(rest);
     }
 }
