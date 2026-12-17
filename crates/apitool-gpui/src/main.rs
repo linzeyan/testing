@@ -2,14 +2,18 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+mod auth;
 mod dialog;
+mod docs_tab;
 mod kv;
+mod req_settings;
 mod request;
+mod scripts;
 mod sidebar;
 mod theme;
 mod window;
 
-gpui_kit::assets::icon_assets!(Extra, [FilePlus, LayersPlus]);
+gpui_kit::assets::icon_assets!(Extra, [Braces, FilePlus, LayersPlus]);
 
 /// The component icons, and the few more the window uses.
 struct Assets;

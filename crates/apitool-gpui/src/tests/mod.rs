@@ -8,6 +8,9 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 
 use crate::window::ApiWindow;
 
+mod auth;
+mod req_tabs;
+
 /// A workspace of its own with one request, `users`, going to `url`.
 pub(crate) fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
     let dir = std::env::temp_dir().join(format!("apitool-gpui-{name}-{}", std::process::id()));

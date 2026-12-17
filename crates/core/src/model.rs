@@ -268,6 +268,22 @@ impl Settings {
         self.pinned.retain(|p| p != field);
     }
 
+    /// The settings in effect: `inherited`'s, with the ones set here over them.
+    pub fn in_effect(&self, inherited: &Settings) -> Settings {
+        let mut out = inherited.clone();
+        out.overlay(self);
+        out
+    }
+
+    /// Sets here every field `edited` changed from `before` (both `in_effect`).
+    pub fn keep_edits(&mut self, before: &Settings, edited: &Settings, inherited: &Settings) {
+        for f in Self::FIELDS {
+            if !edited.same(before, f) {
+                self.set(edited, f, inherited);
+            }
+        }
+    }
+
     /// The largest message taken in, in bytes; `default` when none is set.
     pub fn max_message(&self, default: usize) -> usize {
         match self.max_message_mb {
@@ -1742,6 +1758,29 @@ impl Request {
         match (&self.auth, &self.inherited.auth) {
             (own, inherited) if own.is_unset() => inherited.as_ref().map_or(&INHERIT, |(_, a)| a),
             (own, _) => own,
+        }
+    }
+
+    /// Whether its Settings tab is as a new request's: how it connects, whatever its kind;
+    /// MQTT, NATS and Socket.IO add their own protocol's settings.
+    pub fn settings_unchanged(&self) -> bool {
+        self.settings.is_default()
+            && match self.method.as_str() {
+                "MQTT" => self.mqtt.with_default_connection() == self.mqtt,
+                "NATS" => self.nats.with_default_connection() == self.nats,
+                "SOCKETIO" => self.socketio.is_default(),
+                _ => true,
+            }
+    }
+
+    /// Its Settings tab as a new request's; MQTT's topics and what it publishes stay.
+    pub fn reset_settings(&mut self) {
+        self.settings = Settings::default();
+        match self.method.as_str() {
+            "MQTT" => self.mqtt = self.mqtt.with_default_connection(),
+            "NATS" => self.nats = self.nats.with_default_connection(),
+            "SOCKETIO" => self.socketio = SocketIo::default(),
+            _ => {}
         }
     }
 

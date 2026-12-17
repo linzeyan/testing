@@ -2367,6 +2367,7 @@ mod tests {
             include_str!("workbench/mcp.rs"),
             include_str!("workbench/response.rs"),
             include_str!("workbench/editor.rs"),
+            include_str!("workbench/forms.rs"),
             include_str!("workbench/log.rs"),
             include_str!("workbench/runner.rs"),
             include_str!("workbench/switcher.rs"),

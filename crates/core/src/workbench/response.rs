@@ -163,6 +163,16 @@ pub struct Shown<I> {
     pub past: Option<i64>,
 }
 
+impl<I> Shown<I> {
+    /// The body as sent, when the server said it is JSON.
+    pub fn json_body(&self) -> Option<&str> {
+        let view = self.result.as_ref().ok()?;
+        let json = (view.head.headers.iter())
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("json"));
+        json.then(|| view.raw())
+    }
+}
+
 /// "application/json" from "application/json; charset=utf-8".
 pub fn media_type(head: &http::Response) -> String {
     let value = (head.headers.iter())

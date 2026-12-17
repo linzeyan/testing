@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use apitool_core::i18n::t;
-use apitool_core::model::METHODS;
+use apitool_core::model::{Auth, METHODS};
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
 use apitool_core::workbench::editor::{ASSERTS_HINT, VARS_HINT, fit_body};
 use apitool_core::workbench::palette::ORANGE;
@@ -127,6 +128,36 @@ impl ApiWindow {
             .update(cx, |t, cx| t.set_rows(&path_vars, window, cx));
         self.headers
             .update(cx, |t, cx| t.set_rows(&headers, window, cx));
+        self.sync_tabs(window, cx);
+    }
+
+    /// Puts the open draft into the Auth, Scripts, Settings, Docs and Examples tabs.
+    fn sync_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.wb.open else {
+            return;
+        };
+        let d = &open.draft;
+        // Only an OAuth 2.0 token is looked up by them.
+        let vars = match d.auth {
+            Auth::OAuth2(_) => self.wb.all_vars(),
+            _ => HashMap::new(),
+        };
+        let json = (self.wb.response.as_ref()).is_some_and(|s| s.json_body().is_some());
+        let (tab, timeout) = (self.wb.script_tab, self.wb.network.timeout_secs);
+        let inherited = d.inherited.auth.as_ref();
+        self.auth.update(cx, |f, cx| {
+            f.set(&d.auth, &d.method, inherited, vars, window, cx)
+        });
+        let scripts = (d.pre_request.as_str(), d.tests.as_str());
+        self.scripts.update(cx, |f, cx| {
+            f.set(scripts, tab, &d.inherited, json, window, cx)
+        });
+        self.settings
+            .update(cx, |f, cx| f.set(d, timeout, window, cx));
+        self.docs
+            .update(cx, |f, cx| f.set(&d.description, window, cx));
+        self.examples
+            .update(cx, |f, cx| f.set(&d.examples, window, cx));
     }
 
     fn title_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -358,6 +389,11 @@ impl ApiWindow {
                 .child(self.asserts.clone())
                 .child(note(t(ASSERTS_HINT)))
                 .into_any_element(),
+            ReqTab::Auth => self.auth.clone().into_any_element(),
+            ReqTab::Scripts => self.scripts.clone().into_any_element(),
+            ReqTab::Settings => self.settings.clone().into_any_element(),
+            ReqTab::Docs => self.docs.clone().into_any_element(),
+            ReqTab::Examples => self.examples.clone().into_any_element(),
             _ => div().into_any_element(),
         }
     }
