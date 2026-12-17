@@ -534,6 +534,7 @@ pub(crate) fn row(view: &Entity<ApiWindow>, name: &str, cx: &mut TestAppContext)
     (rows.iter().position(|r| r == name)).unwrap_or_else(|| panic!("no row {name}: {rows:?}"))
 }
 
+mod chrome;
 mod cookies;
 mod folder;
 mod import;

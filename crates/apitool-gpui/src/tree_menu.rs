@@ -65,10 +65,13 @@ pub(crate) fn row_menu(
             TreeAction::Dialog(Dialog::Delete(picked.clone()))
         }));
     }
+    // Shows the keys beside Rename and Delete, which act on the row the tree is at.
+    let menu = menu.action_context(view.read(cx).focus.clone());
     let p = path.clone();
     let rename = item(this, t("Rename"), Some(Lucide::Pencil), move || {
         TreeAction::Dialog(Dialog::name(NameKind::Rename(p.clone()), name.clone()))
-    });
+    })
+    .action(Box::new(crate::window::Rename));
     let p = path.clone();
     let duplicate = item(this, t("Duplicate"), Some(Lucide::CopyPlus), move || {
         TreeAction::Duplicate(p.clone())
@@ -76,7 +79,8 @@ pub(crate) fn row_menu(
     let p = path.clone();
     let delete = item(this, t("Delete"), Some(Lucide::Trash), move || {
         TreeAction::Dialog(Dialog::Delete(vec![p.clone()]))
-    });
+    })
+    .action(Box::new(crate::window::DeleteRows));
     if !folder {
         let p = path.clone();
         return menu

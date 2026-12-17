@@ -121,7 +121,9 @@ impl ApiWindow {
                 let paths = paths.clone();
                 self.wb.delete_paths(&paths);
             }
-            Some(Dialog::Confirm(Doomed::Cookies)) => return self.confirm_doomed(window, cx),
+            Some(Dialog::Confirm(Doomed::Cookies | Doomed::History)) => {
+                return self.confirm_doomed(window, cx);
+            }
             Some(Dialog::SaveBody { .. }) => self.wb.save_body(&self.repaint.clone()),
             _ => {}
         }
@@ -314,6 +316,10 @@ impl ApiWindow {
             Some(Dialog::Confirm(Doomed::Cookies)) => self.clear_cookies_card(cx)?,
             Some(Dialog::Paste { .. }) => self.paste_card(cx)?,
             Some(Dialog::SaveBody { .. }) => self.save_card(cx)?,
+            Some(Dialog::Switch { .. }) => self.switch_card(cx),
+            Some(Dialog::Shortcuts) => self.shortcuts_card(cx),
+            Some(Dialog::Sync) => self.sync_card(cx),
+            Some(Dialog::Confirm(Doomed::History)) => self.clear_history_card(cx),
             _ => return None,
         };
         Some(

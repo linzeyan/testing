@@ -26,6 +26,7 @@ use crate::workbench::body::{
     BINARY_KINDS, BODY_KINDS, RAW_TYPES, binary_kind, binary_switched, body_kind, raw_type,
     set_raw_type, switch_body,
 };
+use crate::workbench::chrome::{KEEP_DRAFTS, ProxyLook};
 use crate::workbench::dialogs::{Dialog, Doomed, NameKind, TreeAction};
 use crate::workbench::editor::{ASSERTS_HINT, BULK_HINT, VARS_HINT};
 use crate::workbench::editor::{
@@ -40,9 +41,11 @@ use crate::workbench::response::{
 };
 use crate::workbench::runner::RunState;
 use crate::workbench::sidebar::{DropAt, TabMenu, TreeRow, can_drop, drop_at};
-use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, switch_targets};
+use crate::workbench::switcher::{
+    ACTIONS, Action, Go, filtered, hits as switch_hits, switch_targets,
+};
 use crate::workbench::syntax::{Kind, Lang, json_tokens};
-use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
+use crate::workbench::tabs::{FolderTab, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
 use crate::workbench::tasks::{CaptureView, LoadView, StreamSession};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
@@ -242,7 +245,6 @@ impl App {
     /// The keys added after the first ones (#15), taken before Ctrl+S, Ctrl+Enter and
     /// Ctrl+N in `ui`: a shortcut also matches with Shift held, so the longer go first.
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        use crate::appearance::{DEFAULT_SIZE, SIZES};
         let pressed = |key: &KeyboardShortcut| ui.input_mut(|i| i.consume_shortcut(key));
         let free = self.wb.dialog.is_none() && self.wb.env_editor.is_none();
         for (key, action) in KEYED_ACTIONS {
@@ -286,17 +288,13 @@ impl App {
         // `appearance::apply`) scaled the whole UI but was never kept, and eframe saves the
         // window's size divided by it, so a zoomed window came back resized at the next start.
         // ⌘= too: "+" unshifted on US keyboards.
-        let size = self.wb.appearance.size;
         for (key, step) in [(ZOOM_IN, 1.0), (ZOOM_IN_SECONDARY, 1.0), (ZOOM_OUT, -1.0)] {
             if pressed(&key) && free {
-                self.wb.appearance.size = (size + step).clamp(*SIZES.start(), *SIZES.end());
+                self.wb.zoom(Some(step));
             }
         }
         if pressed(&ZOOM_RESET) && free {
-            self.wb.appearance.size = DEFAULT_SIZE;
-        }
-        if self.wb.appearance.size != size {
-            self.wb.save_state();
+            self.wb.zoom(None);
         }
         // Ctrl+1…8 go to that tab, Ctrl+9 to the last, as in browsers.
         let keys = [
@@ -311,27 +309,8 @@ impl App {
         let numbered = (keys.enumerate())
             .find(|(_, key)| pressed(&KeyboardShortcut::new(Modifiers::COMMAND, *key)));
         let (prev, next) = (pressed(&PREV_TAB), pressed(&NEXT_TAB));
-        if !free || self.wb.tabs.is_empty() {
-            return;
-        }
-        let (last, len) = (self.wb.tabs.len() - 1, self.wb.tabs.len());
-        // The chips come first: from one, next is the first tab and ⌘1 the first too.
-        let runner = self.wb.runner.is_some() && self.wb.runner_shown;
-        let page = runner || self.wb.capture_shown || self.wb.folder_shown;
-        let at = (self.wb.open.as_ref())
-            .and_then(|o| self.wb.tab_index(&o.path))
-            .filter(|_| !page);
-        let to = match (numbered, at) {
-            (Some((8, _)), _) => Some(last),
-            (Some((n, _)), _) => Some(n.min(last)),
-            (None, Some(at)) if next => Some((at + 1) % len),
-            (None, Some(at)) if prev => Some((at + len - 1) % len),
-            (None, None) if next => Some(0),
-            (None, None) if prev => Some(last),
-            _ => None,
-        };
-        if let Some(to) = to.filter(|&to| Some(to) != at) {
-            self.wb.activate(self.wb.tabs[to].path.clone(), false);
+        if free {
+            self.wb.step_tab(numbered.map(|(n, _)| n), next, prev);
         }
     }
 
@@ -571,8 +550,7 @@ fn title_bar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
     }
 }
 
-/// The window's size on first start, and to un-maximize to when it was never seen otherwise.
-pub const WINDOW_SIZE: [f32; 2] = [1200.0, 800.0];
+pub use apitool_core::appearance::WINDOW_SIZE;
 
 /// eframe's key for the window in `.window.ron`.
 const WINDOW_KEY: &str = "window";
@@ -700,10 +678,7 @@ impl eframe::App for App {
                 ui.input(|i| Some((i.viewport().outer_rect?, i.viewport().monitor_size?)))
         {
             self.fitted = true;
-            // ponytail: the work area isn't known, so a fixed allowance stands in for a taskbar
-            // or dock plus where the system puts a new window (Windows cascades it ~120 points
-            // down).
-            let fits = outer.width() <= screen.x && outer.height() + 160.0 <= screen.y;
+            let fits = crate::appearance::window_fits(outer.size().into(), screen.into());
             let maximized = ui.input(|i| i.viewport().maximized);
             let (saved, scale) = (self.window, ui.ctx().pixels_per_point());
             log::info!(
@@ -860,31 +835,13 @@ impl eframe::App for App {
         if self.wb.drafts_due.is_none() && ui.input(|i| !i.events.is_empty()) {
             self.wb.drafts_due = Some(Instant::now() + KEEP_DRAFTS);
         }
-        if let Some(due) = self.wb.drafts_due {
-            match due.saturating_duration_since(Instant::now()) {
-                // Nearly due is due: a repaint asked for within the next frame's time is
-                // drawn at once, again and again until the moment comes.
-                left if left < DRAFTS_SLACK => {
-                    self.wb.drafts_due = None;
-                    self.wb.keep_drafts();
-                }
-                left => ui.ctx().request_repaint_after(left),
-            }
+        if let Some(left) = self.wb.keep_drafts_when_due() {
+            ui.ctx().request_repaint_after(left);
         }
-        if ui.input(|i| i.viewport().close_requested()) {
-            // A request's unsaved edits are kept for the next start; a folder page's aren't,
-            // so quitting asks about them as closing the page does, and again quits.
-            let unsaved = (self.wb.folders.iter())
-                .position(|ed| ed.folder != ed.saved && !ed.confirm_discard);
-            if let Some(i) = unsaved {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                (self.wb.runner_shown, self.wb.capture_shown) = (false, false);
-                self.wb.close_folder_page(i);
-            } else {
-                self.wb.keep_drafts();
-                self.wb.sync();
-            }
+        // Quitting asks about a folder page's unsaved edits as closing the page does.
+        if ui.input(|i| i.viewport().close_requested()) && !self.wb.closing() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
         // egui keeps a text field's undo history under its id, and the editor's fields have
@@ -1055,38 +1012,22 @@ impl App {
                         self.wb.start_sync(&repaint(&ui.ctx().clone()), None);
                     }
                 }
-                let news = match &self.wb.update {
-                    Update::Available(r) => Some((&r.version, t("{} is available"))),
-                    Update::Installed(v) => Some((v, t("{} is installed and starts next time"))),
-                    _ => None,
-                };
-                if let Some((version, hint)) = news {
+                if let Some((version, hint)) = self.wb.update_news() {
                     let text = RichText::new(version).color(GREEN);
                     let button = named(ui.add(icon_text(ui, icon::UPDATE, text)), t("Update"), None);
-                    if button.on_hover_text(tf(hint, &[version])).clicked() {
+                    if button.on_hover_text(hint).clicked() {
                         (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Updates);
                     }
                 }
-                let proxy = match self.wb.network.proxy {
-                    ProxyMode::System => t("System proxy"),
- ProxyMode::None => t("No proxy"),
- ProxyMode::Manual => t("Manual proxy"),
-                    ProxyMode::Pac => "PAC",
+                let (proxy, look, hover) = self.wb.proxy_label();
+                let label = match look {
+                    ProxyLook::Plain => RichText::new(proxy),
+                    ProxyLook::Direct => RichText::new(proxy).color(ORANGE),
+                    ProxyLook::Insecure => RichText::new(proxy).color(RED),
                 };
-                let note = match self.wb.client.get() {
-                    Some(Ok(c)) => c.note.as_deref(),
-                    _ => None,
-                };
-                let mut label = RichText::new(proxy);
-                if note.is_some() {
-                    label = RichText::new(format!("{proxy} · {}", t("direct"))).color(ORANGE);
-                }
-                if self.wb.network.insecure {
-                    label = RichText::new(format!("{proxy} · {}", t("TLS verify OFF"))).color(RED);
-                }
                 if ui
                     .add(icon_text(ui, icon::GLOBE, label))
-                    .on_hover_text(note.unwrap_or(t("Network settings")))
+                    .on_hover_text(hover)
                     .clicked()
                 {
                     (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network);
@@ -1191,14 +1132,7 @@ impl App {
                 ui.separator();
                 // Before the path, which pushed it out of sight. A message fades; an error
                 // stays, red, until dismissed or replaced.
-                if self.wb.status_since.0 != self.wb.status {
-                    self.wb.status_since = (self.wb.status.clone(), Instant::now());
-                }
-                let failed = !self.wb.status.is_empty() && self.wb.status == self.wb.failed;
-                let left = STATUS_FADE.saturating_sub(self.wb.status_since.1.elapsed());
-                if !failed && left.is_zero() {
-                    self.wb.status.clear();
-                }
+                let (failed, left) = self.wb.status_now();
                 if !self.wb.status.is_empty() && !failed {
                     ui.label(&self.wb.status);
                     ui.ctx().request_repaint_after(left);
@@ -1901,21 +1835,16 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
         }
-        let query = self.wb.history_filter.trim().to_lowercase();
+        let rows = self.wb.history_rows();
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 if self.wb.history.is_empty() {
                     ui.weak(t("Requests you send show up here."));
                 }
-                let mut shown = 0;
-                for (i, e) in self.wb.history.iter().enumerate().rev() {
+                for &i in &rows {
+                    let e = &self.wb.history[i];
                     let name = e.display();
-                    let hit = |s: &str| s.to_lowercase().contains(&query);
-                    if !query.is_empty() && !hit(&name) && !hit(&e.request.url) {
-                        continue;
-                    }
-                    shown += 1;
                     let method = &e.request.method;
                     let row = ui.horizontal(|ui| {
                         method_badge(ui, method, 4);
@@ -1951,24 +1880,12 @@ impl App {
                         restore = Some(i);
                     }
                 }
-                if shown == 0 && !self.wb.history.is_empty() {
+                if rows.is_empty() && !self.wb.history.is_empty() {
                     ui.weak(t("Nothing matches."));
                 }
             });
         if let Some(i) = restore {
-            let e = &self.wb.history[i];
-            match self.wb.ws.request_path(&e.path) {
-                Ok(path) if self.wb.ws.exists(&path) => {
-                    let mut draft = Box::new(e.request.clone());
-                    // Renamed since, it isn't an edit to bring back.
-                    draft.name = self.wb.name_of(&path);
-                    self.wb.restore(path, draft);
-                }
-                _ => {
-                    let name = e.display();
-                    self.wb.status = tf("\"{}\" no longer exists", &[&name]);
-                }
-            }
+            self.wb.restore_history(i);
         }
     }
 
@@ -3057,12 +2974,8 @@ impl App {
                 self.wb.cancel()
             }
         }
-        if start_repeat && let Some(open) = &self.wb.open {
-            self.wb.repeat = Some(Repeat {
-                path: open.path.clone(),
-                every: Duration::from_secs(self.wb.repeat_secs),
-                next: Instant::now(),
-            });
+        if start_repeat {
+            self.wb.start_repeat();
         }
         if send {
             self.wb.send(&repaint(ui.ctx()), None);
@@ -3395,35 +3308,10 @@ impl App {
                     if !enter && ui.memory(|m| m.focused().is_none()) {
                         edit.request_focus();
                     }
-                    let typed = query.trim().to_lowercase();
-                    // Nothing typed: the open tabs, environments and actions, as VS Code's
-                    // and Postman's lists start. The 12 shortest labels were arbitrary.
-                    let mut hits: Vec<_> = (targets.iter())
-                        .filter_map(|t| {
-                            if typed.is_empty() {
-                                let at: (usize, usize) = match &t.2 {
-                                    Go::Request(p) => (0, tabs.iter().position(|q| *q == p)?),
-                                    Go::Env(_) => (1, 0),
-                                    Go::Action(_) => (2, 0),
-                                    Go::Folder(_) => return None,
-                                };
-                                return Some(((false, at.0, at.1), t, false));
-                            }
-                            // A URL only holding what's typed: scattered letters are in most
-                            // of them.
-                            let url = (!typed.is_empty())
-                                .then(|| t.3.to_lowercase().find(&typed))
-                                .flatten()
-                                .map(|at| (false, at, t.3.len()));
-                            let rank = fuzzy(&t.0, query).into_iter().chain(url).min()?;
-                            Some((rank, t, url.is_some()))
-                        })
-                        .collect();
-                    hits.sort_by_key(|(rank, ..)| *rank);
-                    hits.truncate(12);
+                    let hits = switch_hits(&targets, &tabs, query);
                     *selected = (*selected).min(hits.len().saturating_sub(1));
                     let mut go = None;
-                    for (i, (_, (label, badge, target, url), by_url)) in hits.iter().enumerate() {
+                    for (i, ((label, badge, target, url), by_url)) in hits.iter().enumerate() {
                         let row = ui.horizontal(|ui| {
                             match target {
                                 Go::Request(_) => {
@@ -3452,18 +3340,9 @@ impl App {
                     }
                     if let Some(go) = go {
                         then = Some(Box::new(move |app, _| {
-                            app.wb.dialog = None;
-                            match go {
-                                Go::Request(path) => {
-                                    app.wb.reveal = Some(path.clone());
-                                    app.wb.activate(path, true);
-                                }
-                                Go::Folder(dir) => {
-                                    app.wb.reveal = Some(dir.clone());
-                                    app.wb.open_folder_editor(dir);
-                                }
-                                Go::Env(name) => app.wb.set_env(Some(name)),
-                                Go::Action(action) => app.act(action),
+                            if let Some(cell) = app.wb.go(go) {
+                                app.focus_request =
+                                    Some(egui::Id::new(("env-shared", cell.0, cell.1)));
                             }
                         }));
                     }
@@ -3482,15 +3361,8 @@ impl App {
                             (t("Keep this workspace"), false),
                         ] {
                             if ui.button(label).clicked() {
-                                then = Some(Box::new(move |app, _| {
-                                    app.wb.dialog = None;
-                                    match app.wb.ws.resolve(use_files) {
-                                        Ok(()) => app.wb.refresh_from_disk(),
-                                        Err(e) => app
-                                            .wb
-                                            .fail(tf("Workspace files not in step: {}", &[&e])),
-                                    }
-                                }));
+                                then =
+                                    Some(Box::new(move |app, _| app.wb.resolve_files(use_files)));
                             }
                         }
                         cancel = ui.button(t("Cancel")).clicked();
@@ -5284,45 +5156,8 @@ impl App {
     }
 
     fn act(&mut self, action: Action) {
-        log::debug!("action {action:?}");
-        let root = self.wb.ws.collections();
-        match action {
-            Action::NewRequest => self.wb.new_request(),
-            Action::NewFolder => self.wb.dialog = Some(Dialog::name(NameKind::NewFolder(root), "")),
-            Action::NewEnv => self.wb.dialog = Some(Dialog::name(NameKind::NewEnv, "")),
-            Action::Globals => self.open_env_editor(None, &[]),
-            Action::RunCollection => self.wb.open_runner(root),
-            Action::Capture => {
-                (
-                    self.wb.capture_shown,
-                    self.wb.runner_shown,
-                    self.wb.folder_shown,
-                ) = (true, false, false)
-            }
-            Action::ImportAny => {
-                self.wb.dialog = Some(Dialog::Paste {
-                    text: String::new(),
-                    note: String::new(),
-                });
-            }
-            Action::Network => {
-                (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network)
-            }
-            Action::Cookies => self.wb.cookie_manager = true,
-            Action::Sidebar => {
-                self.wb.hide_sidebar = !self.wb.hide_sidebar;
-                self.wb.save_state();
-            }
-            Action::SideBySide => {
-                self.wb.side_by_side = !self.wb.side_by_side;
-                self.wb.save_state();
-            }
-            Action::Response => {
-                self.wb.hide_response = !self.wb.hide_response;
-                self.wb.save_state();
-            }
-            Action::Settings => self.wb.settings = true,
-            Action::Shortcuts => self.wb.dialog = Some(Dialog::Shortcuts),
+        if let Some(cell) = self.wb.act(action) {
+            self.focus_request = Some(egui::Id::new(("env-shared", cell.0, cell.1)));
         }
     }
 }
@@ -8874,13 +8709,6 @@ fn scripts_editor(
 }
 
 const GREEN: Color32 = Color32::from_rgb(40, 150, 70);
-
-/// How long a status message stays: long enough to read twice.
-const STATUS_FADE: Duration = Duration::from_secs(8);
-
-/// How long after the user did something unsaved edits are written for the next start.
-const KEEP_DRAFTS: Duration = Duration::from_secs(2);
-const DRAFTS_SLACK: Duration = Duration::from_millis(500);
 
 /// Enter meant for a dialog's OK: pressed in a single-line field (which lets go of focus on
 /// Enter) or with nothing focused. A multi-line editor or a focused button keeps it. Call
@@ -21058,7 +20886,9 @@ mod ui_tests {
         assert!(at.right() <= h.get_by_label(&path).rect().left());
         let age = |h: &mut Harness<'_, App>| {
             let since = &mut h.state_mut().wb.status_since.1;
-            *since = since.checked_sub(STATUS_FADE).unwrap();
+            *since = since
+                .checked_sub(crate::workbench::chrome::STATUS_FADE)
+                .unwrap();
             h.run();
         };
         age(&mut h);

@@ -1061,6 +1061,7 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Query", "查詢"),
     ("Query params", "查詢參數"),
     ("Quick look", "快速檢視"),
+    ("Quit", "結束"),
     (
         "Quick look: every variable in scope",
         "快速檢視：目前範圍內的所有變數",
@@ -1097,6 +1098,7 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Reopen closed tab", "重新開啟關閉的分頁"),
     ("Reveal in sidebar", "在側邊欄顯示"),
     ("Repeat every", "每隔一段時間重送"),
+    ("Repeat every {} s", "每 {} 秒重送"),
     (
         "Replace the body with a request message, each field a random value of its type",
         "以請求訊息取代內容，每個欄位依其型別填入隨機值",
@@ -2378,6 +2380,7 @@ mod tests {
             include_str!("workbench/actions.rs"),
             include_str!("workbench/background.rs"),
             include_str!("workbench/body.rs"),
+            include_str!("workbench/chrome.rs"),
         ]
         .map(str::to_owned)
         .to_vec();

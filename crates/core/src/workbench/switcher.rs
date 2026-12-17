@@ -114,6 +114,36 @@ pub fn switch_targets(
     out
 }
 
+/// What `switch_targets` lists: (label, badge, target, a request's URL).
+pub type Target = (String, String, Go, String);
+
+/// Ctrl+K's rows for `query`, best first, each with whether it was found by its URL.
+/// Nothing typed: the open `tabs` in their order, then environments and actions, as VS
+/// Code's and Postman's lists start (the 12 shortest labels were arbitrary).
+pub fn hits<'a>(targets: &'a [Target], tabs: &[&PathBuf], query: &str) -> Vec<(&'a Target, bool)> {
+    let typed = query.trim().to_lowercase();
+    let mut hits: Vec<_> = (targets.iter())
+        .filter_map(|t| {
+            if typed.is_empty() {
+                let at: (usize, usize) = match &t.2 {
+                    Go::Request(p) => (0, tabs.iter().position(|q| *q == p)?),
+                    Go::Env(_) => (1, 0),
+                    Go::Action(_) => (2, 0),
+                    Go::Folder(_) => return None,
+                };
+                return Some(((false, at.0, at.1), t, false));
+            }
+            // A URL only holding what's typed: scattered letters are in most of them.
+            let url = (t.3.to_lowercase().find(&typed)).map(|at| (false, at, t.3.len()));
+            let rank = fuzzy(&t.0, query).into_iter().chain(url).min()?;
+            Some((rank, t, url.is_some()))
+        })
+        .collect();
+    hits.sort_by_key(|(rank, ..)| *rank);
+    hits.truncate(12);
+    hits.into_iter().map(|(_, t, by_url)| (t, by_url)).collect()
+}
+
 /// Case-insensitive: `query`'s letters in `label` in order, or None. Lower ranks first: a
 /// plain substring before scattered letters, then the earlier match, then the shorter label.
 pub fn fuzzy(label: &str, query: &str) -> Option<(bool, usize, usize)> {

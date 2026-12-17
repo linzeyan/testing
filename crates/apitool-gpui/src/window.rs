@@ -106,6 +106,7 @@ pub fn bind(cx: &mut App) {
         ),
     ]);
     crate::find::bind(cx);
+    crate::chrome::bind(cx);
 }
 
 pub struct ApiWindow {
@@ -163,6 +164,7 @@ pub struct ApiWindow {
     pub(crate) runner_ui: RunnerFields,
     /// Settings or the cookie jar, while over the window.
     pub(crate) modal: FocusHandle,
+    pub(crate) chrome: crate::chrome::ChromeFields,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -170,16 +172,35 @@ impl ApiWindow {
     pub fn new(ws: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let wb = Bench::new(ws, apitool_core::update::Edition::Gpui);
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Option<Duration>>();
+        let later = tx.clone();
         let repaint = Repaint::new(move |wait| {
             let _ = tx.unbounded_send(wait);
         });
         cx.spawn_in(window, async move |this, cx| {
+            // A wait is waited on aside, so a repeat's next send doesn't hold up the
+            // answers; one at a time, the soonest.
+            let mut wake: Option<std::time::Instant> = None;
             while let Some(wait) = rx.next().await {
-                if let Some(wait) = wait {
-                    cx.background_executor().timer(wait).await;
+                let now = std::time::Instant::now();
+                if let Some(wait) = wait.filter(|w| !w.is_zero()) {
+                    if wake.is_some_and(|at| at > now && at <= now + wait) {
+                        continue;
+                    }
+                    wake = Some(now + wait);
+                    let (timer, later) = (cx.background_executor().timer(wait), later.clone());
+                    let fire = async move {
+                        timer.await;
+                        let _ = later.unbounded_send(Some(Duration::ZERO));
+                    };
+                    cx.background_executor().spawn(fire).detach();
+                    continue;
+                }
+                if wait.is_some() {
+                    wake = None;
                 }
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.wb.receive(&this.repaint.clone());
+                    this.background();
                     // A token granted on Send outlives the window.
                     this.wb.save_tokens();
                     this.sync(window, cx);
@@ -261,6 +282,12 @@ impl ApiWindow {
         let runner_ui = RunnerFields::new(window, cx);
         subscriptions.extend(body_subscriptions);
         subscriptions.extend(gql_subscriptions);
+        let (chrome, chrome_subscriptions) = crate::chrome::ChromeFields::new(window, cx);
+        subscriptions.extend(chrome_subscriptions);
+        let closing = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            (closing.update(cx, |this, cx| this.closing(window, cx))).unwrap_or(true)
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -307,6 +334,7 @@ impl ApiWindow {
             folder_ui,
             runner_ui,
             modal: cx.focus_handle(),
+            chrome,
             _subscriptions: subscriptions,
         };
         theme::set(&this.wb.appearance, window, cx);
@@ -381,6 +409,7 @@ impl ApiWindow {
         self.sync_body(window, cx);
         self.sync_graphql(window, cx);
         self.sync_dialog(window, cx);
+        self.sync_chrome(window, cx);
     }
 
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -428,7 +457,9 @@ impl ApiWindow {
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = (self.wb.open.as_ref()).and_then(|o| self.wb.tab_index(&o.path));
+        let selected = (self.wb.open.as_ref())
+            .filter(|_| !self.folder_in_front() && !self.runner_in_front())
+            .and_then(|o| self.wb.tab_index(&o.path));
         let tabs = (self.wb.tabs.iter().enumerate()).map(|(ix, tab)| {
             let name = self.wb.name_of(&tab.path);
             let dirty = self.wb.tab_dirty(ix);
@@ -482,6 +513,7 @@ impl ApiWindow {
         div()
             .flex()
             .items_center()
+            .pl(self.traffic_lights())
             .child(
                 Button::new("sidebar-toggle")
                     .ghost()
@@ -625,6 +657,7 @@ impl ApiWindow {
 
 impl Render for ApiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tick_chrome(window, cx);
         self.refresh_rpcs();
         let sidebar = if self.wb.hide_sidebar { 0. } else { 260. };
         self.narrow = f32::from(window.viewport_size().width) - sidebar < NARROW;
@@ -638,7 +671,16 @@ impl Render for ApiWindow {
             _ => None,
         };
         let main = match self.wb.open {
-            _ if page.is_some() => div().flex_1().min_h_0().children(page),
+            // The tabs stay in reach behind a page, none of them lit.
+            _ if page.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .when(!self.wb.tabs.is_empty(), |main| {
+                    main.child(self.tab_bar(cx))
+                })
+                .child(div().flex_1().min_h_0().children(page)),
             Some(_) => div()
                 .flex_1()
                 .min_w_0()
@@ -646,7 +688,22 @@ impl Render for ApiWindow {
                 .flex()
                 .flex_col()
                 .child(self.tab_bar(cx))
-                .children(split),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .children(split),
+                        )
+                        .children(self.code_panel(cx)),
+                ),
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -719,22 +776,34 @@ impl Render for ApiWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .map(|root| self.chrome_actions(root, cx))
             .relative()
             .size_full()
             .flex()
+            .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .when(!self.wb.hide_sidebar, |w| w.child(self.sidebar(cx)))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .children(self.page_chips(cx))
-                    .child(main),
+                    .when(!self.wb.hide_sidebar, |w| w.child(self.sidebar(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .children(
+                                (self.page_chips(cx))
+                                    .map(|chips| div().pl(self.traffic_lights()).child(chips)),
+                            )
+                            .child(main),
+                    ),
             )
+            .child(self.status_bar(cx))
             .children(self.settings_modal(cx))
             .children(self.cookie_modal(cx))
             .children(self.dialog(cx))
@@ -744,9 +813,12 @@ impl Render for ApiWindow {
 pub fn open(ws: Workspace, cx: &mut App) {
     bind(cx);
     crate::settings::restart_on_quit(cx);
-    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    let options = crate::chrome::window_options(ws.load_window(), cx);
+    gpui_kit::open_window(options, cx, |window, cx| {
         theme::apply(window, cx);
-        cx.new(|cx| ApiWindow::new(ws, window, cx))
+        let view = cx.new(|cx| ApiWindow::new(ws, window, cx));
+        crate::chrome::started(&view, cx);
+        view
     })
     .detach_and_log_err(cx);
 }

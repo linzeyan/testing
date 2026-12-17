@@ -12,7 +12,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -248,6 +250,18 @@ impl ApiWindow {
                     ),
             )
             .child(
+                Button::new("code")
+                    .ghost()
+                    .small()
+                    .label(t("Code"))
+                    .selected(self.wb.code)
+                    .tooltip(t("This request as curl, Python, Go, … to copy"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wb.code = !this.wb.code;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("save")
                     .ghost()
                     .small()
@@ -319,6 +333,7 @@ impl ApiWindow {
             .child(picker)
             .child(div().flex_1().child(Input::new(&self.url)))
             .child(self.send_button(pending, live, half_close, cx))
+            .children(self.send_more(cx))
     }
 
     /// Send, or Connect for a stream; while it goes on, what ends it.
@@ -350,6 +365,9 @@ impl ApiWindow {
                 false => ("cancel", t("Cancel")),
             };
             return Button::new(id).outline().label(label).on_click(stop);
+        }
+        if let Some(every) = self.repeating() {
+            return self.stop_repeat_button(every, cx);
         }
         let d = self.wb.open.as_ref().map(|o| &o.draft);
         let ready = d.is_some_and(|d| d.method != "GRPC" || !d.rpc.trim().is_empty());

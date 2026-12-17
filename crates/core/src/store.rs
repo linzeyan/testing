@@ -163,6 +163,18 @@ struct EnvFile {
     scope: Scope,
 }
 
+/// A window's place on the screen, in logical pixels.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct State {
@@ -1692,6 +1704,18 @@ impl Workspace {
 
     pub fn save_drafts(&self, drafts: &[(PathBuf, Request)]) -> Result<(), String> {
         self.put("drafts", &to_json(&drafts)?)
+    }
+
+    /// Where the GPUI window was left: its un-maximized place, and whether it was
+    /// maximized or full screen over it.
+    pub fn load_window(&self) -> Option<WindowPlace> {
+        serde_json::from_str(&self.get("window")?).ok()
+    }
+
+    pub fn save_window(&self, place: &WindowPlace) {
+        if let Ok(json) = to_json(place) {
+            let _ = self.put("window", &json);
+        }
     }
 
     /// Reads the TOML tree under `dir` (see the module docs) in place of the requests,
