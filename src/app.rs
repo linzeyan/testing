@@ -25,7 +25,7 @@ use crate::script::Changes;
 use crate::store::{self, HistoryEntry, Node, State, Synced, Workspace};
 use crate::stream::{self, Event};
 use crate::syntax::{Kind, Lang};
-use crate::varedit::{self, Complete, Picked, clip, var_edit};
+use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::dialogs::{
     Dialog, Doomed, EnvEditor, FolderEditor, NameKind, Next, TreeAction,
 };
@@ -51,6 +51,7 @@ use crate::workbench::text::{
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
     status_meaning, trust_steps,
 };
+use crate::workbench::vars::clip;
 
 type ResponseView = crate::workbench::response::ResponseView<egui::TextureHandle>;
 type Shown = crate::workbench::response::Shown<egui::TextureHandle>;

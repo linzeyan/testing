@@ -11,3 +11,4 @@ pub mod switcher;
 pub mod tabs;
 pub mod tasks;
 pub mod text;
+pub mod vars;

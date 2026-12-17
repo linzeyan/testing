@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::graphql;
 use crate::i18n::t;
@@ -12,7 +12,7 @@ use crate::loadtest::Stats;
 use crate::model::{self, Request};
 use crate::runner::{Outcome, RunItem};
 use crate::script::Changes;
-use crate::stream::{self, Event};
+use crate::stream;
 use crate::workbench::editor::Compose;
 use crate::workbench::log::{Log, LogFilter};
 use crate::workbench::mcp::WindowCall;
@@ -262,7 +262,7 @@ impl StreamSession {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn events(&self) -> Vec<(Duration, Event)> {
+    pub fn events(&self) -> Vec<(std::time::Duration, stream::Event)> {
         self.log.lock().unwrap().events.iter().cloned().collect()
     }
 
