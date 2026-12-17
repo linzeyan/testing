@@ -5,6 +5,7 @@ pub mod background;
 pub mod body;
 pub mod dialogs;
 pub mod editor;
+pub mod envs;
 pub mod forms;
 pub mod log;
 pub mod mcp;

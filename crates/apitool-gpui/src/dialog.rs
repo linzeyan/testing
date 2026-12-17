@@ -58,7 +58,7 @@ impl ApiWindow {
                 Dialog::Unsaved(_)
                     | Dialog::Delete(_)
                     | Dialog::RemoteConflict(_)
-                    | Dialog::Confirm(Doomed::Cookies)
+                    | Dialog::Confirm(Doomed::Cookies | Doomed::Env(_))
             )
         );
         if asking && !self.question.is_focused(window) {
@@ -67,10 +67,11 @@ impl ApiWindow {
             && (self.question.is_focused(window)
                 || self.name.read(cx).focus_handle(cx).is_focused(window))
         {
-            let back = match self.wb.settings || self.wb.cookie_manager {
-                true => &self.modal,
-                false => &self.focus,
-            };
+            let back =
+                match self.wb.settings || self.wb.cookie_manager || self.wb.env_editor.is_some() {
+                    true => &self.modal,
+                    false => &self.focus,
+                };
             window.focus(back, cx);
         }
     }
@@ -116,12 +117,15 @@ impl ApiWindow {
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.wb.answer_unsaved(true),
-            Some(Dialog::Name { .. }) => drop(self.wb.submit_name()),
+            Some(Dialog::Name { .. }) => self.env_ui.cell = self.wb.submit_name().env_cell,
             Some(Dialog::Delete(ref paths)) => {
                 let paths = paths.clone();
                 self.wb.delete_paths(&paths);
             }
-            Some(Dialog::Confirm(Doomed::Cookies)) => return self.confirm_doomed(window, cx),
+            Some(Dialog::Confirm(Doomed::Cookies | Doomed::Env(_))) => {
+                return self.confirm_doomed(window, cx);
+            }
+            Some(Dialog::Prompt { .. }) => return self.answer_prompt(window, cx),
             Some(Dialog::SaveBody { .. }) => self.wb.save_body(&self.repaint.clone()),
             _ => {}
         }
@@ -238,6 +242,7 @@ impl ApiWindow {
                 ))
             })
             .child(field(t("Name"), Input::new(&self.name).into_any_element()))
+            .children(self.new_var_fields(cx))
             .when(!error.is_empty(), |card| {
                 card.child(
                     div()
@@ -314,6 +319,8 @@ impl ApiWindow {
             Some(Dialog::Confirm(Doomed::Cookies)) => self.clear_cookies_card(cx)?,
             Some(Dialog::Paste { .. }) => self.paste_card(cx)?,
             Some(Dialog::SaveBody { .. }) => self.save_card(cx)?,
+            Some(Dialog::Prompt { .. }) => self.prompt_card(cx)?,
+            Some(Dialog::Confirm(Doomed::Env(_))) => self.delete_env_card(cx)?,
             _ => return None,
         };
         Some(

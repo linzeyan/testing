@@ -32,6 +32,7 @@ use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, form_lines, from_bulk, schema_snippet,
     source_label, streams, to_bulk,
 };
+use crate::workbench::envs::ENV_COLORS;
 use crate::workbench::forms::{self, SettingMark, SettingRows};
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
@@ -160,13 +161,6 @@ const ORANGE: Color32 = {
 /// unsaved edits. The Send button's blue.
 /// macOS's system blue (light), deep enough for white text on the dark theme too.
 const BLUE: Color32 = Color32::from_rgb(0, 122, 255);
-const ENV_COLORS: [(&str, Color32); 5] = [
-    (n_("Red"), RED),
-    (n_("Orange"), ORANGE),
-    (n_("Green"), Color32::from_rgb(80, 180, 100)),
-    (n_("Blue"), Color32::from_rgb(70, 130, 220)),
-    (n_("Purple"), Color32::from_rgb(160, 100, 220)),
-];
 
 type Then = Box<dyn FnOnce(&mut App, &egui::Context)>;
 
@@ -336,12 +330,8 @@ impl App {
     }
 
     fn env_color(&self) -> Option<Color32> {
-        let rgb = self
-            .wb
-            .active_env
-            .as_ref()
-            .and_then(|e| self.wb.env_colors.get(e))?;
-        Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+        let [r, g, b] = self.wb.env_rgb()?;
+        Some(Color32::from_rgb(r, g, b))
     }
 
     fn open_env_editor(&mut self, env: Option<String>, add: &[String]) {
@@ -917,23 +907,7 @@ impl eframe::App for App {
                 .frame(egui::Frame::NONE.fill(color))
                 .show(ui, |_| {});
         }
-        // Where the fields' right-click menus can store a selection. None under the
-        // environment editor: its Save writes back what it loaded, over a value set meanwhile.
-        let scopes = match self.wb.env_editor {
-            Some(_) => Vec::new(),
-            None => {
-                let names = |vars: &HashMap<String, String>| {
-                    let mut names: Vec<String> = vars.keys().cloned().collect();
-                    names.sort_by_key(|n| n.to_lowercase());
-                    names
-                };
-                let env = (self.wb.active_env.clone()).map(|e| (Some(e), names(&self.wb.vars)));
-                env.into_iter()
-                    .chain([(None, names(&self.wb.globals))])
-                    .collect()
-            }
-        };
-        varedit::offer(ui.ctx(), scopes);
+        varedit::offer(ui.ctx(), self.wb.var_scopes());
         if let Some(e) = crate::codeedit::status(ui.ctx()) {
             self.wb.fail(e);
         }
@@ -971,30 +945,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.main_area(ui));
         if let Some(picked) = varedit::picked(ui.ctx()) {
             match picked {
-                Picked::Set {
-                    env,
-                    name: Some(name),
-                    value,
-                } => {
-                    // Picked from the names there, so it stays on its side.
-                    if let Err(e) = self.wb.set_var(env.as_deref(), &name, &value, true) {
-                        self.wb.fail(e);
-                    }
-                }
-                Picked::Set {
-                    env,
-                    name: None,
-                    value,
-                } => {
-                    // Secret unless unticked: selections are often tokens, which mustn't
-                    // reach git unasked.
-                    let kind = NameKind::NewVar {
-                        env,
-                        value,
-                        secret: true,
-                    };
-                    self.wb.dialog = Some(Dialog::name(kind, ""));
-                }
+                Picked::Set { env, name, value } => self.wb.set_picked(env, name, value),
                 Picked::Status(s) => self.wb.status = s,
             }
             // The status bar is already drawn.
@@ -1269,7 +1220,7 @@ impl App {
         });
         let env_row = ui.horizontal(|ui| {
             self.env_combo(ui);
-            if let Some(name) = self.wb.active_env.clone() {
+            if self.wb.active_env.is_some() {
                 let colour = square_button(ui, t("Environment colour"), None)
                     .on_hover_text(t("Colour this environment, e.g. prod in red"));
                 let fill = self.env_color().unwrap_or(Color32::GRAY);
@@ -1277,19 +1228,16 @@ impl App {
                 egui::Popup::menu(&colour).show(|ui| {
                     let mut pick = |ui: &mut egui::Ui, label: RichText, rgb: Option<[u8; 3]>| {
                         if ui.button(label).clicked() {
-                            match rgb {
-                                Some(rgb) => self.wb.env_colors.insert(name.clone(), rgb),
-                                None => self.wb.env_colors.remove(&name),
-                            };
-                            self.wb.save_state();
+                            self.wb.set_env_color(rgb);
                             ui.close();
                         }
                     };
-                    for (label, c) in ENV_COLORS {
+                    for (label, [r, g, b]) in ENV_COLORS {
                         pick(
                             ui,
-                            RichText::new(format!("● {}", t(label))).color(c),
-                            Some([c.r(), c.g(), c.b()]),
+                            RichText::new(format!("● {}", t(label)))
+                                .color(Color32::from_rgb(r, g, b)),
+                            Some([r, g, b]),
                         );
                     }
                     pick(ui, RichText::new(t("None")), None);
@@ -2645,15 +2593,7 @@ impl App {
                 }
                 reflect |= ask;
             }
-            let (_, mut missing) = open.draft.resolved(&all_vars);
-            // `{{?name}}` is asked for on Send, not missing.
-            missing.retain(|n| !n.starts_with('?'));
-            // A pre-request script may define them; only warn when nothing could.
-            let scripted = !open.draft.pre_request.trim().is_empty()
-                || !open.draft.inherited.pre_request.is_empty();
-            if scripted {
-                missing.clear();
-            }
+            let missing = crate::workbench::envs::undefined(&open.draft, &all_vars);
             // Without an environment, Globals is where a value works right away.
             let target = self.wb.active_env.as_deref().unwrap_or(t("Globals"));
             ui.add_space(2.0);
@@ -3362,16 +3302,7 @@ impl App {
                     ));
                     ui.horizontal(|ui| {
                         if ui.add(primary(t("Send"))).clicked() || enter {
-                            then = Some(Box::new(|app, ctx| {
-                                let Some(Dialog::Prompt { values, download }) =
-                                    app.wb.dialog.take()
-                                else {
-                                    return;
-                                };
-                                app.wb.prompted.extend(values.iter().cloned());
-                                app.wb.answers = Some(values.into_iter().collect());
-                                app.wb.send(&repaint(ctx), download);
-                            }));
+                            then = Some(Box::new(|app, ctx| app.wb.answer_prompt(&repaint(ctx))));
                         }
                         cancel = ui.button(t("Cancel")).clicked();
                     });
@@ -3615,6 +3546,7 @@ impl App {
             return;
         };
         let (mut save, mut delete, mut close, mut duplicate) = (false, false, false, false);
+        let mut copy = false;
         // Under the delete question: its Escape is that dialog's. And a field's while one
         // was being typed in: Escape leaves the field (or a script's find box) first. As of
         // the last frame: egui lets go of the focus on Escape before anything is drawn.
@@ -3658,12 +3590,7 @@ impl App {
             let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - under;
             let scroll = egui::ScrollArea::vertical().max_height(room.clamp(80.0, 420.0));
             scroll.show(ui, |ui| {
-                // What `{{…}}` is in this environment, not in the active one: a value made of
-                // another variable is red only when that one is nowhere.
-                let mut vars = self.wb.globals.clone();
-                let own = (ed.shared.iter().chain(&ed.secret)).filter(|v| v.enabled);
-                vars.extend(own.map(|v| (v.key.clone(), v.value.clone())));
-                let vars = &vars;
+                let vars = &ed.vars(&self.wb.globals);
                 if ed.tab != FolderTab::Vars {
                     let (scope, parent, tab) = (&mut ed.scope, &ed.parent, ed.tab);
                     let script_tab = &mut self.wb.script_tab;
@@ -3705,15 +3632,9 @@ impl App {
                         .clicked();
                     // As shown, edits included; for Postman's Import > Raw text.
                     let postman = t("Copy as Postman environment");
-                    if icon_button(ui, icon::COPY, postman, None)
+                    copy = icon_button(ui, icon::COPY, postman, None)
                         .on_hover_text(postman)
-                        .clicked()
-                    {
-                        let name = ed.env.as_deref().unwrap_or_default();
-                        let json = crate::postman::environment_json(name, &ed.shared, &ed.secret);
-                        ui.ctx().copy_text(json);
-                        self.wb.status = tf("Copied {} as a Postman environment", &[&name]);
-                    }
+                        .clicked();
                 }
                 // After the actions, as in every dialog; deleting stays apart at the right.
                 let close_label = if ed.confirm_discard {
@@ -3732,23 +3653,17 @@ impl App {
         });
         let typing_now = ctx.text_edit_focused();
         ctx.data_mut(|d| d.insert_temp(typing, typing_now));
-        if save || duplicate {
-            let from = ed.env.clone();
-            if self.wb.save_env_editor()
-                && duplicate
-                && let Some(from) = from
-            {
-                let name = format!("{from} copy");
-                self.wb.dialog = Some(Dialog::name(NameKind::DuplicateEnv(from), name));
-            }
-        } else if delete && let Some(name) = ed.env.clone() {
+        let doomed = ed.env.clone().filter(|_| delete);
+        if copy && let Some(json) = self.wb.env_postman() {
+            ctx.copy_text(json);
+        } else if duplicate {
+            self.wb.duplicate_env();
+        } else if save {
+            self.wb.save_env_editor();
+        } else if let Some(name) = doomed {
             self.wb.dialog = Some(Dialog::Confirm(Doomed::Env(name)));
         } else if close {
-            if ed.dirty() && !ed.confirm_discard {
-                ed.confirm_discard = true;
-            } else {
-                self.wb.env_editor = None;
-            }
+            self.wb.close_env_editor();
         }
     }
 
@@ -3759,11 +3674,7 @@ impl App {
             return;
         };
         let (mut save, mut discard) = (false, false);
-        let mut vars = self.wb.globals.clone();
-        vars.extend(self.wb.vars.clone());
-        vars.extend(ed.parent.vars.clone());
-        let own = ed.folder.vars.iter().filter(|v| v.enabled);
-        vars.extend(own.map(|v| (v.key.clone(), v.value.clone())));
+        let vars = ed.vars(&self.wb.globals, &self.wb.vars);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let collection = ed.dir.parent() == Some(&collections);
@@ -3925,10 +3836,7 @@ impl App {
     /// right like Postman's: a value shadowed by a nearer scope is still listed, struck
     /// through, and environment and global values are edited in place.
     fn quick_look_panel(&mut self, ui: &mut egui::Ui) {
-        let env = self.wb.active_env.clone();
-        let folder =
-            (self.wb.open.as_ref()).map_or_else(HashMap::new, |o| o.draft.inherited.vars.clone());
-        let env_label = env.clone().unwrap_or_default();
+        let scope = self.wb.in_scope();
         let mut set: Option<(Option<String>, String, String)> = None;
         let mut edit = None;
         let mut close = false;
@@ -3954,13 +3862,6 @@ impl App {
             ));
             ui.separator();
             let shown = secrets_eye(ui, false);
-            let masked = |k: &str| !shown && self.wb.secrets.contains(k);
-            let sorted = |vars: &HashMap<String, String>| {
-                let mut vars: Vec<(String, String)> =
-                    vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                vars.sort_by_key(|(k, _)| k.to_lowercase());
-                vars
-            };
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
@@ -3974,19 +3875,19 @@ impl App {
                         .inner
                     };
                     // Nearest first, as they win.
-                    if !folder.is_empty() {
+                    if !scope.folders.is_empty() {
                         ui.strong(t("Folders"));
                         ui.weak(t("Set in Folder settings."));
                         egui::Grid::new("qv-folder")
                             .num_columns(2)
                             .striped(true)
                             .show(ui, |ui| {
-                                for (k, v) in sorted(&folder) {
+                                for (k, v) in &scope.folders {
                                     scope_var(
                                         ui,
-                                        egui::Id::new(("qv-folder", &k)),
-                                        &k,
-                                        &v,
+                                        egui::Id::new(("qv-folder", k)),
+                                        k,
+                                        v,
                                         None,
                                         false,
                                         false,
@@ -3995,8 +3896,8 @@ impl App {
                             });
                         ui.add_space(8.0);
                     }
-                    match &env {
-                        Some(name) => {
+                    match &scope.env {
+                        Some((name, vars)) => {
                             if heading(ui, tf("Environment: {}", &[name]), tf("Edit {}", &[name])) {
                                 edit = Some(Some(name.clone()));
                             }
@@ -4004,14 +3905,13 @@ impl App {
                                 .num_columns(2)
                                 .striped(true)
                                 .show(ui, |ui| {
-                                    for (k, v) in sorted(&self.wb.vars) {
-                                        let id = egui::Id::new(("qv-env", &k));
-                                        let hide = masked(&k);
-                                        let over = folder.contains_key(&k).then_some(t("Folders"));
+                                    for v in vars {
+                                        let id = egui::Id::new(("qv-env", &v.name));
+                                        let (over, hide) = (v.over.as_deref(), v.secret && !shown);
                                         if let Some(new) =
-                                            scope_var(ui, id, &k, &v, over, true, hide)
+                                            scope_var(ui, id, &v.name, &v.value, over, true, hide)
                                         {
-                                            set = Some((env.clone(), k, new));
+                                            set = Some((Some(name.clone()), v.name.clone(), new));
                                         }
                                     }
                                 });
@@ -4028,22 +3928,18 @@ impl App {
                         .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
-                            for (k, v) in sorted(&self.wb.globals) {
-                                let over = if folder.contains_key(&k) {
-                                    Some(t("Folders"))
-                                } else if self.wb.vars.contains_key(&k) {
-                                    Some(env_label.as_str())
-                                } else {
-                                    None
-                                };
-                                let id = egui::Id::new(("qv-globals", &k));
-                                let hide = masked(&k);
-                                if let Some(new) = scope_var(ui, id, &k, &v, over, true, hide) {
-                                    set = Some((None, k, new));
+                            for v in &scope.globals {
+                                let id = egui::Id::new(("qv-globals", &v.name));
+                                let (over, hide) = (v.over.as_deref(), v.secret && !shown);
+                                if let Some(new) =
+                                    scope_var(ui, id, &v.name, &v.value, over, true, hide)
+                                {
+                                    set = Some((None, v.name.clone(), new));
                                 }
                             }
                         });
-                    if self.wb.vars.is_empty() && folder.is_empty() && self.wb.globals.is_empty() {
+                    let none = scope.env.as_ref().is_none_or(|(_, v)| v.is_empty());
+                    if none && scope.folders.is_empty() && scope.globals.is_empty() {
                         ui.weak(t(
                             "No variables yet. Add some to an environment or to Globals.",
                         ));
@@ -11926,7 +11822,7 @@ mod ui_tests {
                 _ => None,
             })
         });
-        let Ok(crate::postman::Import::Environment {
+        let Ok(apitool_core::postman::Import::Environment {
             name,
             shared,
             secret,

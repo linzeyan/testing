@@ -201,6 +201,14 @@ impl AuthForm {
         self.fields.get(key).map(Field::id)
     }
 
+    #[cfg(test)]
+    pub fn field_state(&self, key: &str) -> Option<Entity<InputState>> {
+        match self.fields.get(key)? {
+            Field::Line(state) => Some(state.clone()),
+            Field::Code(_) => None,
+        }
+    }
+
     fn field_input(
         &mut self,
         key: &'static str,
@@ -235,6 +243,9 @@ impl AuthForm {
                 _ => {
                     let reference = text.trim_start().starts_with("{{");
                     let masked = kind == Kind::Secret && !reference;
+                    if kind == Kind::Secret && reference && !self.references.contains(&key) {
+                        self.references.push(key);
+                    }
                     let state = cx.new(|cx| {
                         InputState::new(window, cx)
                             .placeholder(hint)
@@ -259,7 +270,10 @@ impl AuthForm {
         match (&self.fields[key], kind) {
             (Field::Code(state), _) => Editor::new(state).h(px(96.)).into_any_element(),
             (Field::Line(state), Kind::Secret) => {
-                Input::new(state).small().mask_toggle().into_any_element()
+                let reference = self.references.contains(&key);
+                (Input::new(state).small())
+                    .when(!reference, |i| i.mask_toggle())
+                    .into_any_element()
             }
             (Field::Line(state), _) => Input::new(state).small().into_any_element(),
         }

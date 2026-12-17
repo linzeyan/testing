@@ -7,6 +7,7 @@ mod body;
 mod cookies;
 mod dialog;
 mod docs_tab;
+mod env;
 mod find;
 mod folder;
 mod graphql;
@@ -24,6 +25,7 @@ mod sidebar;
 mod stream;
 mod theme;
 mod tree_menu;
+mod varfield;
 mod window;
 
 gpui_kit::assets::icon_assets!(
