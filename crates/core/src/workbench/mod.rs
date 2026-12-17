@@ -1,6 +1,7 @@
 //! What a window keeps while it's open, whichever toolkit draws it.
 
 pub mod actions;
+pub mod background;
 pub mod dialogs;
 pub mod editor;
 pub mod log;
@@ -188,4 +189,21 @@ pub struct Workbench<I, U> {
     pub client: SharedClient,
     pub tx: mpsc::Sender<Msg>,
     pub rx: mpsc::Receiver<Msg>,
+}
+
+/// How work running in the background asks the window to draw again: now, or after a
+/// while (messages batched for a busy stream).
+#[derive(Clone)]
+pub struct Repaint(Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>);
+
+impl Repaint {
+    pub fn new(f: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+    pub fn now(&self) {
+        (self.0)(None)
+    }
+    pub fn after(&self, wait: std::time::Duration) {
+        (self.0)(Some(wait))
+    }
 }

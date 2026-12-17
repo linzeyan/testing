@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,35 +13,31 @@ use crate::graphql::{self, Operation};
 use crate::http;
 use crate::i18n::{fill, n_, t, tf};
 use crate::icons::{self as icon, Icon};
-use crate::loadtest::{self, Stats};
 use crate::logfile::redact;
 use crate::model::{
     self, Auth, Body, Example, Inherited, KeyValue, METHODS, Request, Scope, SortBy, Source,
 };
 use crate::net::{self, Network, ProxyMode};
-use crate::runner::{self, Outcome, RunItem, RunOptions, RunPlan, Vars};
-use crate::script::Changes;
+use crate::runner::{RunItem, RunOptions};
 use crate::store::{self, Node, Workspace};
 use crate::stream::{self, Event};
 use crate::varedit::{self, Complete, Picked, var_edit};
+use crate::workbench::background::capture_view;
 use crate::workbench::dialogs::{Dialog, Doomed, EnvEditor, NameKind, Next, TreeAction};
 use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
     streams, to_bulk, var_lines,
 };
-use crate::workbench::log::{Log, LogFilter};
-use crate::workbench::mcp::{MCP_CLIENTS, WindowCall, mcp_setup};
+use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
-    Find, LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
+    LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
     remember, shown_view, unhide, wrap_rows,
 };
-use crate::workbench::runner::{RunSetup, RunState, run_order, tree_requests};
+use crate::workbench::runner::{RunState, run_order, tree_requests};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
 use crate::workbench::syntax::{Kind, Lang, json_tokens};
 use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
-use crate::workbench::tasks::{
-    CaptureView, Listening, LoadView, McpHost, MockServer, Msg, Outgoing, Pending, StreamSession,
-};
+use crate::workbench::tasks::{CaptureView, LoadView, StreamSession};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
@@ -56,6 +51,14 @@ type Undo = (egui::Id, egui::text_edit::TextEditState);
 type Open = crate::workbench::open::Open<Undo>;
 type Tab = crate::workbench::open::Tab<egui::TextureHandle, Undo>;
 type Workbench = crate::workbench::Workbench<egui::TextureHandle, Undo>;
+
+fn repaint(ctx: &egui::Context) -> crate::workbench::Repaint {
+    let ctx = ctx.clone();
+    crate::workbench::Repaint::new(move |wait| match wait {
+        None => ctx.request_repaint(),
+        Some(wait) => ctx.request_repaint_after(wait),
+    })
+}
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Below this workbench width (logical px) the response goes under the request: each half
@@ -139,9 +142,6 @@ const FILTER_HINT: &str = "Filter by name";
 /// Lines longer than this are clipped in the viewer; JSON is pretty-printed first so
 /// only non-JSON minified bodies hit it.
 const MAX_LINE: usize = 4096;
-/// How long what arrives in bulk (stream messages, run results, mock log lines) waits to be
-/// drawn, so a burst is one frame, not one each.
-const BATCHED: Duration = Duration::from_millis(250);
 // Status colours are shared by both themes: each keeps 3:1 contrast on the dark and the
 // light background alike.
 const RED: Color32 = Color32::from_rgb(220, 80, 80);
@@ -459,290 +459,6 @@ impl App {
         }
     }
 
-    fn save_body(&mut self, ctx: &egui::Context) {
-        let Some(Dialog::SaveBody { path, download, .. }) = &self.wb.dialog else {
-            return;
-        };
-        let path = path.trim().to_owned();
-        if *download {
-            self.wb.dialog = None;
-            return self.send(ctx, Some(path.into()));
-        }
-        let Some(Ok(view)) = self.wb.response.as_ref().map(|s| &s.result) else {
-            self.wb.dialog = None;
-            return;
-        };
-        let body = view.head.bytes.as_deref().unwrap_or(view.raw().as_bytes());
-        match std::fs::write(&path, body) {
-            Ok(()) => {
-                let size = human_size(body.len());
-                self.wb.status = match view.head.truncated {
-                    true => tf("Saved {} (cut at 16 MiB) to {}", &[&size, &path]),
-                    false => tf("Saved {} to {}", &[&size, &path]),
-                };
-                self.wb.dialog = None;
-            }
-            Err(e) => {
-                if let Some(Dialog::SaveBody { error, .. }) = &mut self.wb.dialog {
-                    *error = format!("{path}: {e}");
-                }
-            }
-        }
-    }
-
-    /// Pulls and pushes the workspace's tree with its repository (Settings > Sync).
-    fn start_sync(&mut self, ctx: &egui::Context, resolution: Option<crate::sync::Resolution>) {
-        if self.wb.syncing {
-            return;
-        }
-        let token = match self.wb.ws.sync_secret(crate::store::SYNC_TOKEN) {
-            Ok(Some(token)) if self.wb.remote.is_set() => token,
-            Ok(_) => {
-                self.wb.status =
-                    t("Sync: name the repository and give a token in Settings first").into();
-                (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Sync);
-                return;
-            }
-            Err(e) => {
-                self.wb.fail(tf("Sync: {}", &[&e]));
-                return;
-            }
-        };
-        // None when nothing goes along encrypted; missing when needed, `sync` says so.
-        let passphrase = (self.wb.remote.share.any())
-            .then(|| self.wb.ws.sync_secret(crate::store::SYNC_PASSPHRASE))
-            .transpose();
-        let passphrase = match passphrase {
-            Ok(p) => p.flatten().unwrap_or_default(),
-            Err(e) => {
-                self.wb.fail(tf("Sync: {}", &[&e]));
-                return;
-            }
-        };
-        (self.wb.syncing, self.wb.synced_at, self.wb.sync_auto) =
-            (true, Some(Instant::now()), false);
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let (ws, remote) = (self.wb.ws.clone(), self.wb.remote.clone());
-        let failed = t("Network settings: {}");
-        self.wb.rt.spawn(async move {
-            // Through the proxy chosen for requests: a VDI may have no other way out.
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(c) => {
-                    let sync =
-                        crate::sync::sync(&c.http, &ws, &remote, &token, &passphrase, resolution);
-                    sync.await
-                }
-                Err(e) => Err(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Synced(result));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Syncs on Settings' schedule: once the window opens, then every `remote.every`
-    /// minutes. Not without the token (or a passphrase it needs): `start_sync` would open
-    /// Settings to ask each time. Not while Settings is open (a half-typed repository) or
-    /// a dialog is (a conflict waiting on its answer).
-    fn auto_sync(&mut self, ctx: &egui::Context) {
-        let every = Duration::from_secs(60 * u64::from(self.wb.remote.every));
-        let kept = self.wb.remote_token_saved
-            && (!self.wb.remote.share.any() || self.wb.remote_passphrase_saved);
-        if every.is_zero() || !self.wb.remote.is_set() || !kept {
-            return;
-        }
-        let wait =
-            (self.wb.synced_at).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
-        if !wait.is_zero() {
-            // egui only draws on input: an untouched window would never get round to it.
-            ctx.request_repaint_after(wait);
-        } else if !self.wb.syncing && !self.wb.settings && self.wb.dialog.is_none() {
-            self.start_sync(ctx, None);
-            // Also when it couldn't start: the next try waits its turn, not a frame.
-            (self.wb.synced_at, self.wb.sync_auto) = (Some(Instant::now()), true);
-        }
-    }
-
-    /// Starts or stops the window's MCP endpoint as Settings says, and answers its calls.
-    fn serve_mcp(&mut self, ctx: &egui::Context) {
-        // Settings changed where it listens (or it couldn't start): start over.
-        let bind = (
-            self.wb.mcp_bind_host.trim().to_owned(),
-            self.wb.mcp_bind_port,
-        );
-        if std::mem::take(&mut self.wb.mcp_rebind)
-            && self.wb.mcp_host().is_none_or(|h| h.bind != bind)
-        {
-            self.wb.stop_mcp();
-        }
-        match (&self.wb.mcp, self.wb.mcp_window) {
-            (None, true) => {
-                self.wb.mcp = Some(self.start_mcp(ctx));
-                self.wb.save_state();
-            }
-            (Some(_), false) => {
-                self.wb.stop_mcp();
-                self.wb.save_state();
-            }
-            _ => {}
-        }
-        let Some(host) = self.wb.mcp_host() else {
-            return;
-        };
-        let calls: Vec<WindowCall> = host.calls.try_iter().collect();
-        for call in calls {
-            let answer = self.window_tool(&call.name, &call.args, ctx);
-            let _ = call.reply.send(answer);
-        }
-    }
-
-    /// Where Settings says (a port the system picks unless one is set) with a fresh token,
-    /// each start: `apitool-cli mcp --window` reads both from the workspace state.
-    fn start_mcp(&self, ctx: &egui::Context) -> Result<McpHost, String> {
-        let bind = (
-            self.wb.mcp_bind_host.trim().to_owned(),
-            self.wb.mcp_bind_port,
-        );
-        let host = match bind.0.as_str() {
-            "" => "127.0.0.1",
-            h => h,
-        };
-        let listener = std::net::TcpListener::bind((host, bind.1))
-            .map_err(|e| format!("{host}:{}: {e}", bind.1))?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let mut bytes = [0u8; 24];
-        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let (calls_tx, calls) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let ctx = ctx.clone();
-        let window: crate::mcp::Window = Box::new(move |name, args| {
-            let (reply, answer) = mpsc::channel();
-            let call = WindowCall {
-                name: name.to_owned(),
-                args: args.clone(),
-                reply,
-            };
-            calls_tx
-                .send(call)
-                .map_err(|_| "the apitool window closed".to_owned())?;
-            ctx.request_repaint();
-            // Nobody waits for a reload; the next frame does it.
-            if name == "refresh" {
-                return Ok(serde_json::Value::Null);
-            }
-            (answer.recv_timeout(Duration::from_secs(10)))
-                .map_err(|_| "the apitool window didn't answer; is it minimized?".to_owned())?
-        });
-        let (ws, t, s) = (self.wb.ws.clone(), token.clone(), stop.clone());
-        std::thread::spawn(move || crate::mcp::serve_http(listener, ws, t, window, s));
-        log::info!("MCP for this window on {addr}");
-        Ok(McpHost {
-            addr,
-            bind,
-            token,
-            calls,
-            stop,
-        })
-    }
-
-    /// What MCP clients do in the window (`mcp::Window`).
-    fn window_tool(
-        &mut self,
-        name: &str,
-        args: &serde_json::Value,
-        ctx: &egui::Context,
-    ) -> Result<serde_json::Value, String> {
-        use serde_json::{Value, json};
-        match name {
-            "refresh" => {
-                self.wb.refresh_from_disk();
-                Ok(Value::Null)
-            }
-            "get_window" => Ok(self.wb.window_state()),
-            "open_request" => {
-                self.wb.open_for_mcp(args)?;
-                Ok(self.wb.window_state())
-            }
-            "select_environment" => {
-                let env = args["environment"].as_str();
-                if let Some(name) = env
-                    && !self.wb.envs.iter().any(|e| e == name)
-                {
-                    return Err(format!(
-                        "unknown environment \"{name}\"; existing: {:?}",
-                        self.wb.envs
-                    ));
-                }
-                self.wb.set_env(env.map(str::to_owned));
-                Ok(json!({ "environment": self.wb.active_env }))
-            }
-            "send" => {
-                if args["path"].is_string() {
-                    self.wb.open_for_mcp(&json!({ "path": args["path"] }))?;
-                }
-                let vars = self.wb.all_vars();
-                let open = self.wb.open.as_ref().ok_or("no request is open")?;
-                let live = (self.wb.stream.as_mut()).filter(|s| s.path == open.path && s.live);
-                if let Some(message) = args["message"].as_str() {
-                    let s = live.ok_or("the open request has no live connection to send on")?;
-                    if s.outgoing.is_none() {
-                        return Err("this connection only listens".into());
-                    }
-                    // Not through the box: what the user is typing stays there.
-                    let message = Compose {
-                        text: message.to_owned(),
-                        ..Default::default()
-                    };
-                    s.send_compose(&message, Some(&open.draft), &vars)?;
-                    return Ok(json!({ "stream": true }));
-                }
-                if live.is_some() {
-                    return Err("already connected: pass `message` to send on it".into());
-                }
-                let stream = streams(&open.draft, &self.wb.grpc_methods);
-                self.send(ctx, None);
-                if self.wb.dialog.is_some() {
-                    return Err("Send is waiting for the user to fill in {{?prompted}} values in the window".into());
-                }
-                Ok(json!({ "stream": stream }))
-            }
-            other => Err(format!("unknown window tool {other}")),
-        }
-    }
-
-    fn apply_network(&mut self, network: Network, ctx: &egui::Context) {
-        self.wb.network = network;
-        self.wb.client = crate::workbench::SharedClient::default();
-        self.wb.save_state();
-        // Build right away so a bad proxy/PAC/cert shows up now, not on the next Send.
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let (applied, failed) = (t("Network settings applied"), t("Network settings: {}"));
-        self.wb.rt.spawn(async move {
-            let msg = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(_) => applied.to_owned(),
-                Err(e) => fill(failed, &[&e]),
-            };
-            let _ = tx.send(Msg::Status(msg));
-            ctx.request_repaint();
-        });
-    }
-
     fn env_color(&self) -> Option<Color32> {
         let rgb = self
             .wb
@@ -852,53 +568,6 @@ impl App {
         self.window = storage.and_then(|s| eframe::get_value(s, WINDOW_KEY));
     }
 
-    fn check_updates(&mut self, ctx: &egui::Context) {
-        self.wb.update = Update::Checking;
-        self.wb.updates.checked = store::unix_now();
-        self.wb.save_state();
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        self.wb.rt.spawn(async move {
-            // Through the proxy chosen for requests: a VDI may have no other way out.
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(clients) => crate::update::latest(&clients.http).await,
-                Err(e) => Err(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Latest(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn install_update(&mut self, release: crate::update::Release, ctx: &egui::Context) {
-        self.wb.update = Update::Installing(release.version.clone());
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        self.wb.rt.spawn(async move {
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(clients) => crate::update::install(&clients.http, &release).await,
-                Err(e) => Err(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Installed(release, result));
-            ctx.request_repaint();
-        });
-    }
-
     /// `download`: stream a successful body to this file instead of keeping it.
     /// `cpu`: what the last frame took (eframe's measure: the UI, tessellation and drawing,
     /// which WARP does on the CPU). Slow ones are what the VDI's CPU spikes were made of.
@@ -918,371 +587,6 @@ impl App {
             let ms = *worst * 1000.0;
             log::info!("{count} frames over 50 ms, the slowest {ms:.0} ms");
             (*count, *worst, *logged) = (0, 0.0, Some(Instant::now()));
-        }
-    }
-
-    fn send(&mut self, ctx: &egui::Context, download: Option<PathBuf>) {
-        let Some(open) = &self.wb.open else { return };
-        if streams(&open.draft, &self.wb.grpc_methods) {
-            return self.connect(ctx);
-        }
-        if self.wb.pending.iter().any(|p| p.path == open.path) {
-            return;
-        }
-        let (cell, net) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-        );
-        let answers = self.wb.answers.take();
-        let (_, missing) = open.draft.resolved(&self.wb.all_vars());
-        let asked: Vec<String> = missing.into_iter().filter(|n| n.starts_with('?')).collect();
-        if !asked.is_empty() && answers.is_none() {
-            let values = (asked.into_iter())
-                .map(|n| {
-                    let last = self.wb.prompted.get(&n).cloned().unwrap_or_default();
-                    (n, last)
-                })
-                .collect();
-            self.wb.dialog = Some(Dialog::Prompt { values, download });
-            return;
-        }
-        let vars = Vars {
-            env: self.wb.vars.clone(),
-            globals: self.wb.globals.clone(),
-            // This Send's own values, like a data row: never written to an environment.
-            data: answers.unwrap_or_default(),
-        };
-        self.wb.status.clear();
-        let (path, name, req, tx, ctx) = (
-            open.path.clone(),
-            open.name(),
-            open.draft.clone(),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        let task = self.wb.rt.spawn(async move {
-            let outcome = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(client) => {
-                    let info = runner::Info::single(name);
-                    let run = runner::run(client.clone(), &info, req, vars);
-                    match download {
-                        Some(file) => {
-                            crate::http::SINK
-                                .scope(crate::http::Sink::File(file), run)
-                                .await
-                        }
-                        None => run.await,
-                    }
-                }
-                Err(e) => Outcome::failed(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Response(path, Box::new(outcome)));
-            ctx.request_repaint();
-        });
-        self.wb.pending.push(Pending {
-            path: open.path.clone(),
-            request: open.draft.clone(),
-            started: Instant::now(),
-            abort: task.abort_handle(),
-        });
-    }
-
-    /// Streams skip scripts: pre-request/tests are per-response, a stream has no single response.
-    fn connect(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.wb.open else { return };
-        let (method, url) = (&open.draft.method, redact(&open.draft.url));
-        log::info!("connect {method} {url}");
-        let (req, _) = open.draft.resolved(&self.wb.all_vars());
-        let socketio = req.method == "SOCKETIO";
-        let grpc = (req.method == "GRPC").then(|| {
-            (
-                crate::grpc::source(&req.proto, &req.url, &req.settings.import_paths),
-                req.rpc.clone(),
-            )
-        });
-        let sends = composes(&open.draft, &self.wb.grpc_methods);
-        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (pub_tx, pub_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (nats_tx, nats_rx) = tokio::sync::mpsc::unbounded_channel();
-        let outgoing = match (req.method.as_str(), sends) {
-            ("MQTT", _) => Some(Outgoing::Mqtt(pub_tx)),
-            ("NATS", _) => Some(Outgoing::Nats(nats_tx)),
-            (_, true) => Some(Outgoing::Text(out_tx)),
-            (_, false) => None,
-        };
-        let started = Instant::now();
-        let log = Arc::new(std::sync::Mutex::new(Log::default()));
-        let (cell, net, task_log, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            log.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        let task = self.wb.rt.spawn(async move {
-            // A frame per message kept a core busy on a busy stream (WARP draws on the
-            // CPU): messages show within a quarter second, opening and closing at once.
-            let emit = |e: Event| {
-                let now = matches!(e, Event::Open(_) | Event::Closed(_) | Event::Error(_));
-                task_log.lock().unwrap().push(started.elapsed(), e);
-                match now {
-                    true => ctx.request_repaint(),
-                    false => ctx.request_repaint_after(BATCHED),
-                }
-            };
-            let tls = net.0.clone();
-            match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(client) => {
-                    stream::connect(client, tls, req, out_rx, pub_rx, nats_rx, emit).await
-                }
-                Err(e) => emit(Event::Error(fill(failed, &[&e]))),
-            }
-        });
-        self.wb.compose.error.clear();
-        self.wb.stream = Some(StreamSession {
-            path: open.path.clone(),
-            started,
-            opened: std::time::SystemTime::now(),
-            log,
-            selected: None,
-            outgoing,
-            grpc,
-            socketio,
-            live: true,
-            filter: LogFilter::default(),
-            abort: task.abort_handle(),
-        });
-    }
-
-    /// Sends the repeated request when its time has come and the last send is back.
-    fn tick_repeat(&mut self, ctx: &egui::Context) {
-        let Some(r) = &mut self.wb.repeat else { return };
-        if self.wb.open.as_ref().map(|o| &o.path) != Some(&r.path) {
-            self.wb.repeat = None;
-            return;
-        }
-        // The answer to the last one wakes this up again.
-        if self.wb.dialog.is_some() || self.wb.pending.iter().any(|p| p.path == r.path) {
-            return;
-        }
-        let now = Instant::now();
-        if now < r.next {
-            ctx.request_repaint_after(r.next - now);
-            return;
-        }
-        r.next = now + r.every;
-        self.send(ctx, None);
-    }
-
-    fn receive(&mut self, ctx: &egui::Context) {
-        if let Some(s) = self.wb.stream.as_mut().filter(|s| s.live)
-            && s.log.lock().unwrap().ended
-        {
-            s.live = false;
-            s.outgoing = None;
-        }
-        while let Ok(msg) = self.wb.rx.try_recv() {
-            let (path, outcome) = match msg {
-                Msg::Status(s) => {
-                    self.wb.status = s;
-                    continue;
-                }
-                Msg::RunItem(id, item) => {
-                    if let Some(run) = self
-                        .wb
-                        .runner
-                        .as_mut()
-                        .and_then(|r| r.run.as_mut())
-                        .filter(|r| r.id == id)
-                    {
-                        run.push(item);
-                    }
-                    continue;
-                }
-                Msg::RunDone(id, env, globals) => {
-                    // Persist chained variables even if the runner pane was closed meanwhile.
-                    self.wb.apply_changes(env, globals);
-                    self.wb.save_cookies();
-                    self.wb.save_tokens();
-                    if let Some(run) = self
-                        .wb
-                        .runner
-                        .as_mut()
-                        .and_then(|r| r.run.as_mut())
-                        .filter(|r| r.id == id)
-                    {
-                        run.finished = Some(run.started.elapsed());
-                    }
-                    continue;
-                }
-                Msg::Schema(url, result) => {
-                    if self.wb.explorer.url == url {
-                        self.wb.explorer.schema = Some(result);
-                        self.wb.explorer.loading = false;
-                    }
-                    continue;
-                }
-                Msg::Reflected(result) => {
-                    // The picker asks again, and this time finds them.
-                    self.wb.grpc_methods = None;
-                    self.wb.status = match result {
-                        Ok(n) => tf("The server has {} services (gRPC reflection)", &[&n]),
-                        Err(e) => e,
-                    };
-                    continue;
-                }
-                Msg::Latest(result) => {
-                    self.wb.update = match result {
-                        Ok(release) if crate::update::is_newer(&release.version) => {
-                            if self.wb.updates.install && release.archive.is_some() {
-                                self.install_update(release, ctx);
-                                continue;
-                            }
-                            Update::Available(release)
-                        }
-                        Ok(_) => Update::UpToDate,
-                        // Only Settings shows it: offline is no news.
-                        Err(e) => Update::Failed(e),
-                    };
-                    continue;
-                }
-                Msg::Installed(release, result) => {
-                    self.wb.update = match result {
-                        Ok(()) => Update::Installed(release.version),
-                        Err(e) => Update::Failed(format!("{}: {e}", release.version)),
-                    };
-                    continue;
-                }
-                Msg::Synced(result) => {
-                    use crate::sync::Outcome;
-                    self.wb.syncing = false;
-                    let repo = self.wb.remote.path();
-                    match result {
-                        Ok(Outcome::Synced {
-                            pulled: 0,
-                            pushed: 0,
-                        }) => {
-                            if !self.wb.sync_auto {
-                                self.wb.status = tf("In step with {}", &[&repo]);
-                            }
-                        }
-                        Ok(Outcome::Synced { pulled, pushed }) => {
-                            self.wb.status = tf(
-                                "Synced with {}: {} files came in, {} went out",
-                                &[&repo, &pulled, &pushed],
-                            );
-                            if pulled > 0 {
-                                self.wb.refresh_from_disk();
-                                // The clients hold the jar and `auth` the tokens: both take
-                                // in what the sync merged into the workspace.
-                                self.wb.cookies.reload(&self.wb.ws.load_cookies());
-                                crate::auth::replace(&self.wb.ws.load_tokens());
-                            }
-                        }
-                        Ok(Outcome::Conflicts(paths)) => {
-                            self.wb.dialog = Some(Dialog::RemoteConflict(paths));
-                        }
-                        Err(e) => self.wb.fail(tf("Sync: {}", &[&e])),
-                    }
-                    continue;
-                }
-                Msg::Response(path, outcome) => (path, *outcome),
-            };
-            if let Some(i) = self.wb.pending.iter().position(|p| p.path == path) {
-                let sent = self.wb.pending.remove(i);
-                let (method, url) = (&sent.request.method, redact(&sent.request.url));
-                match &outcome.response {
-                    Ok(r) => {
-                        let (ms, size) = (r.elapsed.as_millis(), r.body.len());
-                        log::info!("{method} {url}: {} in {ms} ms, {size} B", r.status);
-                    }
-                    Err(e) => {
-                        log::warn!("{method} {url}: {}", redact(e));
-                        // In the status bar too: the response pane shows only the open tab's.
-                        // The next Send clears it, as it clears any status.
-                        let name = self.wb.ws.display_name(&path);
-                        self.wb.fail(format!("{name}: {}", failure_line(e)));
-                    }
-                }
-                self.wb.record_history(sent, &outcome);
-            }
-            // Variable writes apply even if the user switched away meanwhile.
-            self.wb.apply_changes(outcome.env, outcome.globals);
-            self.wb.save_cookies();
-            self.wb.save_tokens();
-            if !outcome.tests.is_empty() {
-                let passed = outcome.tests.iter().filter(|t| t.passed).count();
-                self.wb.status = tf("Tests: {}/{} passed", &[&passed, &outcome.tests.len()]);
-            }
-            let failed = outcome.response.is_err() || outcome.tests.iter().any(|t| !t.passed);
-            let to_tests = failed && !outcome.tests.is_empty();
-            let past = match &outcome.response {
-                Ok(r) if self.wb.forget_responses => {
-                    self.wb.statuses.insert(path.clone(), r.status);
-                    None
-                }
-                Ok(r) => {
-                    self.wb.statuses.insert(path.clone(), r.status);
-                    (self.wb.ws.add_response(&path, r))
-                        .inspect_err(|e| self.wb.fail(tf("Keeping the response: {}", &[&e])))
-                        .ok()
-                }
-                Err(_) => None,
-            };
-            let shown = || Shown {
-                result: outcome.response.map(|r| shown_view(r, &self.wb.raw_types)),
-                tests: outcome.tests,
-                logs: outcome.logs,
-                past,
-            };
-            // Kept only while the request has a tab: bodies can be MBs and RAM is the constraint.
-            if self.wb.open.as_ref().is_some_and(|o| o.path == path) {
-                // The tab being read stays, as in Postman: resending to watch a header is
-                // common. One this response lacks falls back to the body in `response_ui`.
-                if to_tests {
-                    self.wb.resp_tab = RespTab::Tests;
-                }
-                let mut next = shown();
-                // So are the filter and the find: a resend is mostly to watch that part change.
-                if let Some(Shown {
-                    result: Ok(old), ..
-                }) = self.wb.response.take()
-                    && let Ok(view) = &mut next.result
-                {
-                    if view.other.is_some() && !old.filter.is_empty() {
-                        view.filter = old.filter;
-                        view.apply_filter();
-                    }
-                    let Find {
-                        open,
-                        query,
-                        case,
-                        word,
-                        regex,
-                        ..
-                    } = old.find;
-                    view.find = Find {
-                        open,
-                        query,
-                        case,
-                        word,
-                        regex,
-                        ..Default::default()
-                    };
-                }
-                self.wb.response = Some(next);
-            } else if let Some(t) = self.wb.tabs.iter_mut().find(|t| t.path == path)
-                && let Some(p) = &mut t.parked
-            {
-                p.keep(Some(shown()));
-            }
         }
     }
 
@@ -1735,18 +1039,18 @@ impl eframe::App for App {
                 ui.data_mut(|d| d.insert_temp(id, now));
             }
         }
-        self.receive(ui.ctx());
-        self.serve_mcp(ui.ctx());
-        self.tick_repeat(ui.ctx());
+        self.wb.receive(&repaint(ui.ctx()));
+        self.wb.serve_mcp(&repaint(ui.ctx()));
+        self.wb.tick_repeat(&repaint(ui.ctx()));
         // A token forgotten on an Auth tab leaves the workspace too.
         self.wb.save_tokens();
         if self.wb.auto_update
             && !matches!(self.wb.update, Update::Checking | Update::Installing(_))
             && (self.wb.updates).due(store::unix_now(), !matches!(self.wb.update, Update::Idle))
         {
-            self.check_updates(ui.ctx());
+            self.wb.check_updates(&repaint(ui.ctx()));
         }
-        self.auto_sync(ui.ctx());
+        self.wb.auto_sync(&repaint(ui.ctx()));
         let focus = ui.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::WindowFocused(focused) => Some(*focused),
@@ -1791,7 +1095,7 @@ impl eframe::App for App {
                     let sent = s.send_compose(&self.wb.compose, draft, &vars);
                     self.wb.compose.error = sent.err().unwrap_or_default();
                 }
-                None => self.send(ui.ctx(), None),
+                None => self.wb.send(&repaint(ui.ctx()), None),
             }
         }
         if ui.input_mut(|i| i.consume_shortcut(&CLOSE_TAB))
@@ -2064,7 +1368,7 @@ impl App {
                         &[&self.wb.remote.path(), &self.wb.remote.provider.name()],
                     );
                     if icon_button(ui, shape, t("Sync"), None).on_hover_text(hint).clicked() {
-                        self.start_sync(&ui.ctx().clone(), None);
+                        self.wb.start_sync(&repaint(&ui.ctx().clone()), None);
                     }
                 }
                 let news = match &self.wb.update {
@@ -2383,7 +1687,7 @@ impl App {
                     None => {}
                 }
                 if (ui.add(menu_item(ui, Some(icon::SERVER), t("Start mock server")))).clicked() {
-                    self.start_mock(root.clone(), ui.ctx());
+                    self.wb.start_mock(root.clone(), &repaint(ui.ctx()));
                     ui.close();
                 }
                 ui.separator();
@@ -2592,7 +1896,7 @@ impl App {
                 }
                 TreeAction::Copy(dir, format) => self.copy_as(&dir, format, ui.ctx()),
                 TreeAction::Export(dir, format) => self.export_dialog(&dir, format),
-                TreeAction::Mock(dir) => self.start_mock(dir, ui.ctx()),
+                TreeAction::Mock(dir) => self.wb.start_mock(dir, &repaint(ui.ctx())),
                 TreeAction::Sort(dir, by, descending) => {
                     let sorted = self.wb.ws.load_folder(&dir).and_then(|mut f| {
                         (f.sort, f.descending) = (by, descending);
@@ -2645,66 +1949,10 @@ impl App {
         };
     }
 
-    /// The port set (9090 at first, as Proxyman's) when free, so an app's proxy setting
-    /// holds across restarts. On 127.0.0.1 only unless other devices are let in: what
-    /// reaches it goes out with this machine's network settings.
-    fn start_capture(&mut self, ctx: &egui::Context) {
-        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ctx, &self.wb.ws));
-        let (open, wanted) = (view.open, view.port);
-        let host = if open { "0.0.0.0" } else { "127.0.0.1" };
-        let bound = self.wb.rt.block_on(async {
-            match tokio::net::TcpListener::bind((host, wanted)).await {
-                Ok(l) => Ok(l),
-                Err(_) => tokio::net::TcpListener::bind((host, 0)).await,
-            }
-        });
-        let (port, listener) = match bound.and_then(|l| Ok((l.local_addr()?.port(), l))) {
-            Ok(l) => l,
-            Err(e) => return self.wb.fail(tf("Capture: {}", &[&e])),
-        };
-        if port != wanted {
-            // An app set to the port it asked for would miss everything: told, not quiet.
-            self.wb.status = tf(
-                "Port {} is taken: capturing on {} instead",
-                &[&wanted, &port],
-            );
-        }
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ctx, &self.wb.ws));
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let (flows, controls) = (view.flows.clone(), view.controls.clone());
-        let failed = t("Capture: {}");
-        let task = self.wb.rt.spawn(async move {
-            // Through the proxy chosen for requests: a VDI may have no other way out.
-            match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(clients) => {
-                    crate::capture::serve(listener, clients.clone(), flows, controls).await;
-                }
-                // The pane sees the task ended and offers Start again.
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(fill(failed, &[e])));
-                    ctx.request_repaint();
-                }
-            }
-        });
-        view.server = Some(Listening {
-            addr,
-            lan: open.then(crate::capture::lan_ip).flatten(),
-            abort: task.abort_handle(),
-        });
-    }
-
     fn capture_ui(&mut self, ui: &mut egui::Ui) {
         let listening = self.wb.capturing();
-        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ui.ctx(), &self.wb.ws));
+        let view =
+            (self.wb.capture).get_or_insert_with(|| capture_view(&repaint(ui.ctx()), &self.wb.ws));
         let decrypting = view.controls.decrypt.lock().unwrap().is_some();
         let (pointing, open) = (view.system, view.open);
         let (mut let_in, mut port_set) = (None, None);
@@ -2966,7 +2214,7 @@ impl App {
             }
         }
         if start {
-            self.start_capture(&ui.ctx().clone());
+            self.wb.start_capture(&repaint(&ui.ctx().clone()));
         }
         let ca = match (decrypt, export_ca) {
             (Some(true), _) | (_, true) => match self.wb.capture_ca() {
@@ -3028,50 +2276,6 @@ impl App {
             };
             self.wb.dialog = Some(Dialog::name(kind, name));
         }
-    }
-
-    /// Port 3000 when free, so a frontend can keep one base URL across restarts.
-    fn start_mock(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        let requests = self.wb.ws.load_requests_in(&dir, None).unwrap_or_default();
-        if !requests.iter().any(|(_, r)| !r.examples.is_empty()) {
-            self.wb.status =
-                t("Nothing to mock yet: send a request, then \"Save as example\"").into();
-            return;
-        }
-        self.wb.mock = None;
-        let bound = self.wb.rt.block_on(async {
-            match tokio::net::TcpListener::bind("127.0.0.1:3000").await {
-                Ok(l) => Ok(l),
-                Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await,
-            }
-        });
-        let listener = match bound.and_then(|l| Ok((l.local_addr()?, l))) {
-            Ok(l) => l,
-            Err(e) => return self.wb.fail(tf("Mock server: {}", &[&e])),
-        };
-        let (addr, listener) = listener;
-        let folder = if dir == self.wb.ws.collections() {
-            t("all collections").to_owned()
-        } else {
-            store::folder_name(&self.wb.ws.collections(), &dir)
-        };
-        let (tx, ctx, logged) = (self.wb.tx.clone(), ctx.clone(), t("Mock: {}"));
-        let log = move |line: String| {
-            let _ = tx.send(Msg::Status(fill(logged, &[&line])));
-            // A load test against the mock is thousands of lines a second.
-            ctx.request_repaint_after(BATCHED);
-        };
-        let task = self
-            .wb
-            .rt
-            .spawn(crate::mock::serve(self.wb.ws.clone(), dir, listener, log));
-        let url = format!("http://{addr}");
-        self.wb.status = tf("Mock server for {} at {}", &[&folder, &url]);
-        self.wb.mock = Some(MockServer {
-            url,
-            folder,
-            abort: task.abort_handle(),
-        });
     }
 
     fn history_ui(&mut self, ui: &mut egui::Ui) {
@@ -4442,7 +3646,7 @@ impl App {
             });
         }
         if send {
-            self.send(ui.ctx(), None);
+            self.wb.send(&repaint(ui.ctx()), None);
         }
         if download {
             self.wb.ask_download();
@@ -4451,10 +3655,10 @@ impl App {
             self.wb.ask_save_as();
         }
         if reflect {
-            self.reflect(ui.ctx());
+            self.wb.reflect(&repaint(ui.ctx()));
         }
         if fetch_schema {
-            self.fetch_schema(ui.ctx());
+            self.wb.fetch_schema(&repaint(ui.ctx()));
         }
         if change_defaults {
             (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network);
@@ -4477,7 +3681,7 @@ impl App {
             };
         }
         if start_load {
-            self.start_load(ui.ctx());
+            self.wb.start_load(&repaint(ui.ctx()));
         }
         if let Some(dir) = folder_clicked {
             self.wb.reveal = Some(dir.clone());
@@ -4499,117 +3703,6 @@ impl App {
         if rename && let Some(open) = &self.wb.open {
             let path = open.path.clone();
             self.wb.dialog = Some(Dialog::name(NameKind::Rename(path), open.name()));
-        }
-    }
-
-    /// Introspects the open request's endpoint with its own headers and auth.
-    fn fetch_schema(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.wb.open else {
-            return;
-        };
-        let (mut req, _) = open.draft.resolved(&self.wb.all_vars());
-        req.method = "POST".into();
-        req.body = Body::GraphQL {
-            query: graphql::INTROSPECTION.into(),
-            variables: String::new(),
-        };
-        self.wb.explorer.url = req.url.clone();
-        self.wb.explorer.loading = true;
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        self.wb.rt.spawn(async move {
-            let url = req.url.clone();
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(client) => match runner::send(client, req).await {
-                    Ok(r) if (200..300).contains(&r.status) => graphql::parse(&r.body),
-                    Ok(r) => Err(format!(
-                        "HTTP {} {}\n{}",
-                        r.status,
-                        r.reason,
-                        clip(&r.body, 300)
-                    )),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Schema(url, result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn reflect(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.wb.open else {
-            return;
-        };
-        let (req, _) = open.draft.resolved(&self.wb.all_vars());
-        self.wb.status = t("Asking the server for its methods…").into();
-        let (cell, net, tx, ctx) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            ctx.clone(),
-        );
-        let failed = t("Network settings: {}");
-        self.wb.rt.spawn(async move {
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(client) => match client.grpc_for(&req.settings, &req.url) {
-                    Ok(grpc) => crate::grpc::reflect(&grpc, &req).await,
-                    Err(e) => Err(fill(failed, &[&e])),
-                },
-                Err(e) => Err(fill(failed, &[&e])),
-            };
-            let _ = tx.send(Msg::Reflected(result));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Variables are resolved once up front: every virtual user sends the identical request.
-    fn start_load(&mut self, ctx: &egui::Context) {
-        let (Some(open), Some(view)) = (&self.wb.open, &self.wb.load) else {
-            return;
-        };
-        let (req, _) = open.draft.resolved(&self.wb.all_vars());
-        let stats = Arc::new(std::sync::Mutex::new(Stats::default()));
-        let (vus, secs) = (view.vus, view.secs);
-        let (cell, net, tx, s) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-            self.wb.tx.clone(),
-            stats.clone(),
-        );
-        let ctx = ctx.clone();
-        let failed = t("Network settings: {}");
-        let task = self.wb.rt.spawn(async move {
-            match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(client) => {
-                    loadtest::run(client.clone(), req, vus, Duration::from_secs(secs), s).await
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(fill(failed, &[&e])));
-                    let mut s = s.lock().unwrap();
-                    s.finished = Some(s.started.elapsed());
-                }
-            }
-            ctx.request_repaint();
-        });
-        let view = self.wb.load.as_mut().unwrap();
-        view.stats = Some(stats);
-        if let Some(old) = view.abort.replace(task.abort_handle()) {
-            old.abort();
         }
     }
 
@@ -4931,7 +4024,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let label = if *download { t("Send") } else { t("Save") };
                         if ui.add(primary(label)).clicked() || enter {
-                            then = Some(Box::new(|app, ctx| app.save_body(ctx)));
+                            then = Some(Box::new(|app, ctx| app.wb.save_body(&repaint(ctx))));
                         }
                         cancel = ui.button(t("Cancel")).clicked();
                     });
@@ -4964,7 +4057,7 @@ impl App {
                                 };
                                 app.wb.prompted.extend(values.iter().cloned());
                                 app.wb.answers = Some(values.into_iter().collect());
-                                app.send(ctx, download);
+                                app.wb.send(&repaint(ctx), download);
                             }));
                         }
                         cancel = ui.button(t("Cancel")).clicked();
@@ -5114,7 +4207,7 @@ impl App {
                             if ui.button(label).clicked() {
                                 then = Some(Box::new(move |app, ctx| {
                                     app.wb.dialog = None;
-                                    app.start_sync(ctx, Some(resolution));
+                                    app.wb.start_sync(&repaint(ctx), Some(resolution));
                                 }));
                             }
                         }
@@ -5774,123 +4867,6 @@ impl App {
         }
     }
 
-    /// "Folder/Request" relative to the collections root, without the extension.
-    fn start_run(&mut self, ctx: &egui::Context, setup: RunSetup) {
-        let Some(view) = &self.wb.runner else { return };
-        let mut requests = Vec::new();
-        let mut error = String::new();
-        for path in &setup.paths {
-            match self
-                .wb
-                .ws
-                .load_request_in(path, self.wb.active_env.as_deref())
-            {
-                Ok(req) => requests.push((self.wb.ws.display_name(path), req)),
-                Err(e) => error = e,
-            }
-        }
-        let data = match setup.data_path.trim() {
-            "" => Ok(Vec::new()),
-            p => runner::load_data(Path::new(p)).and_then(|rows| {
-                if rows.is_empty() {
-                    Err(tf("{}: no data rows", &[&p]))
-                } else {
-                    Ok(rows)
-                }
-            }),
-        };
-        let data = match data {
-            Ok(d) => d,
-            Err(e) => {
-                error = e;
-                Vec::new()
-            }
-        };
-        if requests.is_empty() && error.is_empty() {
-            error = match view.order.is_empty() {
-                true => t("No requests to run here."),
-                false => t("Tick the requests to run."),
-            }
-            .into();
-        }
-        let view = self.wb.runner.as_mut().expect("runner open");
-        view.error = error;
-        if !view.error.is_empty() {
-            return;
-        }
-        if self.wb.open.as_ref().is_some_and(Open::dirty) {
-            self.wb.status =
-                t("Note: the runner uses saved files; unsaved edits are not included.").into();
-        }
-        let count = if data.is_empty() {
-            setup.iterations.max(1)
-        } else {
-            data.len()
-        };
-        let plan = RunPlan {
-            requests,
-            data,
-            iterations: setup.iterations,
-            delay: Duration::from_millis(setup.delay_ms),
-            bail: setup.bail,
-            options: setup.options.clone(),
-        };
-        let total = plan.requests.len() * count;
-
-        self.wb.next_run_id += 1;
-        let id = self.wb.next_run_id;
-        let (cell, net) = (
-            self.wb.client.clone(),
-            (self.wb.network.clone(), self.wb.cookies.clone()),
-        );
-        let vars = Vars {
-            env: self.wb.vars.clone(),
-            globals: self.wb.globals.clone(),
-            data: HashMap::new(),
-        };
-        let (tx, ctx) = (self.wb.tx.clone(), ctx.clone());
-        let failed = t("Network settings: {}");
-        let task = self.wb.rt.spawn(async move {
-            let client = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(c) => c.clone(),
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(fill(failed, &[&e])));
-                    let _ = tx.send(Msg::RunDone(id, Changes::new(), Changes::new()));
-                    ctx.request_repaint();
-                    return;
-                }
-            };
-            let (item_tx, item_ctx) = (tx.clone(), ctx.clone());
-            let ran = runner::run_collection(client, plan, vars, move |item| {
-                let _ = item_tx.send(Msg::RunItem(id, item));
-                item_ctx.request_repaint_after(BATCHED);
-            })
-            .await;
-            let (env, globals) = ran.unwrap_or_else(|e| {
-                let _ = tx.send(Msg::Status(fill(failed, &[&e])));
-                Default::default()
-            });
-            let _ = tx.send(Msg::RunDone(id, env, globals));
-            ctx.request_repaint();
-        });
-        view.run = Some(RunState {
-            id,
-            started: Instant::now(),
-            finished: None,
-            total,
-            items: VecDeque::new(),
-            done: 0,
-            failed: 0,
-            tests: (0, 0),
-            setup,
-            open: None,
-            abort: task.abort_handle(),
-        });
-    }
-
     fn runner_ui(&mut self, ui: &mut egui::Ui) {
         let (mut start, mut close, mut export) = (false, false, None);
         let (mut again, mut toggled) = (false, None);
@@ -6123,7 +5099,7 @@ impl App {
                 (true, Some(run)) => run.setup.clone(),
                 _ => view.setup(),
             };
-            self.start_run(ui.ctx(), setup);
+            self.wb.start_run(&repaint(ui.ctx()), setup);
         } else if let Some(path) = export {
             self.wb.export_run(Path::new(&path));
         }
@@ -6639,7 +5615,7 @@ impl App {
         }
         if sync_now {
             self.wb.save_state();
-            self.start_sync(ctx, None);
+            self.wb.start_sync(&repaint(ctx), None);
         }
         if close || modal.should_close() {
             self.wb.settings = false;
@@ -6656,7 +5632,7 @@ impl App {
             && *net != self.wb.network
         {
             // Saves the state too.
-            self.apply_network(net.clone(), ctx);
+            self.wb.apply_network(net.clone(), &repaint(ctx));
         } else if close || modal.should_close() {
             self.wb.save_state();
         }
@@ -6664,10 +5640,10 @@ impl App {
             self.wb.network_editor = None;
         }
         if check {
-            self.check_updates(ctx);
+            self.wb.check_updates(&repaint(ctx));
         }
         if let Some(release) = install {
-            self.install_update(release, ctx);
+            self.wb.install_update(release, &repaint(ctx));
         }
         if restart {
             // Through the usual close, which keeps unsaved edits for the next start.
@@ -11366,41 +10342,6 @@ fn load_ui(ui: &mut egui::Ui, view: &mut LoadView) -> (bool, bool) {
     (start, close)
 }
 
-/// The capture pane's state, from when it first shows: Decrypt HTTPS can be set before
-/// the first Start. The rules are the workspace's.
-fn capture_view(ctx: &egui::Context, ws: &Workspace) -> CaptureView {
-    let repaint = ctx.clone();
-    let rules = serde_json::from_str(&ws.load_capture_rules()).unwrap_or_default();
-    let controls = crate::capture::Controls {
-        rules: std::sync::Mutex::new(rules),
-        ..Default::default()
-    };
-    CaptureView {
-        // Flows come in bursts: one frame for a burst.
-        flows: crate::capture::Flows::new(move || repaint.request_repaint_after(BATCHED)),
-        server: None,
-        filter: String::new(),
-        picked: None,
-        shown_as: BytesView::Auto,
-        controls: Arc::new(controls),
-        system: false,
-        open: ws.load_capture_open(),
-        port: ws.load_capture_port(),
-        conns_shown: false,
-        conns: Default::default(),
-        // This system's tab first.
-        trust: if cfg!(windows) {
-            1
-        } else if cfg!(target_os = "macos") {
-            0
-        } else {
-            2
-        },
-        ca_file: None,
-        renewed: false,
-    }
-}
-
 /// A code block as docs show one, its copy icon in the corner: true when that was clicked.
 fn code_block(ui: &mut egui::Ui, code: &str) -> bool {
     let copy = egui::Frame::new()
@@ -13844,9 +12785,11 @@ mod ui_tests {
     use super::*;
     use crate::script::TestResult;
     use crate::store::{HistoryEntry, State};
+    use crate::workbench::log::{Log, LogFilter};
     use crate::workbench::mcp::reach;
     use crate::workbench::open::MAX_PARKED_RESPONSE;
     use crate::workbench::response::{LARGE_BODY, into_view};
+    use crate::workbench::tasks::{Msg, Outgoing};
 
     fn workspace(name: &str) -> Workspace {
         let dir = std::env::temp_dir().join(format!("apitool-ui-{name}-{}", std::process::id()));
@@ -16360,7 +15303,7 @@ mod ui_tests {
             ..Default::default()
         };
         let ctx = h.ctx.clone();
-        h.state_mut().apply_network(network, &ctx);
+        h.state_mut().wb.apply_network(network, &repaint(&ctx));
         wait(&mut h, |app| !app.wb.status.is_empty());
         let status = &h.state().wb.status;
         assert!(status.starts_with("網路設定："), "{status}");
@@ -20625,7 +19568,7 @@ mod ui_tests {
         let relay_ws = ws.clone();
         let client = std::thread::spawn(move || {
             let mut out = Vec::new();
-            crate::mcp::relay(&relay_ws, input.as_bytes(), &mut out).unwrap();
+            apitool_core::mcp::relay(&relay_ws, input.as_bytes(), &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
         // The window answers on its frames.
@@ -20702,7 +19645,7 @@ mod ui_tests {
         assert_eq!(ws.load_state().mcp_addr, "");
         let mut out = Vec::new();
         let ask = format!("{}\n", messages[0]);
-        crate::mcp::relay(&ws, ask.as_bytes(), &mut out).unwrap();
+        apitool_core::mcp::relay(&ws, ask.as_bytes(), &mut out).unwrap();
         let answer = String::from_utf8(out).unwrap();
         assert!(
             answer.contains("-32000") && answer.contains("isn't open"),
@@ -20722,7 +19665,7 @@ mod ui_tests {
         let pinged = || {
             let mut out = Vec::new();
             let ask = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}\n";
-            crate::mcp::relay(&ws, ask.as_bytes(), &mut out).unwrap();
+            apitool_core::mcp::relay(&ws, ask.as_bytes(), &mut out).unwrap();
             String::from_utf8(out).unwrap().contains("\"result\"")
         };
         let mut h = harness(ws.clone());
@@ -21969,7 +20912,9 @@ mod ui_tests {
                 });
             }
         });
-        let stats = Arc::new(std::sync::Mutex::new(crate::loadtest::Stats::default()));
+        let stats = Arc::new(std::sync::Mutex::new(
+            apitool_core::loadtest::Stats::default(),
+        ));
         let net = crate::net::Network {
             proxy: crate::net::ProxyMode::None,
             ..Default::default()
@@ -21980,7 +20925,8 @@ mod ui_tests {
             url: format!("http://{addr}/"),
             ..Default::default()
         };
-        let run = crate::loadtest::run(client, req, 50, Duration::from_secs(3), stats.clone());
+        let run =
+            apitool_core::loadtest::run(client, req, 50, Duration::from_secs(3), stats.clone());
         let task = rt.spawn(run);
         let mut peak = rss();
         while !task.is_finished() {
