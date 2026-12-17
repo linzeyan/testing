@@ -1,9 +1,9 @@
 //! The egui edition's window. What it shares with the GPUI edition is in `apitool_core`.
 
 use apitool_core::{
-    auth, capture, codegen, conns, cookies, curl, docs, graphql, grpc, hawk, http, i18n, import,
-    insomnia, jwt, loadtest, logfile, mcp, mock, model, mqtt, nats, net, oauth1, postman, runner,
-    script, store, stream, sync, sysproxy, update, vault, workbench,
+    auth, capture, codegen, conns, cookies, curl, graphql, grpc, hawk, http, i18n, import, jwt,
+    loadtest, logfile, mcp, mock, model, mqtt, nats, net, oauth1, postman, runner, script, store,
+    stream, sync, sysproxy, update, vault, workbench,
 };
 
 pub mod app;

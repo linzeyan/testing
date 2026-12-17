@@ -26,6 +26,10 @@ use crate::store::{self, HistoryEntry, Node, State, Synced, Workspace};
 use crate::stream::{self, Event};
 use crate::syntax::{Kind, Lang};
 use crate::varedit::{self, Complete, Picked, clip, var_edit};
+use crate::workbench::editor::{
+    Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
+    streams, to_bulk, var_lines,
+};
 use crate::workbench::log::{Log, LogFilter};
 use crate::workbench::response::{
     Find, LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
@@ -436,22 +440,6 @@ struct StreamSession {
     abort: tokio::task::AbortHandle,
 }
 
-/// The stream composer's box. Not the session's: it's there before Connect, and what's
-/// typed stays across connections.
-#[derive(Default)]
-struct Compose {
-    text: String,
-    /// WebSocket: the box sent as text (0), or as the bytes it spells in Base64 (1) or
-    /// hex (2).
-    encoding: usize,
-    /// Socket.IO: the event `text` is the one argument of; empty, `text` names it itself.
-    event: String,
-    /// Socket.IO: the server is asked to acknowledge it.
-    ack: bool,
-    /// Why the last Send didn't go: under the box, not in the status bar far away.
-    error: String,
-}
-
 enum Outgoing {
     Text(tokio::sync::mpsc::UnboundedSender<stream::Frame>),
     Mqtt(tokio::sync::mpsc::UnboundedSender<crate::mqtt::Command>),
@@ -536,23 +524,6 @@ impl Drop for LoadView {
             a.abort();
         }
     }
-}
-
-/// GraphQL schema explorer: one schema at a time, remembered across requests because
-/// requests to the same API share it.
-#[derive(Default)]
-struct Explorer {
-    url: String,
-    schema: Option<Result<graphql::Schema, String>>,
-    loading: bool,
-    filter: String,
-    /// A clicked root field starts the query over, instead of joining it (kept in the
-    /// workspace state).
-    replace: bool,
-    /// Variables as JSON text instead of the form.
-    vars_json: bool,
-    /// Variables and fields added start empty, not random (kept in the workspace state).
-    blank: bool,
 }
 
 enum NameKind {
@@ -715,108 +686,6 @@ enum TreeAction {
     Place(Vec<PathBuf>, PathBuf, bool),
     /// A folder's requests listed by this, descending if true.
     Sort(PathBuf, SortBy, bool),
-}
-
-/// What a folder's requests can be copied or exported as, under Copy as and Export.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Format {
-    Markdown,
-    OpenApi,
-    Postman,
-    Insomnia,
-    Har,
-    Curl,
-}
-
-impl Format {
-    const ALL: [Format; 6] = [
-        Format::Markdown,
-        Format::OpenApi,
-        Format::Postman,
-        Format::Insomnia,
-        Format::Har,
-        Format::Curl,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Format::Markdown => "Markdown",
-            Format::OpenApi => "OpenAPI",
-            Format::Postman => t("Postman collection"),
-            Format::Insomnia => "Insomnia",
-            Format::Har => "HAR",
-            Format::Curl => "cURL",
-        }
-    }
-
-    /// The file it's saved as for `name`, and the save dialog's filter.
-    fn file(self, name: &str) -> (String, (&'static str, &'static [&'static str])) {
-        match self {
-            Format::Markdown => (format!("{name}.md"), ("Markdown", &["md"])),
-            Format::OpenApi => (
-                format!("{name}.yaml"),
-                ("OpenAPI", &["yaml", "yml", "json"]),
-            ),
-            Format::Postman => (
-                format!("{name}.postman_collection.json"),
-                ("Postman", &["json"]),
-            ),
-            Format::Insomnia => (format!("{name}.insomnia.json"), ("Insomnia", &["json"])),
-            Format::Har => (format!("{name}.har"), ("HAR", &["har", "json"])),
-            Format::Curl => (format!("{name}.sh"), ("cURL", &["sh", "txt"])),
-        }
-    }
-
-    /// The requests under `dir` as the file `file` holds them (OpenAPI's extension picks
-    /// YAML or JSON), and what was left out, said after what was done; empty if nothing.
-    /// HAR and cURL are requests as sent: `vars` are the globals and the environment's.
-    fn text(
-        self,
-        ws: &Workspace,
-        dir: &Path,
-        file: &Path,
-        vars: (
-            &HashMap<String, String>,
-            &HashMap<String, String>,
-            Option<&str>,
-        ),
-    ) -> Result<(String, String), String> {
-        let (text, left, why) = match self {
-            Format::Markdown | Format::OpenApi => {
-                let (text, left) = crate::docs::for_file(ws, dir, file)?;
-                let why = t(
-                    "; left out {} it can't describe: streams, gRPC, or a second request to the same method and path",
-                );
-                (text, left, why)
-            }
-            Format::Postman => {
-                let (text, _, left) = crate::postman::collection(ws, dir)?;
-                let why = t("; left out {} WebSocket/SSE/gRPC, which collections can't hold");
-                (text, left, why)
-            }
-            Format::Insomnia => {
-                let (text, left) = crate::insomnia::export(ws, dir)?;
-                let why = t(
-                    "; left out {} SSE, gRPC, MQTT or Socket.IO requests, which Insomnia can't hold",
-                );
-                (text, left, why)
-            }
-            Format::Har | Format::Curl => {
-                let (globals, env, name) = vars;
-                let (text, left) = match self {
-                    Format::Har => crate::codegen::har(ws, dir, globals, (env, name))?,
-                    _ => crate::codegen::curl_script(ws, dir, globals, (env, name))?,
-                };
-                let why = t("; left out {} streams and gRPC requests, which it can't hold");
-                (text, left, why)
-            }
-        };
-        let left = match left {
-            0 => String::new(),
-            n => fill(why, &[&n]),
-        };
-        Ok((text, left))
-    }
 }
 
 pub struct App {
@@ -10065,37 +9934,6 @@ fn path_vars_table(ui: &mut egui::Ui, rows: &mut [KeyValue], vars: &HashMap<Stri
 
 const BULK_HINT: &str = n_("key: value, one per line; // in front turns a line off");
 
-/// Postman's bulk format: `key: value` per line, `//` in front of a disabled one.
-fn to_bulk(rows: &[KeyValue]) -> String {
-    let line = |r: &KeyValue| {
-        let off = if r.enabled { "" } else { "//" };
-        format!("{off}{}: {}", r.key, r.value)
-    };
-    rows.iter().map(line).collect::<Vec<_>>().join("\n")
-}
-
-/// Descriptions aren't in the text, so each line keeps the one its key had.
-fn from_bulk(text: &str, old: &[KeyValue]) -> Vec<KeyValue> {
-    let mut used = vec![false; old.len()];
-    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    lines
-        .map(|line| {
-            let (enabled, line) = match line.strip_prefix("//") {
-                Some(rest) => (false, rest.trim_start()),
-                None => (true, line),
-            };
-            let (key, value) = line.split_once(':').unwrap_or((line, ""));
-            let mut row = KeyValue::new(key.trim(), value.trim());
-            row.enabled = enabled;
-            if let Some(i) = (0..old.len()).find(|&i| !used[i] && old[i].key == row.key) {
-                used[i] = true;
-                row.description = old[i].description.clone();
-            }
-            row
-        })
-        .collect()
-}
-
 /// Beautify, a hint while it isn't JSON, and the editor.
 fn json_editor(ui: &mut egui::Ui, text: &mut String, vars: &HashMap<String, String>) {
     ui.horizontal(|ui| {
@@ -11000,77 +10838,6 @@ fn variables_form(
     }
 }
 
-/// A row of the variables form: a variable, or a field of the input object it holds.
-struct VarLine {
-    /// The variable's name, then the fields down to this one.
-    path: Vec<String>,
-    ty: String,
-    default: Option<String>,
-    required: bool,
-    /// Declared by the query, or a field of its input type.
-    known: bool,
-    /// Its JSON text; None when it isn't in the value.
-    raw: Option<String>,
-    /// A field: whether it's sent. None for a variable.
-    ticked: Option<bool>,
-    /// An input object, its fields the rows that follow.
-    fields: bool,
-}
-
-impl VarLine {
-    fn unknown(path: Vec<String>, why: &str, raw: &str) -> VarLine {
-        VarLine {
-            ticked: (path.len() > 1).then_some(true),
-            path,
-            ty: why.to_owned(),
-            default: None,
-            required: false,
-            known: false,
-            raw: Some(raw.to_owned()),
-            fields: false,
-        }
-    }
-}
-
-/// `line`, then when it holds an input object, a row for each of its fields: all of them,
-/// the ones in its value ticked and opened in turn. An unticked field stays closed, so a
-/// type that holds itself (`not: Filter`) goes only as deep as the value does.
-fn var_lines(out: &mut Vec<VarLine>, schema: Option<&graphql::Schema>, mut line: VarLine) {
-    // One input object, not a list of them: a list is typed as JSON.
-    let fields = (schema.filter(|_| line.known && line.ticked != Some(false)))
-        .filter(|s| !line.ty.starts_with('[') && s.is_input(&line.ty))
-        .and_then(|s| s.fields_of(line.ty.trim_end_matches('!')));
-    let raw = line.raw.as_deref().filter(|r| *r != "null");
-    // A `{{variable}}` for the whole input is typed, not ticked.
-    let members = graphql::members(raw.unwrap_or_default());
-    let (Some(fields), Some(members)) = (fields, members) else {
-        return out.push(line);
-    };
-    line.fields = true;
-    let path = line.path.clone();
-    out.push(line);
-    let below = |name: &str| [&path[..], &[name.to_owned()]].concat();
-    for f in fields {
-        let raw = members.iter().find(|m| m.0 == f.name).map(|m| m.1.clone());
-        let field = VarLine {
-            path: below(&f.name),
-            ty: f.ty.clone(),
-            default: None,
-            required: f.ty.ends_with('!'),
-            known: true,
-            ticked: Some(raw.is_some()),
-            raw,
-            fields: false,
-        };
-        var_lines(out, schema, field);
-    }
-    for (name, raw) in &members {
-        if !fields.iter().any(|f| f.name == *name) {
-            out.push(VarLine::unknown(below(name), t("not in its type"), raw));
-        }
-    }
-}
-
 fn code_editor(
     ui: &mut egui::Ui,
     id: &str,
@@ -11146,16 +10913,6 @@ fn setting_check(
 fn fill_rows(ui: &egui::Ui, style: egui::TextStyle) -> usize {
     let row = ui.text_style_height(&style);
     ((ui.available_height() - 12.0) / row).max(4.0) as usize
-}
-
-/// Where an inherited value is set, in the app's words: a top folder is a collection.
-fn source_label(from: &Source) -> String {
-    match from {
-        Source::Globals => t("the globals").to_owned(),
-        Source::Environment(name) => tf("environment \"{}\"", &[name]),
-        Source::Folder(name) if !name.contains('/') => tf("collection \"{}\"", &[name]),
-        Source::Folder(name) => tf("folder \"{}\"", &[name]),
-    }
 }
 
 /// Rows from above, greyed under the table they add to and in its columns, as
@@ -13244,20 +13001,6 @@ fn scripts_editor(
     crate::codeedit::after(ui, id, text, &output);
 }
 
-fn schema_snippet(body: &str) -> String {
-    match serde_json::from_str(body) {
-        Ok(v) => {
-            let schema = serde_json::to_string_pretty(&crate::script::schema_of(&v))
-                .unwrap_or_default()
-                .replace('\n', "\n    ");
-            format!(
-                "pm.test(\"Response matches its schema\", function () {{\n    pm.response.to.have.jsonSchema({schema});\n}});\n"
-            )
-        }
-        Err(e) => format!("// The response body isn't JSON: {e}\n"),
-    }
-}
-
 const GREEN: Color32 = Color32::from_rgb(40, 150, 70);
 
 /// How long a status message stays: long enough to read twice.
@@ -13293,36 +13036,6 @@ fn minify(ui: &mut egui::Ui) -> egui::Response {
 fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
         .fill(Color32::from_rgb(40, 110, 200))
-}
-
-/// The methods of a `.proto`, re-read when the path changes.
-type Rpcs = Option<(String, Result<Vec<crate::grpc::Rpc>, String>)>;
-
-fn rpc_of<'a>(req: &Request, rpcs: &'a Rpcs) -> Option<&'a crate::grpc::Rpc> {
-    let reflected =
-        |source: &str| req.proto.trim().is_empty() && source.starts_with(crate::grpc::REFLECTION);
-    match rpcs {
-        Some((source, Ok(list)))
-            if req.method == "GRPC" && (*source == req.proto || reflected(source)) =>
-        {
-            list.iter().find(|r| r.name == req.rpc)
-        }
-        _ => None,
-    }
-}
-
-/// Kinds whose messages are typed in the composer: WebSocket, Socket.IO, MQTT and a gRPC
-/// client stream.
-fn composes(req: &Request, rpcs: &Rpcs) -> bool {
-    matches!(req.method.as_str(), "WS" | "SOCKETIO" | "MQTT" | "NATS")
-        || rpc_of(req, rpcs).is_some_and(|r| r.client_streaming)
-}
-
-/// WebSocket, SSE and streaming gRPC methods connect instead of sending.
-fn streams(req: &Request, rpcs: &Rpcs) -> bool {
-    model::is_streaming(&req.method)
-        || rpc_of(req, rpcs).is_some_and(|r| r.client_streaming || r.server_streaming)
-        || stream::subscribes(req)
 }
 
 /// Returns an error to show, and whether to ask the server for its methods (reflection).
@@ -18513,7 +18226,7 @@ mod ui_tests {
             let tree = h.state().ws.tree();
             let nodes = match dir == top {
                 true => &tree[..],
-                false => crate::docs::find(&tree, dir).unwrap(),
+                false => apitool_core::docs::find(&tree, dir).unwrap(),
             };
             nodes.iter().map(|n| h.state().name_of(n.path())).collect()
         };
