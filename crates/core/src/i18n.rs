@@ -2362,6 +2362,9 @@ mod tests {
             include_str!("workbench/runner.rs"),
             include_str!("workbench/switcher.rs"),
             include_str!("workbench/text.rs"),
+            include_str!("workbench/tabs.rs"),
+            include_str!("workbench/dialogs.rs"),
+            include_str!("workbench/tasks.rs"),
         ];
         let mut wrapped = std::collections::BTreeSet::new();
         for src in sources {
