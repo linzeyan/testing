@@ -8,6 +8,7 @@ pub mod open;
 pub mod response;
 pub mod runner;
 pub mod switcher;
+pub mod syntax;
 pub mod tabs;
 pub mod tasks;
 pub mod text;

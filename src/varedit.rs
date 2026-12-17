@@ -13,7 +13,8 @@ use crate::app::{menu_item, menu_title};
 use crate::i18n::{t, tf};
 use crate::icons as icon;
 use crate::model;
-use crate::syntax::{self, Lang};
+use crate::syntax;
+use crate::workbench::syntax::Lang;
 use crate::workbench::vars::{
     MAX_SUGGESTIONS, clip, completion_context, decode_component, encode_component, insert,
     suggest_words, var_spans, var_suggestions,
@@ -670,8 +671,8 @@ mod tests {
                 )
             })
             .collect();
-        let str = syntax::color(syntax::Kind::Str, &visuals);
-        let key = syntax::color(syntax::Kind::Key, &visuals);
+        let str = syntax::color(crate::workbench::syntax::Kind::Str, &visuals);
+        let key = syntax::color(crate::workbench::syntax::Kind::Key, &visuals);
         assert_eq!(
             runs[1..8],
             [

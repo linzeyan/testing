@@ -24,7 +24,6 @@ use crate::runner::{self, Outcome, RunItem, RunOptions, RunPlan, Vars};
 use crate::script::Changes;
 use crate::store::{self, HistoryEntry, Node, State, Synced, Workspace};
 use crate::stream::{self, Event};
-use crate::syntax::{Kind, Lang};
 use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::dialogs::{
     Dialog, Doomed, EnvEditor, FolderEditor, NameKind, Next, TreeAction,
@@ -42,6 +41,7 @@ use crate::workbench::response::{
 };
 use crate::workbench::runner::{RunSetup, RunState, RunnerView, run_order, tree_requests};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
+use crate::workbench::syntax::{Kind, Lang, json_tokens};
 use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
 use crate::workbench::tasks::{
     CaptureView, Listening, LoadView, McpHost, MockServer, Msg, Outgoing, Pending, StreamSession,
@@ -2460,65 +2460,6 @@ fn filter_bar(ui: &mut egui::Ui, view: &mut ResponseView, recent: &mut Vec<Strin
     });
 }
 
-/// JSON tokens on one row as (end byte, kind), for colouring. Works a row at a time, so
-/// it never looks past what's on screen; a string that runs on past the row counts as a
-/// value, since the colon that would make it a key isn't in sight.
-fn json_tokens(row: &str, in_string: bool) -> Vec<(usize, Kind)> {
-    let b = row.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let string_end = |mut i: usize| {
-        while i < b.len() && b[i] != b'"' {
-            i += if b[i] == b'\\' { 2 } else { 1 };
-        }
-        (i + 1).min(b.len())
-    };
-    if in_string {
-        i = string_end(0);
-        out.push((i, Kind::Str));
-    }
-    while i < b.len() {
-        let (end, kind) = match b[i] {
-            b'"' => {
-                let end = string_end(i + 1);
-                let rest = row[end..].trim_start();
-                (
-                    end,
-                    if rest.starts_with(':') {
-                        Kind::Key
-                    } else {
-                        Kind::Str
-                    },
-                )
-            }
-            b'-' | b'0'..=b'9' => {
-                let n = b[i..]
-                    .iter()
-                    .position(|c| !matches!(c, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'));
-                (n.map_or(b.len(), |n| i + n), Kind::Num)
-            }
-            b't' | b'f' | b'n' => {
-                let n = b[i..].iter().position(|c| !c.is_ascii_alphabetic());
-                (n.map_or(b.len(), |n| i + n), Kind::Lit)
-            }
-            _ => {
-                let n = b[i..]
-                    .iter()
-                    .position(|c| matches!(c, b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'));
-                (n.map_or(b.len(), |n| i + n), Kind::Punct)
-            }
-        };
-        // Never stall on a byte none of the arms consumed.
-        let end = end.max(i + 1).min(b.len());
-        match out.last_mut() {
-            Some((e, k)) if *k == kind => *e = end,
-            _ => out.push((end, kind)),
-        }
-        i = end;
-    }
-    out
-}
-
 /// An empty stretch of the Mac's merged title bar: dragging it moves the window and a
 /// double click zooms it, as a title bar's does.
 fn title_bar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
@@ -4719,7 +4660,7 @@ impl App {
                         ui.weak(tf("This snippet is {}: too big to show here. Copy still copies all of it.", &[&human_size(code.len())]));
                     }
                     Ok(code) => {
-                        let lang = crate::syntax::of_target(target);
+                        let lang = crate::workbench::syntax::of_target(target);
                         let mut colored = crate::syntax::layouter(lang);
                         // Unwrapped, scrolled sideways: wrapping at the panel's edge
                         // broke URLs and tokens in two.
@@ -21258,42 +21199,6 @@ mod ui_tests {
     fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
         wait_live(h, done);
         h.run();
-    }
-
-    /// Keys, strings, numbers and literals get their own colours, a quote inside a
-    /// string doesn't end it, and a row that starts inside a string continues it.
-    #[test]
-    fn json_rows_are_tokenized_for_colour() {
-        use Kind::*;
-        let row = r#"  "k\"ey": "v,1", "n": -1.5e3, "t": [true, null]"#;
-        let kinds: Vec<(&str, Kind)> = {
-            let mut at = 0;
-            (json_tokens(row, false).into_iter())
-                .map(|(end, t)| (std::mem::replace(&mut at, end), end, t))
-                .map(|(from, to, t)| (&row[from..to], t))
-                .collect()
-        };
-        assert_eq!(
-            kinds,
-            [
-                ("  ", Punct),
-                (r#""k\"ey""#, Key),
-                (": ", Punct),
-                (r#""v,1""#, Str),
-                (", ", Punct),
-                (r#""n""#, Key),
-                (": ", Punct),
-                ("-1.5e3", Num),
-                (", ", Punct),
-                (r#""t""#, Key),
-                (": [", Punct),
-                ("true", Lit),
-                (", ", Punct),
-                ("null", Lit),
-                ("]", Punct),
-            ]
-        );
-        assert_eq!(json_tokens(r#"ue", 1"#, true)[0], (3, Str));
     }
 
     /// The response toolbar: Raw shows the body as received and Pretty brings the

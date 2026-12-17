@@ -18,7 +18,7 @@ use eframe::egui::{
 use crate::app::{find_options, icon_button};
 use crate::i18n::{t, tf};
 use crate::icons as icon;
-use crate::syntax::Lang;
+use crate::workbench::syntax::Lang;
 
 /// Enough to step through: one letter in a 16 MiB body would otherwise keep millions of
 /// 8-byte offsets. The response's find stops there too.
