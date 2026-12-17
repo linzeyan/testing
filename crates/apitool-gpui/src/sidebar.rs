@@ -5,18 +5,22 @@ use std::time::Duration;
 use apitool_core::i18n::{t, tf};
 use apitool_core::store::Node;
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
+use apitool_core::workbench::palette::status_rgb;
 use apitool_core::workbench::sidebar::{DropAt, TreeRow, can_drop, drop_at};
 use apitool_core::workbench::switcher::filtered;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme;
 use crate::tree_menu::row_menu;
 use crate::window::ApiWindow;
 
@@ -356,6 +360,9 @@ impl ApiWindow {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let methods = self.methods.clone();
+        let statuses: HashMap<SharedString, u16> = (self.wb.statuses.iter())
+            .map(|(p, s)| (p.display().to_string().into(), *s))
+            .collect();
         let (rows, _) = self.tree_rows(cx);
         let held: HashMap<SharedString, (Vec<PathBuf>, SharedString)> = (rows.iter())
             .map(|r| {
@@ -449,7 +456,29 @@ impl ApiWindow {
                     Some(DropAt::Into(p)) if *p == path => r.border_2().border_color(accent),
                     _ => r,
                 })
-                .child(row.child(item.label.clone()))
+                .child(
+                    row.w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .test_text(item.label.clone())
+                                .child(item.label.clone()),
+                        )
+                        .children(statuses.get(&id).map(|status| {
+                            div()
+                                .id(("row-status", ix))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme::color(status_rgb(*status)))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(t("Last response")).build(window, cx)
+                                })
+                                .test_text(status.to_string())
+                                .child(status.to_string())
+                        })),
+                )
                 .when(show_more, |r| {
                     let (this, id) = (this.clone(), id.clone());
                     r.suffix(move |_, _| {

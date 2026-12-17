@@ -503,13 +503,15 @@ impl SettingsForm {
             let h = hint(t("Auto uses HTTP/2 when an https server offers it"), cx);
             rows.push(self.row("http-version", label, picker, h));
 
-            let check = self.check(
-                "follow-redirects",
-                s.follow_redirects,
-                false,
-                |this, on| this.edit(|s| s.follow_redirects = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "follow-redirects",
+                    s.follow_redirects,
+                    false,
+                    |this, on| this.edit(|s| s.follow_redirects = on),
+                    cx,
+                )
+                .accessibility_label(t("Follow redirects"));
             let label = self.label(t("Follow redirects"), &["follow_redirects"], cx);
             let h = hint(t("Off shows the 3xx response itself"), cx);
             rows.push(self.row("follow-redirects", label, check, h));
@@ -530,13 +532,15 @@ impl SettingsForm {
         // apitool follows these redirects itself (`http::follow`), which a stream doesn't.
         if http {
             let off = !s.follow_redirects;
-            let check = self.check(
-                "follow-method",
-                s.follow_original_method,
-                off,
-                |this, on| this.edit(|s| s.follow_original_method = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "follow-method",
+                    s.follow_original_method,
+                    off,
+                    |this, on| this.edit(|s| s.follow_original_method = on),
+                    cx,
+                )
+                .accessibility_label(t("Follow original HTTP method"));
             let label = self.label(
                 t("Follow original HTTP method"),
                 &["follow_original_method"],
@@ -545,13 +549,15 @@ impl SettingsForm {
             let h = hint(t("Keep the method and body on a 301, 302 or 303"), cx);
             rows.push(self.row("follow-method", label, check, h));
 
-            let check = self.check(
-                "follow-auth",
-                s.follow_auth_header,
-                off,
-                |this, on| this.edit(|s| s.follow_auth_header = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "follow-auth",
+                    s.follow_auth_header,
+                    off,
+                    |this, on| this.edit(|s| s.follow_auth_header = on),
+                    cx,
+                )
+                .accessibility_label(t("Follow Authorization header"));
             let label = self.label(
                 t("Follow Authorization header"),
                 &["follow_auth_header"],
@@ -560,13 +566,15 @@ impl SettingsForm {
             let h = hint(t("Keep it when a redirect goes to another host"), cx);
             rows.push(self.row("follow-auth", label, check, h));
 
-            let check = self.check(
-                "remove-referer",
-                s.remove_referer,
-                off,
-                |this, on| this.edit(|s| s.remove_referer = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "remove-referer",
+                    s.remove_referer,
+                    off,
+                    |this, on| this.edit(|s| s.remove_referer = on),
+                    cx,
+                )
+                .accessibility_label(t("Remove referer header on redirect"));
             let label = self.label(
                 t("Remove referer header on redirect"),
                 &["remove_referer"],
@@ -576,13 +584,15 @@ impl SettingsForm {
             rows.push(self.row("remove-referer", label, check, h));
         }
 
-        let check = self.check(
-            "verify-tls",
-            s.verify_tls,
-            false,
-            |this, on| this.edit(|s| s.verify_tls = on),
-            cx,
-        );
+        let check = self
+            .check(
+                "verify-tls",
+                s.verify_tls,
+                false,
+                |this, on| this.edit(|s| s.verify_tls = on),
+                cx,
+            )
+            .accessibility_label(t("Verify TLS certificate"));
         let label = self.label(t("Verify TLS certificate"), &["verify_tls"], cx);
         let h = match (s.verify_tls, all) {
             (true, true) => hint(
@@ -595,13 +605,15 @@ impl SettingsForm {
         rows.push(self.row("verify-tls", label, check, h));
 
         if http || sse || ws {
-            let check = self.check(
-                "cookies",
-                s.cookies,
-                false,
-                |this, on| this.edit(|s| s.cookies = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "cookies",
+                    s.cookies,
+                    false,
+                    |this, on| this.edit(|s| s.cookies = on),
+                    cx,
+                )
+                .accessibility_label(t("Cookie jar"));
             let label = self.label(t("Cookie jar"), &["cookies"], cx);
             let h = hint(
                 t("Send stored cookies and keep the ones the server sets"),
@@ -721,13 +733,15 @@ impl SettingsForm {
 
         // HTTP/2 headers can't be malformed the way HTTP/1.1's can.
         if http || sse || ws {
-            let check = self.check(
-                "strict",
-                !s.insecure_parser,
-                false,
-                |this, on| this.edit(|s| s.insecure_parser = !on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "strict",
+                    !s.insecure_parser,
+                    false,
+                    |this, on| this.edit(|s| s.insecure_parser = !on),
+                    cx,
+                )
+                .accessibility_label(t("Enable strict HTTP parser"));
             let label = self.label(t("Enable strict HTTP parser"), &["insecure_parser"], cx);
             let h = hint(t("Off accepts responses with malformed headers"), cx);
             rows.push(self.row("strict-parser", label, check, h));
@@ -742,13 +756,15 @@ impl SettingsForm {
         }
 
         if grpc {
-            let check = self.check(
-                "include-defaults",
-                s.include_defaults,
-                false,
-                |this, on| this.edit(|s| s.include_defaults = on),
-                cx,
-            );
+            let check = self
+                .check(
+                    "include-defaults",
+                    s.include_defaults,
+                    false,
+                    |this, on| this.edit(|s| s.include_defaults = on),
+                    cx,
+                )
+                .accessibility_label(t("Include default values"));
             let label = self.label(t("Include default values"), &["include_defaults"], cx);
             let h = hint(
                 t("Show the fields proto3 leaves out at 0, \"\" or false"),
@@ -874,13 +890,15 @@ impl SettingsForm {
             hint(t("0 sends no pings"), cx),
         ));
 
-        let check = self.check(
-            "clean-session",
-            m.clean_session,
-            false,
-            |this, on| this.mqtt.clean_session = on,
-            cx,
-        );
+        let check = self
+            .check(
+                "clean-session",
+                m.clean_session,
+                false,
+                |this, on| this.mqtt.clean_session = on,
+                cx,
+            )
+            .accessibility_label(t("Clean session"));
         let h = hint(
             t("Off: the broker keeps subscriptions and queued messages for this client ID"),
             cx,
@@ -1089,16 +1107,18 @@ impl Render for SettingsForm {
             .flex_col()
             .gap_3()
             .children(rows.into_iter().map(|row| row.test_support()))
-            .child(
-                div().pt_2().flex().child(
-                    Button::new(self.id("reset"))
-                        .outline()
-                        .small()
-                        .label(forms::reset_label(&self.inherited))
-                        .disabled(self.unchanged)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Reset))),
-                ),
-            )
+            .when(self.method != "*", |col| {
+                col.child(
+                    div().pt_2().flex().child(
+                        Button::new(self.id("reset"))
+                            .outline()
+                            .small()
+                            .label(forms::reset_label(&self.inherited))
+                            .disabled(self.unchanged)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Reset))),
+                    ),
+                )
+            })
             .when_some(note, |col, note| {
                 col.child(div().text_sm().text_color(muted).child(note))
             })

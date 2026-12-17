@@ -454,6 +454,21 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// Editing turns a preview tab into a normal one, as in VS Code; so does using it: the
+    /// next request clicked in the tree took the place of a live stream's tab (the stream
+    /// went on, out of reach), a Send under way or a load test.
+    pub fn pin_busy_tab(&mut self) {
+        let busy = (self.open.as_ref()).filter(|o| {
+            o.dirty()
+                || self.stream.as_ref().is_some_and(|s| s.path == o.path)
+                || self.pending.iter().any(|p| p.path == o.path)
+                || self.load.is_some()
+        });
+        if let Some(i) = busy.and_then(|o| self.tab_index(&o.path)) {
+            self.tabs[i].preview = false;
+        }
+    }
+
     /// The newest closed tab that still exists and isn't open again, back where it was.
     pub fn reopen_tab(&mut self) {
         while let Some((path, at)) = self.closed.pop() {

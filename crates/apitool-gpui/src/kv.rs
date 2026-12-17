@@ -1,10 +1,14 @@
-use apitool_core::i18n::t;
+use apitool_core::i18n::{t, tf};
 use apitool_core::model::KeyValue;
-use apitool_core::workbench::editor::{BULK_HINT, from_bulk, to_bulk};
+use apitool_core::workbench::editor::{BULK_HINT, CONTENT_TYPES, HEADER_NAMES, from_bulk, to_bulk};
+use apitool_core::workbench::vars::suggest_words;
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -17,6 +21,28 @@ struct Row {
     key: Entity<InputState>,
     value: Entity<InputState>,
     description: Entity<InputState>,
+}
+
+/// A row held by its grip, from the table `table`.
+#[derive(Clone)]
+struct KvDrag {
+    table: SharedString,
+    ix: usize,
+    label: SharedString,
+}
+
+impl Render for KvDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(self.label.clone())
+    }
 }
 
 /// A key/value grid with a trailing blank row that becomes a row when typed into, and a
@@ -32,6 +58,14 @@ pub struct KvTable {
     hints: (SharedString, SharedString),
     /// Each row's value can be a file picked, as `@path` (multipart parts).
     files: bool,
+    /// A request's headers: names complete, and a Content-Type's value.
+    headers: bool,
+    /// The key column's share of the row.
+    key_share: f32,
+    /// What the field being typed in completes to.
+    suggest: Option<(EntityId, Vec<(String, String)>)>,
+    /// Rows from above, as (where from, row), greyed under the table.
+    inherited: Vec<(String, KeyValue)>,
     bulk: Option<Entity<TextareaState>>,
     /// Set while the table writes its own fields, whose events aren't edits.
     quiet: bool,
@@ -55,6 +89,10 @@ impl KvTable {
             fixed: false,
             hints: (t("Key").into(), t("Value").into()),
             files: false,
+            headers: false,
+            key_share: 0.3,
+            suggest: None,
+            inherited: Vec::new(),
             bulk: None,
             quiet: false,
             _subscriptions: Vec::new(),
@@ -75,6 +113,17 @@ impl KvTable {
 
     pub fn files(mut self) -> Self {
         self.files = true;
+        self
+    }
+
+    /// For keys longer than their values, as an assert's path is.
+    pub fn wide_key(mut self) -> Self {
+        self.key_share = 0.5;
+        self
+    }
+
+    pub fn completes_headers(mut self) -> Self {
+        self.headers = true;
         self
     }
 
@@ -126,10 +175,23 @@ impl KvTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.quiet || !matches!(event, InputEvent::Change) {
+        if self.quiet {
             return;
         }
         let id = field.entity_id();
+        if let InputEvent::PressEnter { .. } = event {
+            let first = (self.suggest.as_ref())
+                .filter(|(at, _)| *at == id)
+                .and_then(|(_, words)| words.first())
+                .map(|(word, _)| word.clone());
+            if let Some(word) = first {
+                self.take(field.clone(), word, window, cx);
+            }
+            return;
+        }
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
         let b = &self.blank;
         if [&b.key, &b.value, &b.description]
             .iter()
@@ -143,6 +205,46 @@ impl KvTable {
             self.rows.push(promoted);
             self.hint_blank(window, cx);
         }
+        self.suggest_for(field, cx);
+        cx.emit(KvEvent::Changed);
+        cx.notify();
+    }
+
+    /// What a request's header name, or a Content-Type's value, completes to as typed.
+    fn suggest_for(&mut self, field: &Entity<InputState>, cx: &App) {
+        self.suggest = None;
+        if !self.headers {
+            return;
+        }
+        let id = field.entity_id();
+        let text = field.read(cx).value().to_string();
+        let words = self.rows.iter().find_map(|r| {
+            if r.key.entity_id() == id {
+                return Some(HEADER_NAMES);
+            }
+            let content_type = r
+                .key
+                .read(cx)
+                .value()
+                .trim()
+                .eq_ignore_ascii_case("content-type");
+            (r.value.entity_id() == id && content_type).then_some(CONTENT_TYPES)
+        });
+        let found = words.map_or_else(Vec::new, |words| suggest_words(&text, words));
+        if !found.is_empty() {
+            self.suggest = Some((id, found));
+        }
+    }
+
+    fn take(
+        &mut self,
+        field: Entity<InputState>,
+        word: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggest = None;
+        field.update(cx, |f, cx| f.set_value(word, window, cx));
         cx.emit(KvEvent::Changed);
         cx.notify();
     }
@@ -209,6 +311,15 @@ impl KvTable {
         cx.notify();
     }
 
+    /// Rows from above, as (where from, row), shown greyed under the table; Override copies
+    /// one into it.
+    pub fn set_inherited(&mut self, rows: Vec<(String, KeyValue)>, cx: &mut Context<Self>) {
+        if self.inherited != rows {
+            self.inherited = rows;
+            cx.notify();
+        }
+    }
+
     fn toggle_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bulk.take().is_some() {
             cx.notify();
@@ -270,11 +381,104 @@ impl KvTable {
         }
     }
 
+    /// Row `from` takes row `to`'s place; past the last row, it goes last.
+    fn move_row(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let to = to.min(self.rows.len().saturating_sub(1));
+        if from == to || from >= self.rows.len() {
+            return;
+        }
+        let row = self.rows.remove(from);
+        self.rows.insert(to, row);
+        cx.emit(KvEvent::Changed);
+        cx.notify();
+    }
+
+    fn override_row(&mut self, kv: KeyValue, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rows = self.rows(cx);
+        rows.push(KeyValue::new(kv.key, kv.value));
+        self.set_rows(&rows, window, cx);
+        cx.emit(KvEvent::Changed);
+    }
+
     fn id(&self, part: &str) -> SharedString {
         format!("{}-{part}", self.id).into()
     }
 
-    fn line(&self, ix: Option<usize>, row: &Row, cx: &mut Context<Self>) -> Div {
+    /// The completions under the field `field`, while it's the one being typed in.
+    fn hints_under(
+        &self,
+        field: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (at, words) = self.suggest.as_ref()?;
+        if *at != field.entity_id() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let items = words.iter().enumerate().map(|(i, (word, about))| {
+            let (field, taken) = (field.clone(), word.clone());
+            div()
+                .id((self.id("hint"), i))
+                .flex()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .text_sm()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().accent))
+                .child(div().test_text(word.clone()).child(word.clone()))
+                .child(div().text_color(muted).child(about.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.take(field.clone(), taken.clone(), window, cx)
+                }))
+                .test_support()
+        });
+        let list = div()
+            .id(self.id("hints"))
+            .min_w(px(240.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .shadow_md()
+            .children(items);
+        Some(
+            deferred(anchored().snap_to_window().child(list))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
+    /// The grip a row is dragged by, or room for one.
+    fn grip(&self, ix: Option<usize>, row: Option<&Row>, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(ix), Some(row), false) = (ix, row, self.fixed) else {
+            return div().w(px(12.)).flex_none().into_any_element();
+        };
+        let label: SharedString = row.key.read(cx).value().to_string().into();
+        let drag = KvDrag {
+            table: self.id.clone(),
+            ix,
+            label,
+        };
+        div()
+            .id((self.id("grip"), ix))
+            .role(Role::Button)
+            .w(px(12.))
+            .flex_none()
+            .text_color(cx.theme().muted_foreground)
+            .cursor_grab()
+            .child(Icon::new(Lucide::GripVertical).xsmall())
+            .tooltip(|window, cx| Tooltip::new(t("Drag to change the order")).build(window, cx))
+            .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn line(&self, ix: Option<usize>, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let check = match ix {
             Some(_) if self.fixed => div().size(px(16.)).into_any_element(),
             Some(ix) => Checkbox::new((self.id("on"), ix))
@@ -308,19 +512,54 @@ impl KvTable {
                 .tooltip(t("Choose a file"))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_file(ix, window, cx)))
         });
+        let real = ix.map(|_| row);
+        let accent = cx.theme().ring;
+        let table = self.id.clone();
+        let line_id = match ix {
+            Some(ix) => ElementId::from((self.id("row"), ix)),
+            None => self.id("blank").into(),
+        };
         div()
+            .id(line_id)
             .flex()
             .items_center()
             .gap_2()
+            .when_some(ix.filter(|_| !self.fixed), |line, to| {
+                line.drag_over::<KvDrag>(move |s, d, _, _| match d.table == table {
+                    true => s.border_t_2().border_color(accent),
+                    false => s,
+                })
+                .on_drop(cx.listener(move |this, d: &KvDrag, _, cx| {
+                    if d.table == this.id {
+                        cx.stop_propagation();
+                        this.move_row(d.ix, to, cx);
+                    }
+                }))
+            })
+            .child(self.grip(ix, real, cx))
             .child(div().w(px(16.)).flex_none().child(check))
-            .child(div().w(relative(0.3)).child(Input::new(&row.key).small()))
+            .child(
+                div()
+                    .w(relative(self.key_share))
+                    .flex()
+                    .flex_col()
+                    .child(Input::new(&row.key).small())
+                    .children(self.hints_under(&row.key, cx)),
+            )
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().child(Input::new(&row.value).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(Input::new(&row.value).small())
+                            .children(self.hints_under(&row.value, cx)),
+                    )
                     .children(file),
             )
             .when(self.describe, |line| {
@@ -331,6 +570,81 @@ impl KvTable {
                 )
             })
             .child(div().w(px(24.)).flex_none().child(remove))
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The rows from above, greyed in the table's columns, each with where it's from.
+    fn inherited_lines(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.inherited.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius;
+        let cell = |text: &str| {
+            div()
+                .px(Size::Small.input_px())
+                .py_0p5()
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .text_sm()
+                .text_color(muted)
+                .truncate()
+                .test_text(text.to_owned())
+                .child(text.to_owned())
+        };
+        let lines = self.inherited.iter().enumerate().map(|(i, (from, kv))| {
+            let copied = kv.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(12.)).flex_none())
+                .child(div().w(px(16.)).flex_none())
+                .child(div().w(relative(self.key_share)).child(cell(&kv.key)))
+                .child(div().flex_1().min_w_0().child(cell(&kv.value)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(muted)
+                        .child({
+                            let from = tf("from {}", &[from]);
+                            div().test_text(from.clone()).child(from)
+                        })
+                        .child(
+                            Button::new((self.id("override"), i))
+                                .ghost()
+                                .xsmall()
+                                .label(t("Override"))
+                                .tooltip(t(
+                                    "Copies it into the table above: change it there, or uncheck it to leave it out",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.override_row(copied.clone(), window, cx)
+                                })),
+                        ),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tf("{} inherited", &[&self.inherited.len()])),
+                )
+                .children(lines),
+        )
     }
 }
 
@@ -352,6 +666,7 @@ impl Render for KvTable {
             .when(!self.fixed, |top| top.child(toggle));
         if let Some(bulk) = &self.bulk {
             return div()
+                .id(self.id("table"))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -359,28 +674,58 @@ impl Render for KvTable {
                 .child(Textarea::new(bulk).h(px(160.)));
         }
         let muted = cx.theme().muted_foreground;
-        let title = |text: &str| div().text_xs().text_color(muted).child(text.to_owned());
+        let inset = Size::Small.input_px() + px(1.);
+        let title = |id: SharedString, text: &str| {
+            div()
+                .id(id)
+                .ml(inset)
+                .text_xs()
+                .text_color(muted)
+                .child(text.to_owned())
+                .test_support()
+        };
         let titles = div()
             .flex()
             .gap_2()
+            .child(div().w(px(12.)).flex_none())
             .child(div().w(px(16.)).flex_none())
-            .child(div().w(relative(0.3)).child(title(t("Key"))))
-            .child(div().flex_1().child(title(t("Value"))))
+            .child(
+                div()
+                    .w(relative(self.key_share))
+                    .child(title(self.id("title-key"), t("Key"))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(title(self.id("title-value"), t("Value"))),
+            )
             .when(self.describe, |line| {
-                line.child(div().w(relative(0.25)).child(title(t("Description"))))
+                line.child(
+                    div()
+                        .w(relative(0.25))
+                        .child(title(self.id("title-description"), t("Description"))),
+                )
             })
             .child(div().w(px(24.)).flex_none());
-        let lines: Vec<Div> = (self.rows.iter().enumerate())
+        let lines: Vec<_> = (self.rows.iter().enumerate())
             .map(|(ix, row)| self.line(Some(ix), row, cx))
             .collect();
         let blank = self.line(None, &self.blank, cx);
+        let last = self.rows.len();
         div()
+            .id(self.id("table"))
             .flex()
             .flex_col()
             .gap_1()
+            .on_drop(cx.listener(move |this, d: &KvDrag, _, cx| {
+                if d.table == this.id {
+                    this.move_row(d.ix, last, cx);
+                }
+            }))
             .child(top)
             .when(!self.rows.is_empty(), |table| table.child(titles))
             .children(lines)
             .when(!self.fixed, |table| table.child(blank))
+            .children(self.inherited_lines(cx))
     }
 }

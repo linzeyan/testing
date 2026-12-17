@@ -4,6 +4,7 @@ use std::rc::Rc;
 use apitool_core::i18n::t;
 use apitool_core::model::{Auth, Grant, Source};
 use apitool_core::workbench::forms;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -309,7 +310,7 @@ impl AuthForm {
                     .text_sm()
                     .child(label.to_owned()),
             )
-            .child(div().w(px(420.)).min_w_0().child(control))
+            .child(div().flex_1().max_w(px(420.)).min_w_0().child(control))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -763,7 +764,7 @@ impl AuthForm {
         let muted = cx.theme().muted_foreground;
         let note = div().text_sm().text_color(muted);
         if let Some(text) = forms::auth_note(&self.auth) {
-            return note.child(text);
+            return note.child(div().test_text(text).child(text));
         }
         let (says, link) = forms::inherited_auth(self.inherited.as_ref());
         // From a request only: a folder's or an environment's has edits of its own that

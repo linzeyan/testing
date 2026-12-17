@@ -58,7 +58,15 @@ actions!(
         ImportAny,
         FindInResponse,
         ToggleResponse,
-        SideBySide
+        SideBySide,
+        ToggleComment,
+        ToggleBlockComment,
+        DeleteLines,
+        MoveLinesUp,
+        MoveLinesDown,
+        CopyLinesUp,
+        CopyLinesDown,
+        FormatCode
     ]
 );
 
@@ -106,6 +114,18 @@ pub fn bind(cx: &mut App) {
         ),
     ]);
     crate::find::bind(cx);
+    // Ahead of the text field's own: Shift+Alt+arrows add a cursor there.
+    let code = Some("CodeEditor > Input");
+    cx.bind_keys([
+        KeyBinding::new(key("cmd-/", "ctrl-/"), ToggleComment, code),
+        KeyBinding::new("shift-alt-a", ToggleBlockComment, code),
+        KeyBinding::new(key("cmd-shift-k", "ctrl-shift-k"), DeleteLines, code),
+        KeyBinding::new("alt-up", MoveLinesUp, code),
+        KeyBinding::new("alt-down", MoveLinesDown, code),
+        KeyBinding::new("shift-alt-up", CopyLinesUp, code),
+        KeyBinding::new("shift-alt-down", CopyLinesDown, code),
+        KeyBinding::new("shift-alt-f", FormatCode, code),
+    ]);
 }
 
 pub struct ApiWindow {
@@ -130,6 +150,8 @@ pub struct ApiWindow {
     tabs_overflow: bool,
     pub filter: Entity<InputState>,
     pub url: Entity<InputState>,
+    /// Each open request's URL field, so its undo history is its own.
+    pub(crate) urls: HashMap<PathBuf, Entity<InputState>>,
     pub response: Entity<EditorState>,
     pub params: Entity<KvTable>,
     pub path_vars: Entity<KvTable>,
@@ -163,6 +185,8 @@ pub struct ApiWindow {
     pub(crate) runner_ui: RunnerFields,
     /// Settings or the cookie jar, while over the window.
     pub(crate) modal: FocusHandle,
+    /// The Headers tab's "added on Send" is unfolded.
+    pub(crate) auto_headers: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -194,15 +218,14 @@ impl ApiWindow {
 
         let tree = cx.new(|cx| TreeState::new(cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter by name")));
-        let url =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/users"));
+        let url = Self::new_url(window, cx);
         let response = cx.new(|cx| EditorState::new(window, cx).line_number(true));
         let resp = Self::new_response_pane(&response, window, cx);
         let name = cx.new(|cx| InputState::new(window, cx));
         let folder = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let params = cx.new(|cx| KvTable::new("params", true, window, cx));
         let path_vars = cx.new(|cx| KvTable::new("path-vars", true, window, cx).fixed(window, cx));
-        let headers = cx.new(|cx| KvTable::new("headers", true, window, cx));
+        let headers = cx.new(|cx| KvTable::new("headers", true, window, cx).completes_headers());
         let vars = cx.new(|cx| {
             KvTable::new("response-vars", false, window, cx).hints(
                 t("Variable"),
@@ -212,7 +235,7 @@ impl ApiWindow {
             )
         });
         let asserts = cx.new(|cx| {
-            KvTable::new("asserts", false, window, cx).hints(
+            KvTable::new("asserts", false, window, cx).wide_key().hints(
                 "res.body.items.length",
                 "gt 0",
                 window,
@@ -227,7 +250,6 @@ impl ApiWindow {
         let (body, body_subscriptions) = BodyFields::new(window, cx);
         let (gql, gql_subscriptions) = GqlFields::new(window, cx);
         let mut subscriptions = vec![
-            cx.subscribe_in(&url, window, Self::url_event),
             cx.subscribe(&tree, Self::tree_event),
             cx.subscribe_in(&filter, window, Self::filter_event),
             cx.subscribe_in(&name, window, Self::name_event),
@@ -279,6 +301,7 @@ impl ApiWindow {
             tabs_overflow: false,
             filter,
             url,
+            urls: HashMap::new(),
             response,
             params,
             path_vars,
@@ -307,12 +330,21 @@ impl ApiWindow {
             folder_ui,
             runner_ui,
             modal: cx.focus_handle(),
+            auto_headers: false,
             _subscriptions: subscriptions,
         };
         theme::set(&this.wb.appearance, window, cx);
         apitool_core::i18n::set(this.wb.appearance.language);
         this.sync(window, cx);
         this
+    }
+
+    fn new_url(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/users"));
+        let sub = cx.subscribe_in(&url, window, Self::url_event);
+        cx.on_release(move |_, _| drop(sub)).detach();
+        url
     }
 
     fn url_event(
@@ -347,14 +379,30 @@ impl ApiWindow {
 
     /// Puts what the workbench holds into the fields that keep their own copy.
     pub(crate) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wb.pin_busy_tab();
         let open = self
             .wb
             .open
             .as_ref()
             .map(|o| (o.path.clone(), o.draft.url.clone()));
         if open.as_ref().map(|(p, _)| p) != self.shown.as_ref() {
+            self.urls.retain(|p, _| self.wb.tab_index(p).is_some());
+            if let Some((path, _)) = &open {
+                let url = match self.urls.get(path) {
+                    Some(url) => url.clone(),
+                    None => Self::new_url(window, cx),
+                };
+                self.streams.hinted = None;
+                self.urls.insert(path.clone(), url.clone());
+                if self.url.focus_handle(cx).is_focused(window) {
+                    url.update(cx, |u, cx| u.focus(window, cx));
+                }
+                self.url = url;
+            }
             let url = open.as_ref().map_or(String::new(), |(_, u)| u.clone());
-            self.url.update(cx, |u, cx| u.set_value(url, window, cx));
+            if self.url.read(cx).value() != url {
+                self.url.update(cx, |u, cx| u.set_value(url, window, cx));
+            }
             self.shown = open.map(|(p, _)| p);
             if let Some(path) = self.shown.clone() {
                 self.reveal(&path);

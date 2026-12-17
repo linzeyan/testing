@@ -1,7 +1,12 @@
 use apitool_core::i18n::{t, tf};
 use apitool_core::model::Inherited;
+use apitool_core::workbench::codeedit::{
+    Edit, Sel, char_of, comments, copy_lines, delete_lines, format, move_lines,
+    toggle_block_comment, toggle_line_comment, unit,
+};
 use apitool_core::workbench::editor::source_label;
 use apitool_core::workbench::forms;
+use apitool_core::workbench::syntax::Lang;
 use apitool_core::workbench::tabs::ScriptTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,6 +16,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use crate::window::{
+    CopyLinesDown, CopyLinesUp, DeleteLines, FormatCode, MoveLinesDown, MoveLinesUp,
+    ToggleBlockComment, ToggleComment,
+};
 
 pub enum ScriptsEvent {
     Changed,
@@ -129,6 +139,89 @@ impl ScriptsForm {
         let mut text = editor.read(cx).value().to_string();
         forms::add_code(&mut text, code);
         editor.update(cx, |e, cx| e.replace_all(text, window, cx));
+        cx.emit(ScriptsEvent::Changed);
+        cx.notify();
+    }
+
+    /// VS Code's line keys on the script, ahead of the window's own.
+    fn code_keys(&self, editor: Div, cx: &mut Context<Self>) -> Div {
+        let lang = Some(Lang::JavaScript);
+        editor
+            .key_context("CodeEditor")
+            .on_action(cx.listener(move |this, _: &ToggleComment, window, cx| {
+                let prefix = comments(lang).0;
+                this.code_edit(
+                    |t, s| prefix.map(|p| toggle_line_comment(t, s, p)),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(
+                cx.listener(move |this, _: &ToggleBlockComment, window, cx| {
+                    let block = comments(lang).1;
+                    this.code_edit(
+                        |t, s| block.map(|b| toggle_block_comment(t, s, b)),
+                        window,
+                        cx,
+                    )
+                }),
+            )
+            .on_action(cx.listener(|this, _: &DeleteLines, window, cx| {
+                this.code_edit(|t, s| Some(delete_lines(t, s)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLinesUp, window, cx| {
+                this.code_edit(|t, s| move_lines(t, s, true), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLinesDown, window, cx| {
+                this.code_edit(|t, s| move_lines(t, s, false), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyLinesUp, window, cx| {
+                this.code_edit(|t, s| Some(copy_lines(t, s, true)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyLinesDown, window, cx| {
+                this.code_edit(|t, s| Some(copy_lines(t, s, false)), window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &FormatCode, window, cx| {
+                this.code_edit(
+                    |t, _| {
+                        let pretty = format(t, lang, &unit(t, lang)).ok()?;
+                        Some(Edit {
+                            text: pretty,
+                            sel: (0, 0),
+                        })
+                    },
+                    window,
+                    cx,
+                )
+            }))
+    }
+
+    fn code_edit(
+        &mut self,
+        f: impl FnOnce(&str, Sel) -> Option<Edit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.editor().clone();
+        let (text, range) = {
+            let e = editor.read(cx);
+            (e.value().to_string(), e.selected_range())
+        };
+        let sel = (char_of(&text, range.start), char_of(&text, range.end));
+        let Some(edit) = f(&text, sel).filter(|e| e.text != text) else {
+            return;
+        };
+        let byte = |c: usize| {
+            edit.text
+                .char_indices()
+                .nth(c)
+                .map_or(edit.text.len(), |(b, _)| b)
+        };
+        let range = byte(edit.sel.0)..byte(edit.sel.1);
+        editor.update(cx, |e, cx| {
+            e.replace_all(edit.text.clone(), window, cx);
+            e.set_selected_range(range, cx);
+        });
         cx.emit(ScriptsEvent::Changed);
         cx.notify();
     }
@@ -256,7 +349,17 @@ impl Render for ScriptsForm {
                         .child(tf("These run first: {}", &[&from])),
                 )
             })
-            .child(Editor::new(self.editor()).h(px(360.)))
+            .child(
+                self.code_keys(
+                    div()
+                        .flex_1()
+                        .min_h(px(160.))
+                        .flex()
+                        .flex_col()
+                        .child(Editor::new(self.editor()).flex_1()),
+                    cx,
+                ),
+            )
     }
 }
 

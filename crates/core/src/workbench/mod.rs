@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod background;
 pub mod body;
+pub mod codeedit;
 pub mod dialogs;
 pub mod editor;
 pub mod forms;
