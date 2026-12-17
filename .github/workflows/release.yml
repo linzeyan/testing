@@ -78,7 +78,7 @@ jobs:
           [ "$got" = "$sum" ] || { echo "::error::$name has sha256 $got"; exit 1; }
           mkdir nats-server-bin
           case "$file" in
-            *.zip) unzip -q "$name" -d nats-server-bin ;;
+            *.zip) 7z x -bd -o"nats-server-bin" "$name" >/dev/null ;;
             *) tar -xzf "$name" -C nats-server-bin ;;
           esac
           rm "$name"

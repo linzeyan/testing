@@ -17,7 +17,7 @@ jsonschema = { version = "0.58.3", default-features = false }
 # Already in the tree via jsonschema: find in the response body (case, whole word, pattern).
 regex = "1"
 # Already in the tree (egui, wgpu, reqwest): their warnings reach our log too.
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 p12-keystore = "0.3"
 prost = "0.14.4"
 prost-reflect = { version = "0.16.5", features = ["serde"] }
