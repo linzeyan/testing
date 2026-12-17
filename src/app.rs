@@ -227,7 +227,7 @@ impl App {
 
     pub fn new(ws: Workspace, renderer: String) -> Self {
         Self {
-            wb: Workbench::new(ws),
+            wb: Workbench::new(ws, crate::update::Edition::Egui),
             narrow: false,
             crowded: false,
             in_title_bar: false,

@@ -276,7 +276,7 @@ impl<I, U> Workbench<I, U> {
     /// For the real app, not tests: clears what the last update left and checks for the
     /// next on the schedule chosen in Settings.
     pub fn auto_update(&mut self) {
-        crate::update::clean_up();
+        crate::update::clean_up(self.edition);
         self.auto_update = true;
     }
 

@@ -10,11 +10,34 @@ use serde::{Deserialize, Serialize};
 
 const LATEST: &str = "https://api.github.com/repos/linzeyan/testing/releases/latest";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-/// Release archives are named `apitool-v<version>-<target>.<zip|tar.gz>`.
 const TARGET: &str = env!("APITOOL_TARGET");
-const BINARIES: [&str; 2] = ["apitool", "apitool-cli"];
 /// Set by Restart now; main starts the new binary once the window has closed.
 pub static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// Which app is running: each installs its own archive, `apitool-v<version>-<target>` or
+/// `apitool-gpui-v<version>-<target>` (`.zip` or `.tar.gz`), both holding the CLI too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edition {
+    Egui,
+    Gpui,
+}
+
+impl Edition {
+    fn app(self) -> &'static str {
+        match self {
+            Edition::Egui => "apitool",
+            Edition::Gpui => "apitool-gpui",
+        }
+    }
+
+    fn binaries(self) -> [&'static str; 2] {
+        [self.app(), "apitool-cli"]
+    }
+
+    fn archive(self) -> String {
+        format!("{}-v", self.app())
+    }
+}
 
 /// Chosen in Settings.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -70,7 +93,7 @@ pub struct Release {
 }
 
 /// The latest release, from GitHub's JSON for it.
-fn parse(json: &str) -> Result<Release, String> {
+fn parse(json: &str, edition: Edition) -> Result<Release, String> {
     #[derive(Deserialize)]
     struct Asset {
         name: String,
@@ -84,7 +107,7 @@ fn parse(json: &str) -> Result<Release, String> {
     }
     let latest: Latest = serde_json::from_str(json).map_err(|e| format!("release: {e}"))?;
     let archive = (latest.assets.into_iter())
-        .find(|a| a.name.contains(&format!("-{TARGET}.")))
+        .find(|a| a.name.starts_with(&edition.archive()) && a.name.contains(&format!("-{TARGET}.")))
         .map(|a| a.browser_download_url);
     Ok(Release {
         version: latest.tag_name.trim_start_matches('v').to_owned(),
@@ -99,7 +122,7 @@ pub fn is_newer(version: &str) -> bool {
     numbers(version) > numbers(CURRENT)
 }
 
-pub async fn latest(client: &reqwest::Client) -> Result<Release, String> {
+pub async fn latest(client: &reqwest::Client, edition: Edition) -> Result<Release, String> {
     let response = (client.get(LATEST))
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
@@ -111,17 +134,22 @@ pub async fn latest(client: &reqwest::Client) -> Result<Release, String> {
     if !status.is_success() {
         return Err(format!("GitHub: HTTP {status}"));
     }
-    parse(&text)
+    parse(&text, edition)
 }
 
 /// Downloads `release`'s archive and puts its binaries in place of the running ones.
-pub async fn install(client: &reqwest::Client, release: &Release) -> Result<(), String> {
-    install_into(client, release, here()?).await
+pub async fn install(
+    client: &reqwest::Client,
+    release: &Release,
+    edition: Edition,
+) -> Result<(), String> {
+    install_into(client, release, edition, here()?).await
 }
 
 async fn install_into(
     client: &reqwest::Client,
     release: &Release,
+    edition: Edition,
     dir: PathBuf,
 ) -> Result<(), String> {
     let url = (release.archive.as_deref())
@@ -135,7 +163,7 @@ async fn install_into(
     let downloaded = download(client, url, &archive).await;
     let result = downloaded
         .and_then(|()| unpack(&archive, &work))
-        .and_then(|()| swap(&work, &dir));
+        .and_then(|()| swap(&work, &dir, edition));
     let _ = std::fs::remove_dir_all(&work);
     result
 }
@@ -188,12 +216,13 @@ fn name(binary: &str) -> String {
 
 /// Moves the binaries unpacked in `from` into `to`, renaming each one they replace to
 /// `<name>.old`.
-fn swap(from: &Path, to: &Path) -> Result<(), String> {
+fn swap(from: &Path, to: &Path, edition: Edition) -> Result<(), String> {
     let new = |b: &str| from.join(name(b));
-    if !BINARIES.iter().all(|b| new(b).is_file()) {
+    let binaries = edition.binaries();
+    if !binaries.iter().all(|b| new(b).is_file()) {
         return Err("the archive doesn't hold both apitool binaries".into());
     }
-    for binary in BINARIES {
+    for binary in binaries {
         let (target, old) = (
             to.join(name(binary)),
             to.join(format!("{}.old", name(binary))),
@@ -223,11 +252,13 @@ fn here() -> Result<PathBuf, String> {
 /// Deletes the binaries the last update renamed aside: they were running then. Retried for
 /// a while on its own thread: after Restart now the old apitool may still be exiting, and
 /// Windows won't delete a running exe (seen on the VM, the new one up in 84 ms).
-pub fn clean_up() {
+pub fn clean_up(edition: Edition) {
     let Ok(dir) = here() else { return };
     std::thread::spawn(move || {
         for _ in 0..20 {
-            let olds = BINARIES.map(|b| dir.join(format!("{}.old", name(b))));
+            let olds = edition
+                .binaries()
+                .map(|b| dir.join(format!("{}.old", name(b))));
             if olds
                 .iter()
                 .all(|old| !old.exists() || std::fs::remove_file(old).is_ok())
@@ -241,8 +272,8 @@ pub fn clean_up() {
 
 /// Starts the binary the update put in place of this one, with the same arguments. By name:
 /// on Linux current_exe follows this one's rename to apitool.old (seen on the VM).
-pub fn restart() -> Result<(), String> {
-    let exe = here()?.join(name("apitool"));
+pub fn restart(edition: Edition) -> Result<(), String> {
+    let exe = here()?.join(name(edition.app()));
     let args = std::env::args_os().skip(1);
     std::process::Command::new(exe)
         .args(args)
@@ -279,6 +310,7 @@ mod tests {
             let name = format!("apitool-v9.0.0-{target}.zip");
             format!(r#"{{"name": "{name}", "browser_download_url": "https://dl/{name}"}}"#)
         };
+        let parse = |json: &str| parse(json, Edition::Egui);
         let json = |assets: &[String]| {
             let assets = assets.join(",");
             format!(r#"{{"tag_name": "v9.0.0", "html_url": "https://page", "assets": [{assets}]}}"#)
@@ -296,6 +328,26 @@ mod tests {
             Some(format!("https://dl/apitool-v9.0.0-{TARGET}.zip"))
         );
         assert_eq!(parse(&json(&[asset(other)])).unwrap().archive, None);
+    }
+
+    /// Both editions' archives are on every release: each app must install its own, or
+    /// an update would swap egui for GPUI (or the other way) under the user.
+    #[test]
+    fn each_edition_installs_its_own_archive() {
+        let asset = |name: String| {
+            format!(r#"{{"name": "{name}", "browser_download_url": "https://dl/{name}"}}"#)
+        };
+        let gpui = format!("apitool-gpui-v9.0.0-{TARGET}.zip");
+        let egui = format!("apitool-v9.0.0-{TARGET}.zip");
+        for assets in [[&gpui, &egui], [&egui, &gpui]] {
+            let assets = assets.map(|a| asset(a.clone())).join(",");
+            let json = format!(
+                r#"{{"tag_name": "v9.0.0", "html_url": "https://page", "assets": [{assets}]}}"#
+            );
+            let url = |e| parse(&json, e).unwrap().archive.unwrap();
+            assert_eq!(url(Edition::Egui), format!("https://dl/{egui}"));
+            assert_eq!(url(Edition::Gpui), format!("https://dl/{gpui}"));
+        }
     }
 
     #[test]
@@ -325,7 +377,8 @@ mod tests {
         for dir in [&built, &work, &installed] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        for binary in BINARIES {
+        let binaries = Edition::Egui.binaries();
+        for binary in binaries {
             std::fs::write(built.join(name(binary)), "new").unwrap();
             std::fs::write(installed.join(name(binary)), "old").unwrap();
         }
@@ -336,20 +389,22 @@ mod tests {
             .arg(&archive)
             .arg("-C")
             .arg(&built)
-            .args(BINARIES.map(name))
+            .args(binaries.map(name))
             .status()
             .unwrap();
         assert!(packed.success());
 
         unpack(&archive, &work).unwrap();
-        swap(&work, &installed).unwrap();
+        swap(&work, &installed, Edition::Egui).unwrap();
         let read = |file: String| std::fs::read_to_string(installed.join(file)).unwrap();
-        for binary in BINARIES {
+        for binary in binaries {
             assert_eq!(read(name(binary)), "new");
             assert_eq!(read(format!("{}.old", name(binary))), "old");
         }
         // An archive without the binaries changes nothing.
-        assert!(swap(&root.join("built-not"), &installed).is_err());
+        assert!(swap(&root.join("built-not"), &installed, Edition::Egui).is_err());
+        // Nor does the other edition's archive: it lacks this app's binary.
+        assert!(swap(&work, &installed, Edition::Gpui).is_err());
         assert_eq!(read(name("apitool")), "new");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -361,13 +416,15 @@ mod tests {
     async fn public_the_latest_release_installs_into_a_folder() {
         crate::net::install_provider();
         let client = reqwest::Client::new();
-        let release = latest(&client).await.unwrap();
+        let release = latest(&client, Edition::Egui).await.unwrap();
         assert!(release.archive.is_some(), "{release:?}");
         let dir = std::env::temp_dir().join(format!("apitool-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        install_into(&client, &release, dir.clone()).await.unwrap();
-        for binary in BINARIES {
+        install_into(&client, &release, Edition::Egui, dir.clone())
+            .await
+            .unwrap();
+        for binary in Edition::Egui.binaries() {
             let size = std::fs::metadata(dir.join(name(binary))).unwrap().len();
             assert!(size > 1 << 20, "{binary}: {size} bytes");
         }

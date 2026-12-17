@@ -87,7 +87,7 @@ pub struct ApiWindow {
 
 impl ApiWindow {
     pub fn new(ws: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let wb = Bench::new(ws);
+        let wb = Bench::new(ws, apitool_core::update::Edition::Gpui);
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Option<Duration>>();
         let repaint = Repaint::new(move |wait| {
             let _ = tx.unbounded_send(wait);

@@ -155,7 +155,7 @@ fn main() -> eframe::Result {
     // Not at the close request: eframe saves the window on a thread it joins only as it
     // shuts down, so starting the new apitool then could beat the save.
     if update::RESTART.load(std::sync::atomic::Ordering::Relaxed)
-        && let Err(e) = update::restart()
+        && let Err(e) = update::restart(update::Edition::Egui)
     {
         log::error!("restarting: {e}");
     }

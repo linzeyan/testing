@@ -119,6 +119,7 @@ pub struct Workbench<I, U> {
     pub settings_tab: SettingsTab,
     pub updates: crate::update::Updates,
     pub update: Update,
+    pub edition: crate::update::Edition,
     /// Checks on `updates`' schedule. Only the real app does: tests mustn't reach GitHub.
     pub auto_update: bool,
     pub mock: Option<MockServer>,
@@ -212,12 +213,13 @@ impl Repaint {
 }
 
 impl<I, U> Workbench<I, U> {
-    pub fn new(ws: Workspace) -> Self {
+    pub fn new(ws: Workspace, edition: crate::update::Edition) -> Self {
         let (tx, rx) = mpsc::channel();
         let state = ws.load_state();
         crate::logfile::set_level(state.log_level);
         crate::auth::import(&ws.load_tokens());
         let mut wb = Self {
+            edition,
             tree: Vec::new(),
             names: HashMap::new(),
             statuses: ws.last_statuses(),

@@ -87,7 +87,7 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/nats-server" --version
       - name: GPUI's Linux libraries
-        if: matrix.check && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Clippy
         if: matrix.check
@@ -123,21 +123,24 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: fat
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p apitool -p apitool-gpui
       - name: Package
         shell: bash
         # Named for Cargo.toml's version, as the update check looks for it: the tag that
         # publishes it isn't pushed yet.
         run: |
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          name="apitool-v$version-${{ matrix.target }}"
           dir="target/${{ matrix.target }}/release"
           mkdir dist
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            7z a "dist/$name.zip" "./$dir/apitool.exe" "./$dir/apitool-cli.exe"
-          else
-            tar -C "$dir" -czf "dist/$name.tar.gz" apitool apitool-cli
-          fi
+          # One archive per edition (crates/core/src/update.rs `Edition`), each with the CLI.
+          for app in apitool apitool-gpui; do
+            name="$app-v$version-${{ matrix.target }}"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              7z a "dist/$name.zip" "./$dir/$app.exe" "./$dir/apitool-cli.exe"
+            else
+              tar -C "$dir" -czf "dist/$name.tar.gz" "$app" apitool-cli
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
@@ -177,9 +180,9 @@ jobs:
         run: |
           gh run download "$RUN" --dir dist
           # A folder per artifact. A tag that isn't Cargo.toml's version matches nothing.
-          files=(dist/*/apitool-"$GITHUB_REF_NAME"-*)
-          if [ ! -e "${files[0]}" ]; then
-            echo "::error::main built $(ls dist/*/), not $GITHUB_REF_NAME"
+          files=(dist/*/apitool-"$GITHUB_REF_NAME"-* dist/*/apitool-gpui-"$GITHUB_REF_NAME"-*)
+          if [ "${#files[@]}" -ne 10 ] || [ ! -e "${files[0]}" ]; then
+            echo "::error::main built $(ls dist/*/), not both editions of $GITHUB_REF_NAME for 5 targets"
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \

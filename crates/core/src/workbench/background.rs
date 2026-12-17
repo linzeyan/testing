@@ -317,6 +317,7 @@ impl<I, U> Workbench<I, U> {
             self.tx.clone(),
             repaint.clone(),
         );
+        let edition = self.edition;
         let failed = t("Network settings: {}");
         self.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
@@ -324,7 +325,7 @@ impl<I, U> Workbench<I, U> {
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
             {
-                Ok(clients) => crate::update::latest(&clients.http).await,
+                Ok(clients) => crate::update::latest(&clients.http, edition).await,
                 Err(e) => Err(fill(failed, &[&e])),
             };
             let _ = tx.send(Msg::Latest(result));
@@ -340,13 +341,14 @@ impl<I, U> Workbench<I, U> {
             self.tx.clone(),
             repaint.clone(),
         );
+        let edition = self.edition;
         let failed = t("Network settings: {}");
         self.rt.spawn(async move {
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
             {
-                Ok(clients) => crate::update::install(&clients.http, &release).await,
+                Ok(clients) => crate::update::install(&clients.http, &release, edition).await,
                 Err(e) => Err(fill(failed, &[&e])),
             };
             let _ = tx.send(Msg::Installed(release, result));
