@@ -6,6 +6,7 @@ use apitool_core::store::Node;
 use apitool_core::workbench::dialogs::{Dialog, NameKind, TreeAction};
 use apitool_core::workbench::editor::Format;
 use apitool_core::workbench::sidebar::TabMenu;
+use apitool_core::workbench::tabs::FolderTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -54,10 +55,11 @@ pub(crate) fn row_menu(
         return menu;
     };
     let path = PathBuf::from(id.as_ref());
-    let (picked, name, sort) = {
+    let (picked, name, sort, collection) = {
         let wb = &view.read(cx).wb;
         let sort = sort_of(&wb.tree, &path).unwrap_or_default();
-        (wb.tree_picked.clone(), wb.name_of(&path), sort)
+        let collection = path.parent() == Some(wb.ws.collections().as_path());
+        (wb.tree_picked.clone(), wb.name_of(&path), sort, collection)
     };
     if picked.len() >= 2 && picked.contains(&path) {
         let label = tf("Delete {} items", &[&picked.len()]);
@@ -92,6 +94,29 @@ pub(crate) fn row_menu(
             .item(delete);
     }
     let p = path.clone();
+    let run = match collection {
+        true => t("Run collection"),
+        false => t("Run folder"),
+    };
+    let run = item(this, run, Some(Lucide::Play), move || {
+        TreeAction::Run(p.clone())
+    });
+    let p = path.clone();
+    let settings = match collection {
+        true => t("Collection settings…"),
+        false => t("Folder settings…"),
+    };
+    let settings = item(this, settings, Some(Lucide::Settings), move || {
+        TreeAction::FolderSettings(p.clone())
+    });
+    let p = path.clone();
+    let mock = item(
+        this,
+        t("Start mock server"),
+        Some(Lucide::Server),
+        move || TreeAction::Mock(p.clone()),
+    );
+    let p = path.clone();
     let new_request = item(this, t("New request"), Some(Lucide::FilePlus), move || {
         TreeAction::Dialog(Dialog::name(NameKind::NewRequest(p.clone()), ""))
     });
@@ -104,10 +129,9 @@ pub(crate) fn row_menu(
         (this.clone(), path.clone()),
         (this.clone(), path.clone()),
     );
-    let mock = item(this, t("Start mock server"), None, move || {
-        TreeAction::Mock(path.clone())
-    });
-    menu.item(new_request)
+    menu.item(run)
+        .separator()
+        .item(new_request)
         .item(new_folder)
         .item(rename)
         .item(duplicate)
@@ -120,6 +144,7 @@ pub(crate) fn row_menu(
             cx,
             move |menu, _, _| sort_menu(&sorting.0, &sorting.1, sort, menu),
         )
+        .item(settings)
         .submenu_with_icon(
             Some(Icon::new(Lucide::Copy)),
             t("Copy as"),
@@ -265,6 +290,15 @@ impl ApiWindow {
             TreeAction::Copy(dir, format) => self.copy_as(&dir, format, cx),
             TreeAction::Export(dir, format) => self.ask_export(dir, format, window, cx),
             TreeAction::Sort(dir, by, descending) => self.wb.sort_folder(&dir, by, descending),
+            TreeAction::Run(dir) => self.wb.open_runner(dir),
+            TreeAction::FolderSettings(dir) => {
+                self.wb.open_folder_editor(dir.clone());
+                if let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at)
+                    && ed.dir == dir
+                {
+                    ed.tab = FolderTab::Vars;
+                }
+            }
             TreeAction::Mock(dir) => self.wb.start_mock(dir, &self.repaint.clone()),
             _ => {}
         }

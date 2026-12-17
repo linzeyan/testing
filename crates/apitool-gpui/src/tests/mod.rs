@@ -537,6 +537,7 @@ pub(crate) fn row(view: &Entity<ApiWindow>, name: &str, cx: &mut TestAppContext)
 }
 
 mod cookies;
+mod editors;
 mod folder;
 mod import;
 mod layout;

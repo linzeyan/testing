@@ -122,7 +122,7 @@ pub struct StreamUi {
     /// A once-a-second redraw is running for the connection's clock.
     ticking: bool,
     /// The method and encoding the placeholders were set for.
-    hinted: Option<(String, usize)>,
+    pub(crate) hinted: Option<(String, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 

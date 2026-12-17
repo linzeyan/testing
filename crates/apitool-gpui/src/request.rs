@@ -1,18 +1,25 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use apitool_core::i18n::t;
+use apitool_core::i18n::{t, tf};
+use apitool_core::model::KeyValue;
 use apitool_core::model::{Auth, METHODS};
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
-use apitool_core::workbench::editor::{ASSERTS_HINT, VARS_HINT, fit_body};
+use apitool_core::workbench::editor::{
+    ASSERTS_HINT, VARS_HINT, added_on_send, fit_body, inherited_rows, source_label,
+};
 use apitool_core::workbench::palette::ORANGE;
 use apitool_core::workbench::tabs::ReqTab;
+use apitool_core::workbench::tabs::SettingsTab;
 use apitool_core::workbench::text::{leaf_name, method_name};
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -51,6 +58,7 @@ impl ApiWindow {
             let url = open.draft.url.clone();
             self.url.update(cx, |u, cx| u.set_value(url, window, cx));
         }
+        self.sync_inherited(cx);
         cx.notify();
     }
 
@@ -79,6 +87,7 @@ impl ApiWindow {
         if let Some(open) = &mut self.wb.open {
             open.draft.headers = rows;
         }
+        self.sync_inherited(cx);
         cx.notify();
     }
 
@@ -128,7 +137,29 @@ impl ApiWindow {
             .update(cx, |t, cx| t.set_rows(&path_vars, window, cx));
         self.headers
             .update(cx, |t, cx| t.set_rows(&headers, window, cx));
+        self.sync_inherited(cx);
         self.sync_tabs(window, cx);
+    }
+
+    fn sync_inherited(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.wb.open else {
+            return;
+        };
+        let d = &open.draft;
+        let (above_params, mut above_headers) = inherited_rows(d);
+        if d.method == "NATS" {
+            above_headers.clear();
+        }
+        let label = |rows: Vec<(_, KeyValue)>| -> Vec<(String, KeyValue)> {
+            (rows.into_iter())
+                .map(|(from, kv)| (source_label(&from), kv))
+                .collect()
+        };
+        let (above_params, above_headers) = (label(above_params), label(above_headers));
+        self.params
+            .update(cx, |t, cx| t.set_inherited(above_params, cx));
+        self.headers
+            .update(cx, |t, cx| t.set_inherited(above_headers, cx));
     }
 
     /// Puts the open draft into the Auth, Scripts, Settings, Docs and Examples tabs.
@@ -244,7 +275,8 @@ impl ApiWindow {
                                     this.sync(window, cx);
                                     cx.notify();
                                 }
-                            })),
+                            }))
+                            .test_support(),
                     ),
             )
             .when(!self.streaming(), |row| row.child(self.load_toggle(cx)))
@@ -391,6 +423,7 @@ impl ApiWindow {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .test_text(label.clone())
                     .child(label)
                     .when(set, |tab| {
                         tab.child(div().size(px(5.)).rounded_full().bg(accent))
@@ -420,6 +453,104 @@ impl ApiWindow {
             .into_any_element()
     }
 
+    /// What Send adds to the headers, greyed in the table's columns and folded away like
+    /// Postman's hidden headers: they explain the Timeline without crowding the table.
+    fn added_on_send(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = &self.wb.open.as_ref()?.draft;
+        let auto = added_on_send(d, &self.wb.all_vars(), &self.wb.network);
+        if auto.is_empty() {
+            return None;
+        }
+        let open = self.auto_headers;
+        let (muted, border, radius) = (
+            cx.theme().muted_foreground,
+            cx.theme().border,
+            cx.theme().radius,
+        );
+        let cell = |text: String| {
+            div()
+                .px(Size::Small.input_px())
+                .py_0p5()
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .text_sm()
+                .text_color(muted)
+                .truncate()
+                .test_text(text.clone())
+                .child(text)
+        };
+        let rows = auto
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, value, from))| {
+                let secret = from == "Auth" && !value.contains(['<', '…']);
+                let shown = match secret {
+                    true => "•".repeat(8),
+                    false => value,
+                };
+                div()
+                    .id(("auto-header", i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(12.)).flex_none())
+                    .child(div().w(px(16.)).flex_none())
+                    .child(div().w(relative(0.3)).child(cell(name)))
+                    .child(div().flex_1().min_w_0().child(cell(shown)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .test_text(tf("from {}", &[&from]))
+                            .child(tf("from {}", &[&from])),
+                    )
+                    .test_support()
+            });
+        let title = tf("{} added on Send", &[&rows.len()]);
+        let icon = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let head = div()
+            .id("auto-headers")
+            .role(Role::Button)
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_sm()
+            .text_color(muted)
+            .cursor_pointer()
+            .child(Icon::new(icon).xsmall())
+            .child(title.clone())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.auto_headers = !this.auto_headers;
+                cx.notify();
+            }))
+            .test_text(title)
+            .test_support();
+        let change = Button::new("auto-headers-change")
+            .ghost()
+            .xsmall()
+            .label(t("Change the defaults…"))
+            .tooltip(t(
+                "User-Agent, Accept and Accept-Encoding for every request, in Network settings. A request's own header still wins.",
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings(Some(SettingsTab::Network), window, cx)
+            }));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(head)
+                .when(open, |col| col.children(rows).child(div().child(change)))
+                .into_any_element(),
+        )
+    }
+
     fn req_tab_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(open) = &self.wb.open else {
             return div().into_any_element();
@@ -445,6 +576,9 @@ impl ApiWindow {
                 .child(self.headers.clone())
                 .when(d.method == "NATS", |col| {
                     col.child(note(t("Sent with every message you publish.")))
+                })
+                .when(d.method != "NATS", |col| {
+                    col.children(self.added_on_send(cx))
                 })
                 .into_any_element(),
             ReqTab::Vars => div()

@@ -1,8 +1,12 @@
 use apitool_core::i18n::{t, tf};
-use apitool_core::model::{KeyValue, Settings};
+use std::collections::HashMap;
+
+use apitool_core::model::{KeyValue, Request, Settings, Source};
+use apitool_core::workbench::editor::{rows_above, source_label};
 use apitool_core::workbench::palette::ORANGE;
 use apitool_core::workbench::tabs::FolderTab;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -10,7 +14,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::auth::{AuthEvent, AuthForm};
+use crate::docs_tab::{DocsEvent, DocsForm};
 use crate::kv::{KvEvent, KvTable};
+use crate::req_settings::{SettingsEvent, SettingsForm};
+use crate::scripts::{ScriptsEvent, ScriptsForm};
 use crate::theme;
 use crate::window::ApiWindow;
 
@@ -19,6 +27,10 @@ pub(crate) struct FolderFields {
     pub vars: Entity<KvTable>,
     pub params: Entity<KvTable>,
     pub headers: Entity<KvTable>,
+    pub auth: Entity<AuthForm>,
+    pub scripts: Entity<ScriptsForm>,
+    pub settings: Entity<SettingsForm>,
+    pub docs: Entity<DocsForm>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -27,6 +39,10 @@ impl FolderFields {
         let vars = cx.new(|cx| KvTable::new("folder-vars", true, window, cx));
         let params = cx.new(|cx| KvTable::new("folder-params", true, window, cx));
         let headers = cx.new(|cx| KvTable::new("folder-headers", true, window, cx));
+        let auth = cx.new(|_| AuthForm::new("folder-auth"));
+        let scripts = cx.new(|cx| ScriptsForm::new("folder-scripts", window, cx));
+        let settings = cx.new(|_| SettingsForm::new("folder-settings"));
+        let docs = cx.new(|cx| DocsForm::new("folder-docs", window, cx));
         let edit = |part: fn(&mut apitool_core::model::Folder) -> &mut Vec<KeyValue>| {
             move |this: &mut ApiWindow,
                   table: &Entity<KvTable>,
@@ -38,6 +54,7 @@ impl FolderFields {
                 if let Some(ed) = this.wb.folders.get_mut(at) {
                     *part(&mut ed.folder) = rows;
                 }
+                this.folder_inherited(cx);
                 cx.notify();
             }
         };
@@ -45,11 +62,54 @@ impl FolderFields {
             cx.subscribe_in(&vars, window, edit(|f| &mut f.vars)),
             cx.subscribe_in(&params, window, edit(|f| &mut f.scope.params)),
             cx.subscribe_in(&headers, window, edit(|f| &mut f.scope.headers)),
+            cx.subscribe_in(&auth, window, |this, form, event, _, cx| {
+                if let AuthEvent::Changed = event {
+                    let auth = form.read(cx).auth.clone();
+                    if let Some(ed) = this.wb.folders.get_mut(this.wb.folder_at) {
+                        ed.folder.scope.auth = auth;
+                    }
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&scripts, window, |this, form, event, _, cx| {
+                match event {
+                    ScriptsEvent::Changed => {
+                        let (pre, tests) = form.read(cx).scripts(cx);
+                        if let Some(ed) = this.wb.folders.get_mut(this.wb.folder_at) {
+                            (ed.folder.scope.pre_request, ed.folder.scope.tests) = (pre, tests);
+                        }
+                    }
+                    ScriptsEvent::Tab => this.wb.script_tab = form.read(cx).tab,
+                    ScriptsEvent::SchemaTest => {}
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&settings, window, |this, form, event, window, cx| {
+                if let SettingsEvent::Changed = event {
+                    let own = form.read(cx).own.clone();
+                    if let Some(ed) = this.wb.folders.get_mut(this.wb.folder_at) {
+                        ed.folder.scope.settings = own;
+                    }
+                    this.sync_folder(window, cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&docs, window, |this, form, _: &DocsEvent, _, cx| {
+                let text = form.read(cx).value(cx);
+                if let Some(ed) = this.wb.folders.get_mut(this.wb.folder_at) {
+                    ed.folder.description = text;
+                }
+                cx.notify();
+            }),
         ];
         Self {
             vars,
             params,
             headers,
+            auth,
+            scripts,
+            settings,
+            docs,
             _subscriptions: subscriptions,
         }
     }
@@ -94,6 +154,51 @@ impl ApiWindow {
             .update(cx, |t, cx| t.set_rows(&params, window, cx));
         ui.headers
             .update(cx, |t, cx| t.set_rows(&headers, window, cx));
+        let (scope, parent) = (&f.scope, &ed.parent);
+        let (tab, timeout) = (self.wb.script_tab, self.wb.network.timeout_secs);
+        ui.auth.update(cx, |form, cx| {
+            form.set(
+                &scope.auth,
+                "",
+                parent.auth.as_ref(),
+                HashMap::new(),
+                window,
+                cx,
+            )
+        });
+        let scripts = (scope.pre_request.as_str(), scope.tests.as_str());
+        ui.scripts.update(cx, |form, cx| {
+            form.set(scripts, tab, parent, false, window, cx)
+        });
+        let every = Request {
+            method: "*".into(),
+            settings: scope.settings.clone(),
+            inherited: parent.clone(),
+            ..Default::default()
+        };
+        ui.settings
+            .update(cx, |form, cx| form.set(&every, timeout, window, cx));
+        ui.docs
+            .update(cx, |form, cx| form.set(&f.description, window, cx));
+        self.folder_inherited(cx);
+    }
+
+    fn folder_inherited(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.wb.folder_editor() else {
+            return;
+        };
+        let (f, ui) = (&ed.folder, &self.folder_ui);
+        let above = |rows: Vec<&(Source, KeyValue)>| -> Vec<(String, KeyValue)> {
+            (rows.into_iter())
+                .map(|(from, kv)| (source_label(from), kv.clone()))
+                .collect()
+        };
+        let above_params = above(rows_above(&ed.parent.params, &f.scope.params, false));
+        let above_headers = above(rows_above(&ed.parent.headers, &f.scope.headers, true));
+        ui.params
+            .update(cx, |t, cx| t.set_inherited(above_params, cx));
+        ui.headers
+            .update(cx, |t, cx| t.set_inherited(above_headers, cx));
     }
 
     fn folder_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,9 +489,30 @@ impl ApiWindow {
         Some(page.into_any_element())
     }
 
-    /// Auth, Scripts, Settings and Docs of the folder page: their editors are the request
-    /// editor's, shared once they exist.
-    fn folder_scope_tab(&self, _tab: FolderTab, _cx: &mut Context<Self>) -> Div {
-        div()
+    fn folder_scope_tab(&self, tab: FolderTab, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let note = |text: &str| {
+            div()
+                .text_sm()
+                .text_color(muted)
+                .test_text(text.to_owned())
+                .child(text.to_owned())
+        };
+        let ui = &self.folder_ui;
+        let col = div().size_full().flex().flex_col().gap_2();
+        match tab {
+            FolderTab::Auth => col
+                .child(ui.auth.clone())
+                .child(note(t("Requests set to \"Inherit from parent\" use this."))),
+            FolderTab::Scripts => col.child(ui.scripts.clone()),
+            FolderTab::Settings => col
+                .child(note(t(
+                    "For every request below that doesn't set its own; each kind of request \
+                     uses the ones that apply to it.",
+                )))
+                .child(ui.settings.clone()),
+            FolderTab::Docs => col.child(ui.docs.clone()),
+            _ => col,
+        }
     }
 }

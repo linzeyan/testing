@@ -426,3 +426,97 @@ pub const ASSERTS_HINT: &str = n_(
     isTruthy, isFalsy, isJson, isNumber, isString, isBoolean, isArray; no operator is eq. \
     {{variables}} work. Each row shows up under Tests.",
 );
+
+/// The header names a request's Headers table completes, with what each is for.
+pub const HEADER_NAMES: &[(&str, &str)] = &[
+    ("Accept", n_("media types the client takes")),
+    ("Accept-Encoding", "gzip, deflate, br"),
+    ("Accept-Language", "en-US, zh-TW"),
+    ("Authorization", n_("credentials (or use the Auth tab)")),
+    ("Cache-Control", "no-cache, max-age=0"),
+    ("Connection", "keep-alive, close"),
+    ("Content-Disposition", "attachment; filename=…"),
+    ("Content-Encoding", "gzip"),
+    ("Content-Type", n_("media type of the body")),
+    ("Cookie", "name=value; …"),
+    ("If-Match", n_("ETag to match")),
+    ("If-Modified-Since", n_("HTTP date")),
+    ("If-None-Match", n_("ETag from an earlier response")),
+    ("Origin", n_("for CORS")),
+    ("Pragma", "no-cache"),
+    ("Range", "bytes=0-1023"),
+    ("Referer", n_("the page linking here")),
+    ("User-Agent", n_("client name and version")),
+    ("X-API-Key", n_("API key (or use the Auth tab)")),
+    ("X-Correlation-ID", n_("id to trace a call across services")),
+    ("X-Forwarded-For", n_("client IP behind a proxy")),
+    ("X-Request-ID", n_("id for this request")),
+    ("X-Requested-With", "XMLHttpRequest"),
+];
+
+/// The values a Content-Type header's value completes.
+pub const CONTENT_TYPES: &[(&str, &str)] = &[
+    ("application/json", ""),
+    ("application/xml", ""),
+    ("application/x-www-form-urlencoded", ""),
+    (
+        "multipart/form-data",
+        n_("set by the Body tab's form-data mode"),
+    ),
+    ("text/plain", ""),
+    ("text/html", ""),
+    ("text/csv", ""),
+    ("application/octet-stream", n_("raw bytes")),
+];
+
+/// The rows from above that go out with a request, after its own: params, then headers.
+/// A row of its own with the same name keeps one out.
+pub type InheritedRows = (Vec<(Source, KeyValue)>, Vec<(Source, KeyValue)>);
+
+pub fn inherited_rows(d: &Request) -> InheritedRows {
+    let mut adopted = d.clone();
+    adopted.adopt_inherited();
+    let came = |own: usize, all: &[KeyValue], from: &[(Source, KeyValue)]| {
+        let came = &all[own.min(all.len())..];
+        (from.iter())
+            .filter(|(_, r)| came.iter().any(|c| c.key == r.key))
+            .cloned()
+            .collect()
+    };
+    (
+        came(d.params.len(), &adopted.params, &d.inherited.params),
+        came(d.headers.len(), &adopted.headers, &d.inherited.headers),
+    )
+}
+
+/// What Send adds to the headers of `d` that its Headers tab doesn't already list, as
+/// (name, value, where from). None for gRPC, which goes out its own way.
+pub fn added_on_send(
+    d: &Request,
+    vars: &HashMap<String, String>,
+    net: &crate::net::Network,
+) -> Vec<(String, String, &'static str)> {
+    if d.method == "GRPC" {
+        return Vec::new();
+    }
+    let (_, inherited) = inherited_rows(d);
+    let (wire, _) = d.resolved(vars);
+    let mut auto = crate::http::auto_headers(wire, &d.headers, net);
+    auto.retain(|(k, _, _)| !(inherited.iter()).any(|(_, c)| c.key.trim().eq_ignore_ascii_case(k)));
+    auto
+}
+
+/// A folder's or an environment's rows from above that its own don't replace (a row of the
+/// same name does; header names in any case).
+pub fn rows_above<'a>(
+    rows: &'a [(Source, KeyValue)],
+    own: &[KeyValue],
+    headers: bool,
+) -> Vec<&'a (Source, KeyValue)> {
+    let same = |a: &str, b: &str| match headers {
+        true => a.eq_ignore_ascii_case(b),
+        false => a == b,
+    };
+    let mine = |key: &str| own.iter().any(|o| same(o.key.trim(), key.trim()));
+    rows.iter().filter(|(_, r)| !mine(&r.key)).collect()
+}

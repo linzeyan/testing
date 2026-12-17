@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use crate::appearance::Appearance;
 use crate::graphql::{self, Operation};
 use crate::http;
-use crate::i18n::{fill, n_, t, tf};
+use crate::i18n::{fill, t, tf};
 use crate::icons::{self as icon, Icon};
 use crate::logfile::redact;
 use crate::model::{
@@ -27,11 +27,11 @@ use crate::workbench::body::{
     set_raw_type, switch_body,
 };
 use crate::workbench::dialogs::{Dialog, Doomed, NameKind, TreeAction};
-use crate::workbench::editor::{ASSERTS_HINT, BULK_HINT, VARS_HINT};
 use crate::workbench::editor::{
-    Compose, Explorer, Format, Rpcs, VarLine, composes, form_lines, from_bulk, schema_snippet,
-    source_label, streams, to_bulk,
+    self, Compose, Explorer, Format, Rpcs, VarLine, composes, form_lines, from_bulk,
+    schema_snippet, source_label, streams, to_bulk,
 };
+use crate::workbench::editor::{ASSERTS_HINT, BULK_HINT, CONTENT_TYPES, HEADER_NAMES, VARS_HINT};
 use crate::workbench::envs::ENV_COLORS;
 use crate::workbench::forms::{self, SettingMark, SettingRows};
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
@@ -957,24 +957,7 @@ impl eframe::App for App {
         {
             self.edited.push(id);
         }
-        // Editing turns a preview tab into a normal one, as in VS Code; so does using it:
-        // the next request clicked in the tree took the place of a live stream's tab (the
-        // stream went on, out of reach), a Send under way or a load test.
-        let busy = |o: &&Open| {
-            o.dirty()
-                || self.wb.stream.as_ref().is_some_and(|s| s.path == o.path)
-                || self.wb.pending.iter().any(|p| p.path == o.path)
-                || self.wb.load.is_some()
-        };
-        if let Some(i) = self
-            .wb
-            .open
-            .as_ref()
-            .filter(busy)
-            .and_then(|o| self.wb.tab_index(&o.path))
-        {
-            self.wb.tabs[i].preview = false;
-        }
+        self.wb.pin_busy_tab();
         self.dialog_ui(ui.ctx());
         self.env_editor_ui(ui.ctx());
         self.cookie_manager_ui(ui.ctx());
@@ -2574,13 +2557,8 @@ impl App {
                             open.draft.url_from_params();
                         }
                         let d = &mut open.draft;
-                        let mut adopted = d.clone();
-                        adopted.adopt_inherited();
-                        // The ones that go: adopted after the request's own.
-                        let came = &adopted.params[d.params.len().min(adopted.params.len())..];
-                        let rows: Vec<_> = (d.inherited.params.iter())
-                            .filter(|(_, p)| came.iter().any(|c| c.key == p.key))
-                            .collect();
+                        let (params, _) = editor::inherited_rows(d);
+                        let rows: Vec<_> = params.iter().collect();
                         if let Some(row) = inherited_rows(ui, &rows) {
                             d.params.push(row);
                             d.url_from_params();
@@ -2597,23 +2575,11 @@ impl App {
                     ReqTab::Headers => {
                         kv_table(ui, "headers", &mut open.draft.headers, &all_vars, true);
                         let d = &mut open.draft;
-                        let mut adopted = d.clone();
-                        adopted.adopt_inherited();
-                        let came = &adopted.headers[d.headers.len().min(adopted.headers.len())..];
-                        let rows: Vec<_> = (d.inherited.headers.iter())
-                            .filter(|(_, h)| came.iter().any(|c| c.key == h.key))
-                            .collect();
+                        let (_, headers) = editor::inherited_rows(d);
+                        let rows: Vec<_> = headers.iter().collect();
                         let copy = inherited_rows(ui, &rows);
-                        // What an HTTP send adds; a gRPC call goes out its own way.
-                        if d.method != "GRPC" {
-                            let (wire, _) = d.resolved(&all_vars);
-                            let mut auto = http::auto_headers(wire, &d.headers, &self.wb.network);
-                            // Listed above, with where they're from.
-                            auto.retain(|(k, _, _)| {
-                                !came.iter().any(|c| c.key.trim().eq_ignore_ascii_case(k))
-                            });
-                            change_defaults |= auto_headers_ui(ui, auto);
-                        }
+                        let auto = editor::added_on_send(d, &all_vars, &self.wb.network);
+                        change_defaults |= auto_headers_ui(ui, auto);
                         if let Some(row) = copy {
                             d.headers.push(row);
                         }
@@ -5697,46 +5663,6 @@ fn more_button(
     egui::Popup::menu(&button).id(id).show(menu);
 }
 
-const HEADER_NAMES: &[(&str, &str)] = &[
-    ("Accept", n_("media types the client takes")),
-    ("Accept-Encoding", "gzip, deflate, br"),
-    ("Accept-Language", "en-US, zh-TW"),
-    ("Authorization", n_("credentials (or use the Auth tab)")),
-    ("Cache-Control", "no-cache, max-age=0"),
-    ("Connection", "keep-alive, close"),
-    ("Content-Disposition", "attachment; filename=…"),
-    ("Content-Encoding", "gzip"),
-    ("Content-Type", n_("media type of the body")),
-    ("Cookie", "name=value; …"),
-    ("If-Match", n_("ETag to match")),
-    ("If-Modified-Since", n_("HTTP date")),
-    ("If-None-Match", n_("ETag from an earlier response")),
-    ("Origin", n_("for CORS")),
-    ("Pragma", "no-cache"),
-    ("Range", "bytes=0-1023"),
-    ("Referer", n_("the page linking here")),
-    ("User-Agent", n_("client name and version")),
-    ("X-API-Key", n_("API key (or use the Auth tab)")),
-    ("X-Correlation-ID", n_("id to trace a call across services")),
-    ("X-Forwarded-For", n_("client IP behind a proxy")),
-    ("X-Request-ID", n_("id for this request")),
-    ("X-Requested-With", "XMLHttpRequest"),
-];
-
-const CONTENT_TYPES: &[(&str, &str)] = &[
-    ("application/json", ""),
-    ("application/xml", ""),
-    ("application/x-www-form-urlencoded", ""),
-    (
-        "multipart/form-data",
-        n_("set by the Body tab's form-data mode"),
-    ),
-    ("text/plain", ""),
-    ("text/html", ""),
-    ("text/csv", ""),
-    ("application/octet-stream", n_("raw bytes")),
-];
-
 /// What Send adds to the user's headers, greyed and folded away by default like Postman's
 /// hidden headers: they explain the Timeline without crowding the table. Returns whether
 /// the user asked to change the defaults.
@@ -8536,19 +8462,10 @@ fn scope_editor(
     script_tab: &mut ScriptTab,
     default_timeout_secs: u64,
 ) {
-    // Rows from above that this level doesn't replace (a row of the same name does).
-    fn above<'a>(
-        rows: &'a [(Source, KeyValue)],
-        own: &[KeyValue],
-        same: fn(&str, &str) -> bool,
-    ) -> Vec<&'a (Source, KeyValue)> {
-        let mine = |key: &str| own.iter().any(|o| same(o.key.trim(), key.trim()));
-        rows.iter().filter(|(_, r)| !mine(&r.key)).collect()
-    }
     match tab {
         FolderTab::Params => {
             kv_table(ui, &format!("{id}-params"), &mut scope.params, vars, true);
-            let rows = above(&parent.params, &scope.params, |a, b| a == b);
+            let rows = editor::rows_above(&parent.params, &scope.params, false);
             if let Some(row) = inherited_rows(ui, &rows) {
                 scope.params.push(row);
             }
@@ -8560,9 +8477,7 @@ fn scope_editor(
         }
         FolderTab::Headers => {
             kv_table(ui, &format!("{id}-headers"), &mut scope.headers, vars, true);
-            let rows = above(&parent.headers, &scope.headers, |a, b| {
-                a.eq_ignore_ascii_case(b)
-            });
+            let rows = editor::rows_above(&parent.headers, &scope.headers, true);
             if let Some(row) = inherited_rows(ui, &rows) {
                 scope.headers.push(row);
             }

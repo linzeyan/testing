@@ -501,7 +501,8 @@ impl ApiWindow {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(cx.theme().background.opacity(0.5)),
+                        .bg(cx.theme().background.opacity(0.5))
+                        .test_support(),
                 )
             });
         div()

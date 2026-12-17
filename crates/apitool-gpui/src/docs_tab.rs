@@ -2,6 +2,7 @@ use apitool_core::i18n::t;
 use apitool_core::model::Example;
 use apitool_core::workbench::forms;
 use apitool_core::workbench::palette::status_rgb;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
@@ -122,14 +123,24 @@ impl Render for DocsForm {
                         div()
                             .text_sm()
                             .text_color(muted)
+                            .test_text(t("Nothing written yet."))
                             .child(t("Nothing written yet.")),
                     )
                 })
                 .child(TextView::markdown(self.id("markdown"), text).selectable(true))
                 .into_any_element(),
-            false => Textarea::new(&self.text).h(px(360.)).into_any_element(),
+            false => Textarea::new(&self.text)
+                .flex_1()
+                .min_h(px(160.))
+                .into_any_element(),
         };
-        div().flex().flex_col().gap_2().child(bar).child(body)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(bar)
+            .child(body)
     }
 }
 
