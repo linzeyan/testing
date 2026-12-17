@@ -986,6 +986,11 @@ fn an_environments_settings_reach_its_requests(cx: &mut TestAppContext) {
     })
     .unwrap();
     settle(handle, cx);
+    let row = bounds("env-settings-row-verify-tls", handle, cx);
+    assert!(
+        row.size.height < px(70.),
+        "a narrow card squeezed the hint into a column: {row:?}"
+    );
     click("env-settings-verify-tls", handle, cx);
     click("env-save", handle, cx);
     let scope = ws.load_scope(Some("dev")).unwrap();

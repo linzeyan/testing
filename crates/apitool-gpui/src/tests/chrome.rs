@@ -1292,3 +1292,64 @@ fn cmd_e_opens_the_active_environment_on_screen(cx: &mut TestAppContext) {
     assert_eq!(env, Some(Some("dev".into())));
     assert!(found("env-secrets-eye", handle, cx));
 }
+
+/// The RAM reading grows a digit now and then; the path beside it must not shift when it
+/// does, or the status bar twitches while nothing was touched.
+#[gpui_kit::test]
+fn the_ram_reading_keeps_its_width_as_it_grows(cx: &mut TestAppContext) {
+    let (handle, _) = open(fresh("ram"), cx);
+    let widths: Vec<Pixels> = cx
+        .update_window(handle.into(), |_, window, _| {
+            let style = window.text_style();
+            [9., 99., 100., 1000.]
+                .map(|mb| {
+                    let text = crate::chrome::ram_text(mb);
+                    let run = style.to_run(text.len());
+                    (window.text_system())
+                        .shape_line(text.into(), px(12.), &[run], None)
+                        .width
+                })
+                .to_vec()
+        })
+        .unwrap();
+    assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}");
+}
+
+/// A stream's or RPC's kind is an icon with its name, as in the egui edition: its name
+/// spelled out wrapped onto two lines and ran into the row below.
+#[gpui_kit::test]
+fn every_kind_of_request_keeps_to_its_own_row_in_the_tree(cx: &mut TestAppContext) {
+    let ws = fresh("badges");
+    for (name, method) in [
+        ("a", "GRAPHQL"),
+        ("b", "GET"),
+        ("c", "SOCKETIO"),
+        ("d", "DELETE"),
+    ] {
+        let req = Request {
+            method: method.into(),
+            url: "https://api.test/".into(),
+            ..Default::default()
+        };
+        ws.save_request(&ws.collections().join(format!("{name}.toml")), &req)
+            .unwrap();
+    }
+    let (handle, _) = open(ws, cx);
+    let id = |m: &str| gpui_kit::SharedString::from(format!("method-{m}"));
+    let labels: Vec<Bounds<Pixels>> = ["GRAPHQL", "GET", "SOCKETIO", "DELETE"]
+        .map(|m| bounds(id(m), handle, cx))
+        .to_vec();
+    for pair in labels.windows(2) {
+        assert!(pair[0].bottom() <= pair[1].top(), "{labels:?}");
+    }
+    assert!(labels.iter().all(|l| l.size.height < px(24.)), "{labels:?}");
+    let named = |m: &str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| {
+            window.find(id(m)).label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    assert_eq!(named("GRAPHQL", cx).as_deref(), Some("GraphQL"));
+    assert_eq!(named("SOCKETIO", cx).as_deref(), Some("Socket.IO"));
+    assert_eq!(named("GET", cx), None);
+}

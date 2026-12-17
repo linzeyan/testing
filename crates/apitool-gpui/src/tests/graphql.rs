@@ -62,13 +62,19 @@ fn click_in(pane: &'static str, id: impl Into<ElementId>, handle: Handle, cx: &m
                 let target = window.find(id.clone()).bounds();
                 let pane = window.find(pane).bounds();
                 let inside = target.top() >= pane.top() && target.bottom() <= pane.bottom();
-                (!inside).then(|| target.top() < pane.top())
+                let step = (pane.size.height / 2.).min(px(120.));
+                (!inside).then(|| {
+                    if target.top() < pane.top() {
+                        step
+                    } else {
+                        -step
+                    }
+                })
             })
             .unwrap();
-        let Some(above) = place else {
+        let Some(dy) = place else {
             break;
         };
-        let dy = if above { px(120.) } else { px(-120.) };
         cx.update_window(handle.into(), |_, window, cx| {
             window.scroll(pane, ScrollDelta::Pixels(point(px(0.), dy)), cx)
         })
@@ -148,14 +154,17 @@ fn a_graphql_query_is_beautified_and_reaches_the_divider(cx: &mut TestAppContext
     click("gql-beautify", handle, cx);
     assert_eq!(query_of(&view, cx), "{\n  a {\n    b\n  }\n}");
     let editor = query_editor(&view, cx);
-    let (editor, variables) = cx
+    let (editor, variables, pane) = cx
         .update_window(handle.into(), |_, window, _| {
             let editor = window.find(("input", editor)).bounds();
-            (editor, window.find("gql-variables-label").bounds())
+            let pane = window.find("request-pane").bounds();
+            (editor, window.find("gql-variables-label").bounds(), pane)
         })
         .unwrap();
     let gap = variables.top() - editor.bottom();
     assert!(gap < px(36.), "{gap:?}: {editor:?} {variables:?}");
+    let below = pane.bottom() - variables.top();
+    assert!(editor.size.height > below, "{editor:?} {below:?}");
 }
 
 /// Field names come from the fetched schema while typing, as in Postman: Enter takes the

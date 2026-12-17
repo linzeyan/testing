@@ -708,6 +708,7 @@ impl ApiWindow {
                 .id("gql-vars-scroll")
                 .test_support()
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .child(self.variables_form(query, variables, cx))
                 .into_any_element(),
@@ -734,6 +735,7 @@ impl ApiWindow {
                     v_resizable("gql-split")
                         .child(
                             resizable_panel()
+                                .size(px(300.))
                                 .size_range(px(60.)..Pixels::MAX)
                                 .child(Editor::new(&self.gql.query).size_full()),
                         )

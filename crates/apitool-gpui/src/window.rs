@@ -9,7 +9,7 @@ use apitool_core::workbench::dialogs::{Dialog, NameKind};
 use apitool_core::workbench::editor::url_edited;
 use apitool_core::workbench::palette::{ORANGE, method_rgb};
 use apitool_core::workbench::sidebar::DropAt;
-use apitool_core::workbench::text::short_method;
+use apitool_core::workbench::text::{method_name, short_method};
 use apitool_core::workbench::{Repaint, Workbench};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName as Lucide;
@@ -517,15 +517,31 @@ impl ApiWindow {
         method_rgb(method).map_or(gpui_kit::hsla(0., 0., 0.55, 1.), theme::color)
     }
 
-    pub(crate) fn method_label(method: &str) -> Div {
+    pub(crate) fn method_label(method: &str, min_w: Pixels) -> AnyElement {
         let color = Self::method_color(method);
-        div()
-            .w(px(40.))
+        let label = div()
+            .id(SharedString::from(format!("method-{method}")))
+            .min_w(min_w)
             .flex_none()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
             .text_xs()
             .font_semibold()
-            .text_color(color)
-            .child(short_method(method).to_owned())
+            .text_color(color);
+        let label = match method_icon(method) {
+            Some(icon) => {
+                let name = SharedString::from(method_name(method).to_owned());
+                label
+                    .aria_label(name.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                    })
+                    .child(Icon::new(icon).size_4().text_color(color))
+            }
+            None => label.child(short_method(method).to_owned()),
+        };
+        label.test_support().into_any_element()
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -552,7 +568,7 @@ impl ApiWindow {
                 }));
             Tab::new()
                 .label(name)
-                .prefix(Self::method_label(&method).w_auto().pl_2())
+                .prefix(div().pl_2().child(Self::method_label(&method, px(0.))))
                 .suffix(
                     div()
                         .flex()
@@ -908,4 +924,17 @@ pub fn open(ws: Workspace, cx: &mut App) {
         view
     })
     .detach_and_log_err(cx);
+}
+
+fn method_icon(method: &str) -> Option<Lucide> {
+    Some(match method {
+        "WS" => Lucide::ArrowLeftRight,
+        "SOCKETIO" => Lucide::Zap,
+        "MQTT" => Lucide::Radio,
+        "NATS" => Lucide::Send,
+        "SSE" => Lucide::Rss,
+        "GRAPHQL" => Lucide::Waypoints,
+        "GRPC" => Lucide::SquareFunction,
+        _ => return None,
+    })
 }

@@ -385,11 +385,13 @@ impl SettingsForm {
         div()
             .id(Self::row_id(&self.salt, key))
             .flex()
+            .flex_wrap()
             .items_start()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_1()
             .child(div().w(px(220.)).min_w(px(100.)).pt_1().child(label))
             .child(div().w(px(260.)).flex_none().child(control))
-            .child(div().flex_1().min_w_0().pt_1().child(hint))
+            .child(div().flex_1().min_w(px(200.)).pt_1().child(hint))
     }
 
     fn hint(text: &str, cx: &App) -> AnyElement {

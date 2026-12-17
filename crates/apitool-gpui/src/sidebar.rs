@@ -415,7 +415,7 @@ impl ApiWindow {
             };
             let row = div().flex().items_center().gap_1().text_sm();
             let row = match methods.get(&id) {
-                Some(method) => row.child(ApiWindow::method_label(method)),
+                Some(method) => row.child(ApiWindow::method_label(method, px(40.))),
                 None => row.child(div().w(px(12.)).child(mark)),
             };
             let (held, label) = held.get(&id).cloned().unwrap_or_default();

@@ -31,6 +31,7 @@ impl ApiWindow {
     pub(crate) fn sidebar_views(&self, cx: &mut Context<Self>) -> Div {
         let pick = |id: &'static str, history: bool, label: &'static str| {
             Button::new(id)
+                .ghost()
                 .small()
                 .flex_1()
                 .label(label)
@@ -81,7 +82,7 @@ impl ApiWindow {
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(hover.clone()).build(window, cx)
                 })
-                .child(ApiWindow::method_label(&e.request.method))
+                .child(ApiWindow::method_label(&e.request.method, px(40.)))
                 .child(
                     div()
                         .flex_none()

@@ -739,7 +739,7 @@ impl ApiWindow {
                 .test_support()
                 .flex_none()
                 .text_color(muted)
-                .child(format!("RAM {mb:.0} MB"))
+                .child(ram_text(mb))
         });
         let root = self.wb.ws.root.display().to_string();
         let path = div()
@@ -825,4 +825,12 @@ impl ApiWindow {
             .child(path)
             .children(error)
     }
+}
+
+pub(crate) fn ram_text(mb: f64) -> String {
+    let digits = format!("{mb:.0}").len();
+    format!(
+        "RAM {mb:.0} MB{}",
+        "\u{2007}".repeat(4usize.saturating_sub(digits))
+    )
 }

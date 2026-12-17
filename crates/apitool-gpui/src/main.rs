@@ -67,7 +67,14 @@ gpui_kit::assets::icon_assets!(
         PanelBottom,
         Columns2,
         CircleArrowUp,
-        Import
+        Import,
+        ArrowLeftRight,
+        Zap,
+        Radio,
+        Send,
+        Rss,
+        Waypoints,
+        SquareFunction
     ]
 );
 
@@ -102,6 +109,7 @@ fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         window::open(ws, cx);
+        cx.activate(true);
     });
 }
 

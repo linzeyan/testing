@@ -322,7 +322,7 @@ impl ApiWindow {
                             this.runner_changed(window, cx);
                         })),
                 )
-                .child(Self::method_label(&method))
+                .child(Self::method_label(&method, px(40.)))
                 .child(div().min_w_0().overflow_hidden().child(name))
                 .test_support()
         });
@@ -396,7 +396,7 @@ impl ApiWindow {
                         .text_color(muted)
                         .child(format!("#{:<3}", item.iteration + 1)),
                 )
-                .child(Self::method_label(&item.method))
+                .child(Self::method_label(&item.method, px(40.)))
                 .child(name)
                 .child(status)
                 .children(tests),

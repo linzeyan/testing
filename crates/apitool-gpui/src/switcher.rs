@@ -138,7 +138,7 @@ impl ApiWindow {
             .enumerate()
             .map(|(i, ((label, badge, go, url), by_url))| {
                 let badge = match go {
-                    Go::Request(_) => ApiWindow::method_label(&badge).into_any_element(),
+                    Go::Request(_) => ApiWindow::method_label(&badge, px(40.)),
                     _ => div()
                         .w(px(56.))
                         .flex_none()
