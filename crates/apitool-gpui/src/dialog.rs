@@ -1,5 +1,5 @@
 use apitool_core::i18n::{t, tf};
-use apitool_core::workbench::dialogs::Dialog;
+use apitool_core::workbench::dialogs::{Dialog, Doomed};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -41,14 +41,21 @@ impl ApiWindow {
             });
         }
         self.naming = naming;
-        let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_)));
+        let asking = matches!(
+            self.wb.dialog,
+            Some(Dialog::Unsaved(_) | Dialog::RemoteConflict(_) | Dialog::Confirm(Doomed::Cookies))
+        );
         if asking && !self.question.is_focused(window) {
             window.focus(&self.question, cx);
         } else if self.wb.dialog.is_none()
             && (self.question.is_focused(window)
                 || self.name.read(cx).focus_handle(cx).is_focused(window))
         {
-            window.focus(&self.focus, cx);
+            let back = match self.wb.settings || self.wb.cookie_manager {
+                true => &self.modal,
+                false => &self.focus,
+            };
+            window.focus(back, cx);
         }
     }
 
@@ -91,6 +98,7 @@ impl ApiWindow {
         match self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.wb.answer_unsaved(true),
             Some(Dialog::Name { .. }) => drop(self.wb.submit_name()),
+            Some(Dialog::Confirm(Doomed::Cookies)) => return self.confirm_doomed(window, cx),
             _ => {}
         }
         self.sync(window, cx);
@@ -109,7 +117,7 @@ impl ApiWindow {
         cx.notify();
     }
 
-    fn card(cx: &App) -> Div {
+    pub(crate) fn card(cx: &App) -> Div {
         div()
             .w(px(360.))
             .p_4()
@@ -124,7 +132,7 @@ impl ApiWindow {
             .shadow_lg()
     }
 
-    fn buttons(cancel: Button, rest: impl IntoIterator<Item = Button>) -> Div {
+    pub(crate) fn buttons(cancel: Button, rest: impl IntoIterator<Item = Button>) -> Div {
         div()
             .flex()
             .justify_end()
@@ -210,6 +218,9 @@ impl ApiWindow {
         let card = match &self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.unsaved_card(cx),
             Some(Dialog::Name { .. }) => self.name_card(cx)?,
+            Some(Dialog::RemoteConflict(_)) => self.conflict_card(cx)?,
+            Some(Dialog::Confirm(Doomed::Cookies)) => self.clear_cookies_card(cx)?,
+            Some(Dialog::Paste { .. }) => self.paste_card(cx)?,
             _ => return None,
         };
         Some(
@@ -219,6 +230,9 @@ impl ApiWindow {
                 .track_focus(&self.question)
                 .on_action(cx.listener(|this, _: &Confirm, w, cx| this.confirm(w, cx)))
                 .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+                .on_drop(
+                    cx.listener(|this, paths: &ExternalPaths, w, cx| this.dropped(paths, w, cx)),
+                )
                 .occlude()
                 .absolute()
                 .inset_0()

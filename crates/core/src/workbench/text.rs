@@ -18,6 +18,31 @@ pub fn leaf_name(path: &Path) -> String {
     store::unescape_name(&leaf.unwrap_or_default().to_string_lossy())
 }
 
+/// What Settings says under the System proxy, and whether it's a warning: `skipped` says
+/// why the system's PAC script wasn't used; what Windows is configured with says nothing
+/// about whether it worked.
+pub fn system_proxy_note(skipped: Option<&str>) -> (String, bool) {
+    if let Some(skipped) = skipped {
+        return (skipped.to_owned(), true);
+    }
+    let note = match crate::net::system_auto_config() {
+        (Some(url), _) => tf(
+            "Windows is configured with a PAC script, which will be used:\n{}",
+            &[&url],
+        ),
+        (None, true) => t(
+            "Windows has \"Automatically detect settings\" on: the PAC script is \
+             looked up via WPAD (DHCP, then DNS) before the first request. If \
+             what it finds isn't a usable script, requests go out directly.",
+        )
+        .to_owned(),
+        (None, false) => {
+            t("Uses the OS proxy settings and HTTP(S)_PROXY / NO_PROXY variables.").to_owned()
+        }
+    };
+    (note, false)
+}
+
 /// "Name (n)", or the name alone for none, as the request's tabs count their rows.
 pub fn counted(n: usize, name: &str) -> String {
     match n {

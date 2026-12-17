@@ -1,8 +1,9 @@
 //! The egui edition's look (`src/appearance.rs` `mac_visuals`): macOS's system colours, on
 //! every platform.
 
+use apitool_core::appearance::{Appearance, DEFAULT_SIZE, Theme as Look};
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Rgba, Window, px, rgb};
+use gpui_kit::{App, Hsla, Rgba, SharedString, Window, px, rgb};
 
 fn gray(dark: bool, d: u8, l: u8) -> Hsla {
     let v = u32::from(if dark { d } else { l });
@@ -35,6 +36,33 @@ fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
 
 pub fn apply(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
+    palette(cx);
+}
+
+/// Settings > General: the theme, fonts and text size picked there. The text size scales
+/// the component theme's own sizes, as egui's scales its styles.
+pub fn set(a: &Appearance, window: &mut Window, cx: &mut App) {
+    match a.theme {
+        Look::System => Theme::sync_system_appearance(Some(window), cx),
+        Look::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Look::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+    palette(cx);
+    let base = Theme::default();
+    let scale = a.size / DEFAULT_SIZE;
+    let font = |picked: &str, default: &SharedString| match picked.is_empty() {
+        true => default.clone(),
+        false => SharedString::from(picked.to_owned()),
+    };
+    Theme::update(cx, |t| {
+        t.font_family = font(&a.ui_font, &base.font_family);
+        t.mono_font_family = font(&a.code_font, &base.mono_font_family);
+        t.font_size = base.font_size * scale;
+        t.mono_font_size = base.mono_font_size * scale;
+    });
+}
+
+fn palette(cx: &mut App) {
     let dark = Theme::global(cx).mode == ThemeMode::Dark;
     let content = gray(dark, 30, 246);
     let accent = accent(dark);

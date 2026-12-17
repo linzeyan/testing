@@ -151,7 +151,8 @@ impl ApiWindow {
                         let top = this.wb.ws.collections();
                         this.ask_name(NameKind::NewFolder(top), window, cx);
                     })),
-            );
+            )
+            .child(self.more_menu(cx));
         div()
             .id("sidebar")
             .w(px(260.))

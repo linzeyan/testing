@@ -2,9 +2,9 @@
 
 pub type Rgb = [u8; 3];
 
-const GREEN: Rgb = [40, 150, 70];
+pub const GREEN: Rgb = [40, 150, 70];
 pub const ORANGE: Rgb = [200, 120, 0];
-const RED: Rgb = [220, 80, 80];
+pub const RED: Rgb = [220, 80, 80];
 const BLUE: Rgb = [70, 140, 230];
 
 /// None: the toolkit's grey.

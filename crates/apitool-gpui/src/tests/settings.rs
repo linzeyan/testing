@@ -1,0 +1,264 @@
+use apitool_core::appearance::Theme as Look;
+use apitool_core::i18n::Lang;
+use apitool_core::store::{SYNC_PASSPHRASE, SYNC_TOKEN};
+use apitool_core::sync::Outcome;
+use apitool_core::update::{CURRENT, Release};
+use apitool_core::workbench::dialogs::Dialog;
+use apitool_core::workbench::tasks::Msg;
+use gpui_kit::base::Root;
+use gpui_kit::component::{ActiveTheme as _, ThemeMode};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
+
+use super::{click, click_id, open, press, settle, type_into, workspace};
+use crate::settings::Field;
+use crate::window::ApiWindow;
+
+fn field(view: &Entity<ApiWindow>, field: Field, cx: &mut TestAppContext) -> gpui_kit::EntityId {
+    view.read_with(cx, |v, _| v.settings_ui.input(field).unwrap().entity_id())
+}
+
+fn tab(ix: usize, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+    click_id(("settings-tab", ix), handle, cx);
+}
+
+/// What the background hands the window, as its repaint would.
+fn receive(
+    view: &Entity<ApiWindow>,
+    msg: Msg,
+    handle: WindowHandle<Root>,
+    cx: &mut TestAppContext,
+) {
+    view.read_with(cx, |v, _| v.wb.tx.send(msg).unwrap());
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.wb.receive(&v.repaint.clone());
+            v.sync(window, cx);
+        })
+    })
+    .unwrap();
+    settle(handle, cx);
+}
+
+/// Cmd+, opens Settings over the window; its look changes the window at once, and is
+/// kept for the next start once Settings closes, with Escape as any dialog.
+#[gpui_kit::test]
+fn settings_change_the_look_at_once_and_keep_it(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-look", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    press("secondary-,", handle, cx);
+    assert!(view.read_with(cx, |v, _| v.wb.settings));
+    click_id(("theme", 2usize), handle, cx);
+    let mode = cx.update(|cx| cx.theme().mode);
+    assert_eq!(mode, ThemeMode::Dark, "the window, not only the setting");
+    click_id(("language", 1usize), handle, cx);
+    assert_eq!(
+        apitool_core::i18n::t("Settings"),
+        "設定",
+        "the text at once"
+    );
+    press("escape", handle, cx);
+    let (open, state) = view.read_with(cx, |v, _| (v.wb.settings, v.wb.ws.load_state()));
+    assert!(!open);
+    assert_eq!(state.appearance.theme, Look::Dark);
+    assert_eq!(state.appearance.language, Lang::ZhTw);
+    apitool_core::i18n::set(Lang::English);
+}
+
+/// Network fields edit a copy: a proxy half typed is never used. Apply puts them in
+/// force; Close without it drops them and says so.
+#[gpui_kit::test]
+fn network_settings_take_effect_only_on_apply(cx: &mut TestAppContext) {
+    // Apply builds the client on the workbench's tokio thread, as in the app.
+    cx.executor().allow_parking();
+    let (ws, _) = workspace("settings-network", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    press("secondary-,", handle, cx);
+    tab(1, handle, cx);
+    let timeout = field(&view, Field::Timeout, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("input", timeout), cx);
+        window.press("secondary-a", cx);
+        window.input("5", cx);
+    })
+    .unwrap();
+    settle(handle, cx);
+    let now = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.wb.network.timeout_secs);
+    assert_eq!(now(cx), 60, "not before Apply");
+    click("settings-apply", handle, cx);
+    assert_eq!(now(cx), 5);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.wb.ws.load_state().network.timeout_secs),
+        5
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("input", timeout), cx);
+        window.press("secondary-a", cx);
+        window.input("9", cx);
+    })
+    .unwrap();
+    settle(handle, cx);
+    click("settings-close", handle, cx);
+    let (secs, status) =
+        view.read_with(cx, |v, _| (v.wb.network.timeout_secs, v.wb.status.clone()));
+    assert_eq!(secs, 5, "dropped");
+    assert_eq!(status, "Network settings not applied: closed without Apply");
+}
+
+/// The token and the passphrase go to the workspace's sealed store, never into the
+/// window's saved state; Sync now waits for what's missing; a conflict asks first.
+#[gpui_kit::test]
+fn sync_keeps_its_token_apart_and_asks_about_conflicts(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-sync", "https://example.test/users");
+    let (handle, view) = open(ws.clone(), cx);
+    press("secondary-,", handle, cx);
+    tab(4, handle, cx);
+    let blocked = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.wb.sync_blocked());
+    assert_eq!(blocked(cx), Some("Fill in the repository and branch first"));
+    click("sync-now", handle, cx);
+    assert!(
+        !view.read_with(cx, |v, _| v.wb.syncing),
+        "greyed: nothing starts"
+    );
+
+    type_into(
+        field(&view, Field::Repo, cx),
+        "https://github.com/o/r",
+        handle,
+        cx,
+    );
+    assert_eq!(blocked(cx), Some("Paste a token first"));
+    type_into(field(&view, Field::Token, cx), "ghp_s3cret", handle, cx);
+    assert_eq!(blocked(cx), None);
+    click("share-cookies", handle, cx);
+    assert_eq!(
+        blocked(cx),
+        Some("Set a passphrase first: what's ticked goes encrypted")
+    );
+    type_into(
+        field(&view, Field::Passphrase, cx),
+        "pa55phrase",
+        handle,
+        cx,
+    );
+    assert_eq!(blocked(cx), None);
+    click("settings-close", handle, cx);
+    assert_eq!(ws.sync_secret(SYNC_TOKEN), Ok(Some("ghp_s3cret".into())));
+    assert_eq!(
+        ws.sync_secret(SYNC_PASSPHRASE),
+        Ok(Some("pa55phrase".into()))
+    );
+    let state = ws.load_state();
+    assert_eq!(state.remote.path(), "o/r");
+    assert!(state.remote.share.cookies && !state.remote.share.secrets);
+    for file in ["apitool.db", "apitool.db-wal"] {
+        let bytes = std::fs::read(ws.root.join(file)).unwrap_or_default();
+        let plain = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(!plain("s3cret") && !plain("pa55"), "in {file} as typed");
+    }
+    press("secondary-,", handle, cx);
+    let empty = view.read_with(cx, |v, cx| {
+        let token = v.settings_ui.input(Field::Token).unwrap();
+        token.read(cx).value().is_empty()
+    });
+    assert!(empty, "reopened, the field lets go of it too");
+    press("escape", handle, cx);
+
+    let both = vec![
+        "collections/users/list.toml".into(),
+        "environments/dev.toml".into(),
+    ];
+    receive(&view, Msg::Synced(Ok(Outcome::Conflicts(both))), handle, cx);
+    let asked = view.read_with(cx, |v, _| {
+        matches!(v.wb.dialog, Some(Dialog::RemoteConflict(_)))
+    });
+    assert!(asked);
+    click("conflict-cancel", handle, cx);
+    let (dialog, syncing) = view.read_with(cx, |v, _| (v.wb.dialog.is_some(), v.wb.syncing));
+    assert!(!dialog && !syncing);
+}
+
+/// How often the window syncs by itself is picked in Settings and kept.
+#[gpui_kit::test]
+fn the_workspace_syncs_by_itself_as_often_as_settings_say(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-every", "https://example.test/users");
+    let (handle, view) = open(ws.clone(), cx);
+    press("secondary-,", handle, cx);
+    tab(4, handle, cx);
+    click("remote-every", handle, cx);
+    // Off, every 5, 15, 30 minutes, every hour.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.within("popup-menu").click(2usize, cx)
+    })
+    .unwrap();
+    settle(handle, cx);
+    assert_eq!(view.read_with(cx, |v, _| v.wb.remote.every), 15);
+    click("settings-close", handle, cx);
+    assert_eq!(ws.load_state().remote.every, 15);
+}
+
+/// MCP's host and port are where the window listens; a change moves it once the field
+/// is let go (Enter), not per keystroke; the token is copied with a click.
+#[gpui_kit::test]
+fn the_window_serves_mcp_where_settings_say(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (ws, _) = workspace("settings-mcp", "https://example.test/users");
+    let (handle, view) = open(ws.clone(), cx);
+    press("secondary-,", handle, cx);
+    tab(3, handle, cx);
+    click("mcp-window", handle, cx);
+    assert!(view.read_with(cx, |v, _| v.wb.mcp_window));
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let input = field(&view, Field::McpPort, cx);
+    type_into(input, &port.to_string(), handle, cx);
+    let (bound, rebind) = view.read_with(cx, |v, _| (v.wb.mcp_bind_port, v.wb.mcp_rebind));
+    assert_eq!(bound, port);
+    assert!(!rebind, "not while typing");
+    press("enter", handle, cx);
+    assert!(view.read_with(cx, |v, _| v.wb.mcp_rebind));
+    // What the window's background does each turn.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.wb.serve_mcp(&v.repaint.clone());
+            v.sync(window, cx);
+        })
+    })
+    .unwrap();
+    settle(handle, cx);
+    let state = ws.load_state();
+    assert_eq!(state.mcp_addr, format!("127.0.0.1:{port}"));
+    click("copy-token", handle, cx);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, Some(state.mcp_token));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.wb.status.clone()),
+        "Copied the token"
+    );
+    view.update(cx, |v, _| v.wb.stop_mcp());
+}
+
+/// A newer release is offered under Updates, with its notes; the same one is no news.
+#[gpui_kit::test]
+fn a_newer_release_shows_in_settings(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-update", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    let release = |version: &str| Release {
+        version: version.into(),
+        page: "https://example.test/notes".into(),
+        archive: None,
+    };
+    receive(&view, Msg::Latest(Ok(release("999.0.0"))), handle, cx);
+    press("secondary-,", handle, cx);
+    tab(2, handle, cx);
+    let shown = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    };
+    assert!(shown("release-notes", cx));
+    assert!(!shown("install-update", cx), "no build for this platform");
+    receive(&view, Msg::Latest(Ok(release(CURRENT))), handle, cx);
+    assert!(!shown("release-notes", cx));
+}

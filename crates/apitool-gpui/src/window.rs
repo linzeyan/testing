@@ -19,7 +19,11 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::folder::FolderFields;
+use crate::import::ImportFields;
 use crate::kv::KvTable;
+use crate::runner::RunnerFields;
+use crate::settings::SettingsFields;
 use crate::theme;
 
 pub type Bench = Workbench<(), ()>;
@@ -32,7 +36,9 @@ actions!(
         CloseTab,
         NewRequest,
         Confirm,
-        Dismiss
+        Dismiss,
+        OpenSettings,
+        ImportAny
     ]
 );
 
@@ -48,6 +54,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveRequest, Some("ApiWindow")),
         KeyBinding::new(key("cmd-w", "ctrl-w"), CloseTab, Some("ApiWindow")),
         KeyBinding::new(key("cmd-n", "ctrl-n"), NewRequest, Some("ApiWindow")),
+        KeyBinding::new(key("cmd-,", "ctrl-,"), OpenSettings, Some("ApiWindow")),
+        KeyBinding::new(key("cmd-o", "ctrl-o"), ImportAny, Some("ApiWindow")),
         KeyBinding::new("enter", Confirm, Some("Question")),
         KeyBinding::new("escape", Dismiss, Some("Question")),
     ]);
@@ -55,7 +63,7 @@ pub fn bind(cx: &mut App) {
 
 pub struct ApiWindow {
     pub wb: Bench,
-    repaint: Repaint,
+    pub(crate) repaint: Repaint,
     pub tree: Entity<TreeState>,
     pub(crate) methods: HashMap<SharedString, String>,
     /// Folders the user opened in the tree, by id; kept across rebuilds.
@@ -82,6 +90,12 @@ pub struct ApiWindow {
     pub(crate) folders: Vec<(String, PathBuf)>,
     /// The name dialog's fields hold the dialog's values.
     pub(crate) naming: bool,
+    pub(crate) settings_ui: SettingsFields,
+    pub(crate) import_ui: ImportFields,
+    pub(crate) folder_ui: FolderFields,
+    pub(crate) runner_ui: RunnerFields,
+    /// Settings or the cookie jar, while over the window.
+    pub(crate) modal: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,6 +161,10 @@ impl ApiWindow {
             cx.subscribe_in(&vars, window, Self::vars_event),
             cx.subscribe_in(&asserts, window, Self::asserts_event),
         ];
+        let settings_ui = SettingsFields::new(window, cx);
+        let import_ui = ImportFields::new(window, cx);
+        let folder_ui = FolderFields::new(window, cx);
+        let runner_ui = RunnerFields::new(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -172,8 +190,15 @@ impl ApiWindow {
             folder,
             folders: Vec::new(),
             naming: false,
+            settings_ui,
+            import_ui,
+            folder_ui,
+            runner_ui,
+            modal: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
+        theme::set(&this.wb.appearance, window, cx);
+        apitool_core::i18n::set(this.wb.appearance.language);
         this.sync(window, cx);
         this
     }
@@ -246,11 +271,20 @@ impl ApiWindow {
             self.shown_response = key;
         }
         self.sync_request(window, cx);
+        self.sync_folder(window, cx);
+        self.sync_runner(window, cx);
+        self.sync_settings(window, cx);
+        self.sync_import(window, cx);
         self.sync_dialog(window, cx);
     }
 
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.wb.save();
+        match self.folder_in_front() {
+            true => self.wb.save_folder_editor(),
+            false => {
+                self.wb.save();
+            }
+        }
         self.sync(window, cx);
         cx.notify();
     }
@@ -402,7 +436,13 @@ impl ApiWindow {
 
 impl Render for ApiWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = match (self.folder_in_front(), self.runner_in_front()) {
+            (_, true) => self.runner_page(cx),
+            (true, _) => self.folder_page(cx),
+            _ => None,
+        };
         let main = match self.wb.open {
+            _ if page.is_some() => div().flex_1().min_h_0().children(page),
             Some(_) => div()
                 .flex_1()
                 .h_full()
@@ -437,15 +477,25 @@ impl Render for ApiWindow {
         div()
             .key_context("ApiWindow")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &SendRequest, w, cx| this.send(w, cx)))
+            .on_action(cx.listener(|this, _: &SendRequest, w, cx| {
+                if !this.wb.folder_shown {
+                    this.send(w, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveRequest, w, cx| this.save(w, cx)))
             .on_action(cx.listener(|this, _: &NewRequest, w, cx| {
                 this.wb.new_request();
                 this.sync(w, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(None, w, cx)))
+            .on_action(cx.listener(|this, _: &ImportAny, w, cx| this.open_import(w, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if let Some(open) = &this.wb.open {
+                if this.folder_in_front() {
+                    this.wb.close_folder_page(this.wb.folder_at);
+                    this.sync(w, cx);
+                    cx.notify();
+                } else if let Some(open) = &this.wb.open {
                     let path = open.path.clone();
                     this.close_tab(path, w, cx);
                 }
@@ -456,13 +506,25 @@ impl Render for ApiWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.sidebar(cx))
-            .child(main)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .children(self.page_chips(cx))
+                    .child(main),
+            )
+            .children(self.settings_modal(cx))
+            .children(self.cookie_modal(cx))
             .children(self.dialog(cx))
     }
 }
 
 pub fn open(ws: Workspace, cx: &mut App) {
     bind(cx);
+    crate::settings::restart_on_quit(cx);
     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
         theme::apply(window, cx);
         cx.new(|cx| ApiWindow::new(ws, window, cx))
