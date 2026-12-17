@@ -129,7 +129,7 @@ jobs:
         # Named for Cargo.toml's version, as the update check looks for it: the tag that
         # publishes it isn't pushed yet.
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           name="apitool-v$version-${{ matrix.target }}"
           dir="target/${{ matrix.target }}/release"
           mkdir dist

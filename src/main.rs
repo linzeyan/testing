@@ -6,7 +6,8 @@ use eframe::egui;
 use eframe::egui_wgpu::WgpuSetup;
 use eframe::wgpu;
 
-use apitool::{app, appearance, logfile, paint, store, update};
+use apitool::{app, appearance, paint};
+use apitool_core::{logfile, store, update};
 
 fn main() -> eframe::Result {
     let use_glow = std::env::args().any(|a| a == "--glow");

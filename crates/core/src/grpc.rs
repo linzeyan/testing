@@ -786,8 +786,9 @@ fn code_name(code: &str) -> &'static str {
         .unwrap_or("MISSING_STATUS")
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
 
     const PROTO: &str = r#"

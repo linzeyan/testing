@@ -477,37 +477,59 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "apitool"
 version = "0.163.7"
 dependencies = [
- "async-nats",
+ "apitool-core",
  "base64 0.23.1",
- "brotli",
- "brotli-decompressor",
  "bytemuck",
- "bytes",
- "cookie_store",
- "csv",
  "eframe",
  "egui-winit",
  "egui_commonmark",
  "egui_kittest",
+ "getrandom 0.3.4",
+ "hayro",
+ "http",
+ "image",
+ "log",
+ "memmap2",
+ "memory-stats",
+ "mime_guess",
+ "muda",
+ "regex",
+ "reqwest 0.13.5",
+ "resvg 0.48.1",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tungstenite 0.28.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "apitool-core"
+version = "0.163.7"
+dependencies = [
+ "async-nats",
+ "base64 0.23.1",
+ "brotli",
+ "brotli-decompressor",
+ "bytes",
+ "cookie_store",
+ "csv",
  "encoding_rs",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "h2",
- "hayro",
  "hmac",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "image",
  "jsonschema",
  "log",
  "md-5",
- "memmap2",
- "memory-stats",
  "mime_guess",
- "muda",
  "p12-keystore",
  "prost",
  "prost-reflect",
@@ -516,8 +538,6 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "reqwest-websocket",
- "resvg 0.48.1",
- "rfd",
  "ring",
  "roxmltree 0.21.1",
  "rquickjs",
@@ -540,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "apitool-gpui"
-version = "0.0.0"
+version = "0.163.7"
 dependencies = [
  "gpui-kit",
  "lsp-types",

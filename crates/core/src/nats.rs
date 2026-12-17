@@ -669,8 +669,9 @@ fn shown_as(m: &async_nats::Message, subject: &str) -> String {
     shown(m, Some(subject), "")
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
     use crate::model::{KeyValue, Nats, NatsSubject};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -681,7 +682,7 @@ pub(crate) mod tests {
     /// `>` wildcards), with headers and reply subjects passed along.
     /// A message to `svc.echo` is answered on its reply subject, as a service would.
     /// Returns the port. One connection per accept, each on its own thread.
-    pub(crate) fn server() -> u16 {
+    pub fn server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -792,7 +793,7 @@ pub(crate) mod tests {
     const REAL: &str = "2.15.3";
 
     /// A real nats-server with JetStream, gone when dropped.
-    pub(crate) struct Real {
+    pub struct Real {
         pub port: u16,
         child: Option<std::process::Child>,
         container: Option<String>,
@@ -817,7 +818,7 @@ pub(crate) mod tests {
     /// Starts one with these streams (name, subjects) and key-value buckets: the
     /// `nats-server` on PATH (CI), else the official image in docker (a dev machine).
     /// Neither is a failure, not a skip: the tests would pass having checked nothing.
-    pub(crate) fn real(streams: &[(&str, &str)], buckets: &[&str]) -> Real {
+    pub fn real(streams: &[(&str, &str)], buckets: &[&str]) -> Real {
         use std::process::{Command as Process, Stdio};
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()

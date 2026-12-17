@@ -1051,15 +1051,16 @@ pub fn error_chain(e: &dyn std::error::Error) -> String {
     msg
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use std::io::{Read, Write};
 
     use super::*;
 
     /// Test server: `handle` turns the raw request into (status line plus any extra header
     /// lines, body).
-    pub(crate) fn serve(
+    pub fn serve(
         handle: impl Fn(&str) -> (String, String) + Send + 'static,
     ) -> std::net::SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1106,13 +1107,13 @@ pub(crate) mod tests {
 
     /// Answers each request with the raw request it received, so tests can assert on
     /// exactly what went over the wire.
-    pub(crate) fn echo_server() -> String {
+    pub fn echo_server() -> String {
         let addr = serve(|req| ("200 OK\r\ncontent-type: text/plain".into(), req.to_owned()));
         format!("{addr}/users") // no scheme on purpose: must default to http
     }
 
     /// Answers every request with the same JSON body.
-    pub(crate) fn json_server(body: String) -> String {
+    pub fn json_server(body: String) -> String {
         let addr = serve(move |_| {
             (
                 "200 OK\r\ncontent-type: application/json".into(),

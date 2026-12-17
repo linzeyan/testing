@@ -2347,9 +2347,10 @@ mod tests {
     #[test]
     fn every_wrapped_text_is_translated_and_every_translation_used() {
         let sources = [
-            include_str!("app.rs"),
-            include_str!("varedit.rs"),
-            include_str!("codeedit.rs"),
+            include_str!("../../../src/app.rs"),
+            include_str!("../../../src/varedit.rs"),
+            include_str!("../../../src/codeedit.rs"),
+            include_str!("../../../src/appearance.rs"),
             include_str!("appearance.rs"),
             include_str!("store.rs"),
             include_str!("sync.rs"),

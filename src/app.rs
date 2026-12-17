@@ -27641,7 +27641,7 @@ mod ui_tests {
     /// whole handshake: the fields reach the request, and Send takes the NTLM path.
     #[test]
     fn ntlm_picked_on_the_auth_tab_signs_in() {
-        let (url, _) = crate::ntlm::tests::iis("Password");
+        let (url, _) = apitool_core::ntlm::tests::iis("Password");
         let mut h = with_request("ntlm");
         type_into(&mut h, 0, &url);
         h.get_by_label("Auth").click();

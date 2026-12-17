@@ -223,8 +223,9 @@ fn md4(data: &[u8]) -> [u8; 16] {
     out
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -346,7 +347,7 @@ pub(crate) mod tests {
     /// A stand-in for IIS: it answers a negotiate message with §4.2.4's challenge, and
     /// signs in an authenticate message only on the connection that got the challenge, and
     /// only if it proves the password. Returns its URL and how many connections it took.
-    pub(crate) fn iis(password: &'static str) -> (String, Arc<AtomicUsize>) {
+    pub fn iis(password: &'static str) -> (String, Arc<AtomicUsize>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/app", listener.local_addr().unwrap());
         let opened = Arc::new(AtomicUsize::new(0));

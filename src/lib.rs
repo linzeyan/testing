@@ -1,55 +1,17 @@
-//! Shared by the GUI (`apitool`) and the headless runner (`apitool-cli`).
+//! The egui edition's window. What it shares with the GPUI edition is in `apitool_core`.
+
+use apitool_core::{
+    auth, binary, capture, codegen, conns, cookies, curl, docs, graphql, grpc, har, hawk, http,
+    i18n, import, insomnia, jsonpath, jwt, loadtest, logfile, mcp, mock, model, mqtt, nats, net,
+    oauth1, postman, runner, script, store, stream, sync, sysproxy, update, vault, xpath,
+};
 
 pub mod app;
 pub mod appearance;
-mod auth;
-mod binary;
-mod capture;
-pub mod cli;
 mod codeedit;
-mod codegen;
-mod conns;
-mod cookies;
-mod curl;
-mod docs;
-mod edgegrid;
-mod fake;
-mod graphql;
-mod grpc;
-mod har;
-mod hawk;
-mod http;
-mod i18n;
 mod icons;
-mod import;
-mod insomnia;
-mod jsonpath;
-mod jwt;
-mod loadtest;
-pub mod logfile;
-mod mcp;
 #[cfg(target_os = "macos")]
 mod menu;
-mod mock;
-mod model;
-mod mqtt;
-mod nats;
-mod net;
-mod ntlm;
-mod oauth1;
-mod openapi;
 pub mod paint;
-mod postman;
-mod postman3;
-mod runner;
-mod script;
-mod sigv4;
-pub mod store;
-mod stream;
-mod sync;
 mod syntax;
-mod sysproxy;
-pub mod update;
 mod varedit;
-mod vault;
-mod xpath;

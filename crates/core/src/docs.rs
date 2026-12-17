@@ -47,7 +47,7 @@ pub fn for_file(ws: &Workspace, scope: &Path, file: &Path) -> Result<(String, us
     Ok((text, left))
 }
 
-pub(crate) fn find<'a>(nodes: &'a [Node], dir: &Path) -> Option<&'a [Node]> {
+pub fn find<'a>(nodes: &'a [Node], dir: &Path) -> Option<&'a [Node]> {
     nodes.iter().find_map(|n| match n {
         Node::Folder { path, children, .. } if path == dir => Some(&children[..]),
         Node::Folder { path, children, .. } if dir.starts_with(path) => find(children, dir),

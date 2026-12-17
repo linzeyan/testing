@@ -658,7 +658,8 @@ impl ServerCertVerifier for AcceptAny {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};

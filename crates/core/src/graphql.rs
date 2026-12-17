@@ -1248,8 +1248,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
 
     fn named(kind: &str, name: &str) -> Value {
@@ -1260,7 +1261,7 @@ pub(crate) mod tests {
         serde_json::json!({ "kind": kind, "name": null, "ofType": inner })
     }
 
-    pub(crate) fn sample() -> String {
+    pub fn sample() -> String {
         let id = wrap("NON_NULL", named("SCALAR", "ID"));
         let users = wrap(
             "NON_NULL",
