@@ -24,6 +24,7 @@ use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::actions::follow;
 use crate::workbench::background::capture_view;
 use crate::workbench::dialogs::{Dialog, Doomed, NameKind, TreeAction};
+use crate::workbench::editor::{ASSERTS_HINT, BULK_HINT, VARS_HINT};
 use crate::workbench::editor::{
     Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
     streams, to_bulk, var_lines,
@@ -2815,102 +2816,11 @@ impl App {
             ui.add_space(2.0);
             // Wraps: a narrow pane cut the last tabs off.
             ui.horizontal_wrapped(|ui| {
-                let count =
-                    |kv: &[KeyValue]| kv.iter().filter(|p| p.enabled && !p.key.is_empty()).count();
-                let tab = |n: usize, name: &str| {
-                    if n > 0 {
-                        format!("{name} ({n})")
-                    } else {
-                        name.to_owned()
-                    }
-                };
                 let current = &mut self.wb.req_tab;
                 let d = &open.draft;
-                let (method, kinds) = (d.method.as_str(), ReqTab::of(&d.method));
-                let examples = d.examples.len();
-                if !kinds.contains(current) && !(*current == ReqTab::Examples && examples > 0) {
-                    *current = kinds[0];
-                }
-                let shown = kinds
-                    .iter()
-                    .chain((examples > 0).then_some(&ReqTab::Examples));
-                for &kind in shown {
-                    let (label, set) = match kind {
-                        ReqTab::Params => (
-                            tab(count(&d.params) + count(&d.path_vars), t("Params")),
-                            false,
-                        ),
-                        // gRPC's name for them, as in Postman: they go out as metadata.
-                        ReqTab::Headers => {
-                            let name = if method == "GRPC" {
-                                t("Metadata")
-                            } else {
-                                t("Headers")
-                            };
-                            (tab(count(&d.headers), name), false)
-                        }
-                        ReqTab::Body => {
-                            let name = match method {
-                                "GRAPHQL" => t("Query"),
-                                "GRPC" => t("Message"),
-                                "SOCKETIO" => t("Auth payload"),
-                                _ => t("Body"),
-                            };
-                            (name.to_owned(), method != "GRAPHQL" && !d.body.is_empty())
-                        }
-                        ReqTab::Auth => {
-                            let auth = d.effective_auth();
-                            (
-                                t("Auth").to_owned(),
-                                !matches!(auth, Auth::None | Auth::Inherit),
-                            )
-                        }
-                        ReqTab::Scripts => {
-                            let set =
-                                !d.pre_request.trim().is_empty() || !d.tests.trim().is_empty();
-                            (t("Scripts").to_owned(), set)
-                        }
-                        ReqTab::Vars => (tab(count(&d.response_vars), t("Vars")), false),
-                        ReqTab::Asserts => (tab(count(&d.asserts), t("Asserts")), false),
-                        // How the request connects, whatever its kind; MQTT and Socket.IO
-                        // add their own protocol's settings.
-                        ReqTab::Settings => {
-                            let default = d.settings.is_default()
-                                && match method {
-                                    "MQTT" => d.mqtt.with_default_connection() == d.mqtt,
-                                    "NATS" => d.nats.with_default_connection() == d.nats,
-                                    "SOCKETIO" => d.socketio.is_default(),
-                                    _ => true,
-                                };
-                            (t("Settings").to_owned(), !default)
-                        }
-                        ReqTab::Docs => (t("Docs").to_owned(), !d.description.trim().is_empty()),
-                        ReqTab::Topics => {
-                            let topics = d.mqtt.topics.iter();
-                            let on = topics.filter(|t| t.enabled && !t.filter.is_empty()).count();
-                            (tab(on, t("Topics")), false)
-                        }
-                        ReqTab::Properties => {
-                            let m = &d.mqtt;
-                            let extras = [
-                                !m.content_type.trim().is_empty(),
-                                !m.response_topic.trim().is_empty(),
-                                m.expiry_secs > 0,
-                            ];
-                            let n = count(&m.user_properties)
-                                + extras.into_iter().filter(|&set| set).count();
-                            (tab(n, t("Properties")), false)
-                        }
-                        ReqTab::Subjects => {
-                            let subjects = d.nats.subjects.iter();
-                            let on = subjects
-                                .filter(|s| s.enabled && !s.subject.is_empty())
-                                .count();
-                            (tab(on, t("Subjects")), false)
-                        }
-                        ReqTab::Kv => (t("Key-value").to_owned(), !d.nats.bucket.is_empty()),
-                        ReqTab::Examples => (tab(examples, t("Examples")), false),
-                    };
+                *current = ReqTab::fit(*current, d);
+                for kind in ReqTab::shown(d) {
+                    let (label, set) = kind.label(d);
                     sub_tab(ui, current, kind, label, set);
                 }
                 // After the tabs: on a row of its own it came and went while `{{…}}` was
@@ -6707,8 +6617,6 @@ fn path_vars_table(ui: &mut egui::Ui, rows: &mut [KeyValue], vars: &HashMap<Stri
     }
 }
 
-const BULK_HINT: &str = n_("key: value, one per line; // in front turns a line off");
-
 /// Beautify, a hint while it isn't JSON, and the editor.
 fn json_editor(ui: &mut egui::Ui, text: &mut String, vars: &HashMap<String, String>) {
     ui.horizontal(|ui| {
@@ -9474,24 +9382,6 @@ fn shortcut_list(ui: &mut egui::Ui, all: bool) {
         });
     });
 }
-
-const VARS_HINT: &str = n_(
-    "Each row sets a variable from the response, before the scripts and Asserts run, so \
-    they can use it. Key: the variable, e.g. token. Value: what to take, as in Asserts: \
-    res.body.access_token, res.body.items[0].id, res.headers['x-request-id'], res.status. \
-    It goes to the selected environment (the globals when there is none), as \
-    pm.environment.set does. A row that fails or finds nothing shows up under Tests.",
-);
-
-const ASSERTS_HINT: &str = n_(
-    "Key: what to check, e.g. res.status, res.body.items.length, \
-    res.body[0].id, res.headers['content-type'], res.responseTime.\n\
-    Value: an operator and what to compare with, e.g. eq 200, neq, gt 0, gte, lt 500, lte, \
-    in 200,201, notIn, contains ok, notContains, length 3, matches ^ok, notMatches, \
-    startsWith, endsWith, between 1,10, isEmpty, isNotEmpty, isNull, isUndefined, isDefined, \
-    isTruthy, isFalsy, isJson, isNumber, isString, isBoolean, isArray; no operator is eq. \
-    {{variables}} work. Each row shows up under Tests.",
-);
 
 const PRE_SNIPPETS: &[(&str, &str)] = &[
     (

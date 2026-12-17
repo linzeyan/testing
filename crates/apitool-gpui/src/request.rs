@@ -1,0 +1,383 @@
+use std::path::PathBuf;
+
+use apitool_core::i18n::t;
+use apitool_core::model::METHODS;
+use apitool_core::workbench::dialogs::{Dialog, NameKind};
+use apitool_core::workbench::editor::{ASSERTS_HINT, VARS_HINT, fit_body};
+use apitool_core::workbench::palette::ORANGE;
+use apitool_core::workbench::tabs::ReqTab;
+use apitool_core::workbench::text::{leaf_name, method_name};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::kv::{KvEvent, KvTable};
+use crate::theme;
+use crate::window::ApiWindow;
+
+impl ApiWindow {
+    pub fn pick_method(&mut self, method: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.wb.open {
+            open.draft.method = method.to_owned();
+            if fit_body(&mut open.draft) {
+                self.wb.req_tab = ReqTab::Body;
+            }
+        }
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    pub fn pick_req_tab(&mut self, tab: ReqTab, cx: &mut Context<Self>) {
+        self.wb.req_tab = tab;
+        cx.notify();
+    }
+
+    pub(crate) fn params_event(
+        &mut self,
+        table: &Entity<KvTable>,
+        _: &KvEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = table.read(cx).rows(cx);
+        if let Some(open) = &mut self.wb.open {
+            open.draft.params = rows;
+            open.draft.url_from_params();
+            let url = open.draft.url.clone();
+            self.url.update(cx, |u, cx| u.set_value(url, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn path_vars_event(
+        &mut self,
+        table: &Entity<KvTable>,
+        _: &KvEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = table.read(cx).rows(cx);
+        if let Some(open) = &mut self.wb.open {
+            open.draft.path_vars = rows;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn headers_event(
+        &mut self,
+        table: &Entity<KvTable>,
+        _: &KvEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = table.read(cx).rows(cx);
+        if let Some(open) = &mut self.wb.open {
+            open.draft.headers = rows;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn vars_event(
+        &mut self,
+        table: &Entity<KvTable>,
+        _: &KvEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = table.read(cx).rows(cx);
+        if let Some(open) = &mut self.wb.open {
+            open.draft.response_vars = rows;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn asserts_event(
+        &mut self,
+        table: &Entity<KvTable>,
+        _: &KvEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = table.read(cx).rows(cx);
+        if let Some(open) = &mut self.wb.open {
+            open.draft.asserts = rows;
+        }
+        cx.notify();
+    }
+
+    /// Puts the open draft's rows into the request tables.
+    pub(crate) fn sync_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.wb.open else {
+            return;
+        };
+        let d = &open.draft;
+        let (params, path_vars, headers) =
+            (d.params.clone(), d.path_vars.clone(), d.headers.clone());
+        let (vars, asserts) = (d.response_vars.clone(), d.asserts.clone());
+        self.vars.update(cx, |t, cx| t.set_rows(&vars, window, cx));
+        self.asserts
+            .update(cx, |t, cx| t.set_rows(&asserts, window, cx));
+        self.params
+            .update(cx, |t, cx| t.set_rows(&params, window, cx));
+        self.path_vars
+            .update(cx, |t, cx| t.set_rows(&path_vars, window, cx));
+        self.headers
+            .update(cx, |t, cx| t.set_rows(&headers, window, cx));
+    }
+
+    fn title_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(open) = &self.wb.open else {
+            return div();
+        };
+        let root = self.wb.ws.collections();
+        let crumbs: Vec<PathBuf> = (open.path.ancestors().skip(1))
+            .take_while(|d| d.starts_with(&root) && *d != root)
+            .map(|d| d.to_path_buf())
+            .collect();
+        let muted = cx.theme().muted_foreground;
+        let trail = (crumbs.iter().rev()).flat_map(|dir| {
+            [
+                div().text_color(muted).child(leaf_name(dir)),
+                div().text_color(muted).child("›"),
+            ]
+        });
+        let dirty = open.dirty();
+        let (path, name) = (open.path.clone(), open.name());
+        let more = Button::new("save-more")
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .tooltip(t("More save options"))
+            .dropdown_menu({
+                let this = cx.entity().downgrade();
+                move |menu, _, _| {
+                    let this = this.clone();
+                    menu.item(
+                        PopupMenuItem::new(t("Save as…")).on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.wb.ask_save_as();
+                                this.sync(window, cx);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                }
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .pt_2()
+            .text_sm()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(trail)
+                    .when(dirty, |row| {
+                        row.child(div().size(px(6.)).rounded_full().bg(theme::color(ORANGE)))
+                    })
+                    .child(
+                        div()
+                            .id("request-name")
+                            .font_semibold()
+                            .truncate()
+                            .child(name.clone())
+                            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                if e.click_count() == 2 {
+                                    let kind = NameKind::Rename(path.clone());
+                                    this.wb.dialog = Some(Dialog::name(kind, name.clone()));
+                                    this.sync(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("save")
+                    .ghost()
+                    .small()
+                    .label(t("Save"))
+                    .disabled(!dirty)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
+            .child(more)
+    }
+
+    fn url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let method = self
+            .wb
+            .open
+            .as_ref()
+            .map(|o| o.draft.method.clone())
+            .unwrap_or_default();
+        let pending = (self.wb.open.as_ref())
+            .is_some_and(|o| self.wb.pending.iter().any(|p| p.path == o.path));
+        let live = (self.wb.stream.as_ref())
+            .is_some_and(|s| s.live && self.wb.open.as_ref().is_some_and(|o| o.path == s.path));
+        let this = cx.entity().downgrade();
+        let current = method.clone();
+        let picker = Button::new("method")
+            .ghost()
+            .compact()
+            .dropdown_caret(true)
+            .disabled(pending || live)
+            .tooltip(match pending || live {
+                true => t("Disconnect first"),
+                false => t("Method"),
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(Self::method_color(&method))
+                    .child(method_name(&method).to_owned()),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for m in METHODS {
+                    // HTTP verbs above, the other kinds of request below.
+                    if *m == "GRAPHQL" {
+                        menu = menu.separator();
+                    }
+                    let this = this.clone();
+                    let item = PopupMenuItem::element(move |_, _| {
+                        div()
+                            .text_sm()
+                            .text_color(ApiWindow::method_color(m))
+                            .child(method_name(m).to_owned())
+                    })
+                    .checked(current == *m)
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.pick_method(m, window, cx));
+                    });
+                    menu = menu.item(item);
+                }
+                menu
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(picker)
+            .child(div().flex_1().child(Input::new(&self.url)))
+            .child(
+                Button::new("send")
+                    .primary()
+                    .label(t("Send"))
+                    .loading(pending)
+                    .disabled(self.wb.open.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+            )
+    }
+
+    fn req_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(open) = &self.wb.open else {
+            return div().into_any_element();
+        };
+        let d = &open.draft;
+        let shown = ReqTab::shown(d);
+        let current = ReqTab::fit(self.wb.req_tab, d);
+        let selected = shown.iter().position(|k| *k == current).unwrap_or(0);
+        let accent = cx.theme().primary;
+        let tabs = shown.iter().map(|kind| {
+            let (label, set) = kind.label(d);
+            Tab::new().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(label)
+                    .when(set, |tab| {
+                        tab.child(div().size(px(5.)).rounded_full().bg(accent))
+                    }),
+            )
+        });
+        TabBar::new("req-tabs")
+            .underline()
+            .small()
+            .px_3()
+            .selected_index(selected)
+            .children(tabs)
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                if let Some(kind) = shown.get(*ix) {
+                    this.pick_req_tab(*kind, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn req_tab_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(open) = &self.wb.open else {
+            return div().into_any_element();
+        };
+        let d = &open.draft;
+        let muted = cx.theme().muted_foreground;
+        let note = |text: &str| div().text_sm().text_color(muted).child(text.to_owned());
+        match ReqTab::fit(self.wb.req_tab, d) {
+            ReqTab::Params => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.params.clone())
+                .when(!d.path_vars.is_empty(), |col| {
+                    col.child(div().text_sm().font_semibold().child(t("Path Variables")))
+                        .child(self.path_vars.clone())
+                })
+                .into_any_element(),
+            ReqTab::Headers => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.headers.clone())
+                .when(d.method == "NATS", |col| {
+                    col.child(note(t("Sent with every message you publish.")))
+                })
+                .into_any_element(),
+            ReqTab::Vars => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.vars.clone())
+                .child(note(t(VARS_HINT)))
+                .into_any_element(),
+            ReqTab::Asserts => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.asserts.clone())
+                .child(note(t(ASSERTS_HINT)))
+                .into_any_element(),
+            _ => div().into_any_element(),
+        }
+    }
+
+    pub(crate) fn request_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.title_row(cx))
+            .child(self.url_bar(cx))
+            .child(self.req_tabs(cx))
+            .child(
+                div()
+                    .id("req-tab-body")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .child(self.req_tab_body(cx)),
+            )
+    }
+}

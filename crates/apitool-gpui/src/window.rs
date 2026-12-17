@@ -3,25 +3,23 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apitool_core::i18n::t;
-use apitool_core::model::METHODS;
 use apitool_core::store::Workspace;
-use apitool_core::workbench::editor::{fit_body, url_edited};
+use apitool_core::workbench::editor::url_edited;
 use apitool_core::workbench::palette::{ORANGE, method_rgb, status_rgb};
-use apitool_core::workbench::text::{human_size, method_name, short_method};
+use apitool_core::workbench::text::{human_size, short_method};
 use apitool_core::workbench::{Repaint, Workbench};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
-};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kv::KvTable;
 use crate::theme;
 
 pub type Bench = Workbench<(), ()>;
@@ -67,6 +65,11 @@ pub struct ApiWindow {
     pub filter: Entity<InputState>,
     pub url: Entity<InputState>,
     pub response: Entity<EditorState>,
+    pub params: Entity<KvTable>,
+    pub path_vars: Entity<KvTable>,
+    pub headers: Entity<KvTable>,
+    pub vars: Entity<KvTable>,
+    pub asserts: Entity<KvTable>,
     /// The request whose draft the fields show.
     shown: Option<PathBuf>,
     /// What the response pane shows: status, body length, time.
@@ -113,12 +116,36 @@ impl ApiWindow {
         let response = cx.new(|cx| EditorState::new(window, cx).line_number(true));
         let name = cx.new(|cx| InputState::new(window, cx));
         let folder = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let params = cx.new(|cx| KvTable::new("params", true, window, cx));
+        let path_vars = cx.new(|cx| KvTable::new("path-vars", true, window, cx).fixed(window, cx));
+        let headers = cx.new(|cx| KvTable::new("headers", true, window, cx));
+        let vars = cx.new(|cx| {
+            KvTable::new("response-vars", false, window, cx).hints(
+                t("Variable"),
+                "res.body.token",
+                window,
+                cx,
+            )
+        });
+        let asserts = cx.new(|cx| {
+            KvTable::new("asserts", false, window, cx).hints(
+                "res.body.items.length",
+                "gt 0",
+                window,
+                cx,
+            )
+        });
         let subscriptions = vec![
             cx.subscribe_in(&url, window, Self::url_event),
             cx.subscribe(&tree, Self::tree_event),
             cx.subscribe_in(&filter, window, Self::filter_event),
             cx.subscribe_in(&name, window, Self::name_event),
             cx.subscribe_in(&folder, window, Self::folder_event),
+            cx.subscribe_in(&params, window, Self::params_event),
+            cx.subscribe_in(&path_vars, window, Self::path_vars_event),
+            cx.subscribe_in(&headers, window, Self::headers_event),
+            cx.subscribe_in(&vars, window, Self::vars_event),
+            cx.subscribe_in(&asserts, window, Self::asserts_event),
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -132,6 +159,11 @@ impl ApiWindow {
             filter,
             url,
             response,
+            params,
+            path_vars,
+            headers,
+            vars,
+            asserts,
             shown: None,
             shown_response: None,
             focus,
@@ -168,6 +200,7 @@ impl ApiWindow {
                     Some(Err(e)) => (self.wb.status, self.wb.failed) = (e.clone(), e),
                     None => {}
                 }
+                self.sync_request(window, cx);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => self.send(window, cx),
@@ -212,10 +245,11 @@ impl ApiWindow {
             });
             self.shown_response = key;
         }
+        self.sync_request(window, cx);
         self.sync_dialog(window, cx);
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wb.save();
         self.sync(window, cx);
         cx.notify();
@@ -239,16 +273,7 @@ impl ApiWindow {
         cx.notify();
     }
 
-    pub fn pick_method(&mut self, method: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = &mut self.wb.open {
-            open.draft.method = method.to_owned();
-            fit_body(&mut open.draft);
-        }
-        self.sync(window, cx);
-        cx.notify();
-    }
-
-    fn method_color(method: &str) -> Hsla {
+    pub(crate) fn method_color(method: &str) -> Hsla {
         method_rgb(method).map_or(gpui_kit::hsla(0., 0., 0.55, 1.), theme::color)
     }
 
@@ -320,74 +345,6 @@ impl ApiWindow {
             .cloned()
     }
 
-    fn url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let method = self
-            .wb
-            .open
-            .as_ref()
-            .map(|o| o.draft.method.clone())
-            .unwrap_or_default();
-        let pending = (self.wb.open.as_ref())
-            .is_some_and(|o| self.wb.pending.iter().any(|p| p.path == o.path));
-        let live = (self.wb.stream.as_ref())
-            .is_some_and(|s| s.live && self.wb.open.as_ref().is_some_and(|o| o.path == s.path));
-        let this = cx.entity().downgrade();
-        let current = method.clone();
-        let picker = Button::new("method")
-            .ghost()
-            .compact()
-            .dropdown_caret(true)
-            .disabled(pending || live)
-            .tooltip(match pending || live {
-                true => t("Disconnect first"),
-                false => t("Method"),
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(Self::method_color(&method))
-                    .child(method_name(&method).to_owned()),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for m in METHODS {
-                    // HTTP verbs above, the other kinds of request below.
-                    if *m == "GRAPHQL" {
-                        menu = menu.separator();
-                    }
-                    let this = this.clone();
-                    let item = PopupMenuItem::element(move |_, _| {
-                        div()
-                            .text_sm()
-                            .text_color(ApiWindow::method_color(m))
-                            .child(method_name(m).to_owned())
-                    })
-                    .checked(current == *m)
-                    .on_click(move |_, window, cx| {
-                        let _ = this.update(cx, |this, cx| this.pick_method(m, window, cx));
-                    });
-                    menu = menu.item(item);
-                }
-                menu
-            });
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .child(picker)
-            .child(div().flex_1().child(Input::new(&self.url)))
-            .child(
-                Button::new("send")
-                    .primary()
-                    .label(t("Send"))
-                    .loading(pending)
-                    .disabled(self.wb.open.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            )
-    }
-
     fn response_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.wb.response.as_ref();
         let line = match shown.map(|s| &s.result) {
@@ -421,11 +378,9 @@ impl ApiWindow {
             None => div(),
         };
         div()
-            .flex_1()
+            .size_full()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .child(div().px_3().py_2().child(line))
             .child(match shown {
                 Some(_) => Editor::new(&self.response)
@@ -454,8 +409,20 @@ impl Render for ApiWindow {
                 .flex()
                 .flex_col()
                 .child(self.tab_bar(cx))
-                .child(self.url_bar(cx))
-                .child(self.response_pane(cx)),
+                .child(
+                    v_resizable("split")
+                        .child(
+                            resizable_panel()
+                                .size(px(420.))
+                                .size_range(px(160.)..Pixels::MAX)
+                                .child(self.request_pane(cx)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(120.)..Pixels::MAX)
+                                .child(self.response_pane(cx)),
+                        ),
+                ),
             None => div()
                 .flex_1()
                 .h_full()

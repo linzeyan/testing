@@ -2355,7 +2355,7 @@ mod tests {
     /// rot as text changes.
     #[test]
     fn every_wrapped_text_is_translated_and_every_translation_used() {
-        let sources = [
+        let mut sources: Vec<String> = [
             include_str!("../../../src/app.rs"),
             include_str!("../../../src/varedit.rs"),
             include_str!("../../../src/codeedit.rs"),
@@ -2377,12 +2377,24 @@ mod tests {
             include_str!("workbench/vars.rs"),
             include_str!("workbench/actions.rs"),
             include_str!("workbench/background.rs"),
-            include_str!("../../apitool-gpui/src/window.rs"),
-            include_str!("../../apitool-gpui/src/sidebar.rs"),
-            include_str!("../../apitool-gpui/src/dialog.rs"),
-        ];
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // Every file of the GPUI edition, whatever its screens are split into.
+        let mut dirs =
+            vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apitool-gpui/src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    sources.push(std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
         let mut wrapped = std::collections::BTreeSet::new();
-        for src in sources {
+        for src in &sources {
             // As the compiler reads it: a Windows checkout has CRLF, and `\` before CR
             // wouldn't read as a line continuation.
             let src = &src.replace("\r\n", "\n");

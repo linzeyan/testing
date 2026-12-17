@@ -9,7 +9,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 use crate::window::ApiWindow;
 
 /// A workspace of its own with one request, `users`, going to `url`.
-fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
+pub(crate) fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
     let dir = std::env::temp_dir().join(format!("apitool-gpui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::open(dir).unwrap();
@@ -20,7 +20,10 @@ fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
     (ws, path)
 }
 
-fn open(ws: Workspace, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ApiWindow>) {
+pub(crate) fn open(
+    ws: Workspace,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Root>, Entity<ApiWindow>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::window::bind(cx);
@@ -38,7 +41,7 @@ fn open(ws: Workspace, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<A
     (handle, view.unwrap())
 }
 
-fn settle(handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+pub(crate) fn settle(handle: WindowHandle<Root>, cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -108,7 +111,7 @@ fn send_shows_the_status_and_the_body(cx: &mut TestAppContext) {
     assert!(body.contains("\"id\": 1"), "{body}");
 }
 
-fn show(
+pub(crate) fn show(
     view: &Entity<ApiWindow>,
     path: PathBuf,
     handle: WindowHandle<Root>,
@@ -122,7 +125,7 @@ fn show(
 }
 
 /// Replaces the URL bar's text the way a paste does.
-fn paste_url(
+pub(crate) fn paste_url(
     view: &Entity<ApiWindow>,
     text: &str,
     handle: WindowHandle<Root>,
@@ -138,19 +141,23 @@ fn paste_url(
     settle(handle, cx);
 }
 
-fn press(key: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+pub(crate) fn press(key: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| window.press(key, cx))
         .unwrap();
     settle(handle, cx);
 }
 
-fn click(id: &'static str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+pub(crate) fn click(id: &'static str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| window.click(id, cx))
         .unwrap();
     settle(handle, cx);
 }
 
-fn saved_url(view: &Entity<ApiWindow>, path: &std::path::Path, cx: &mut TestAppContext) -> String {
+pub(crate) fn saved_url(
+    view: &Entity<ApiWindow>,
+    path: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> String {
     view.read_with(cx, |v, _| v.wb.ws.load_request(path).unwrap().url)
 }
 
@@ -266,7 +273,7 @@ fn cmd_enter_and_enter_send(cx: &mut TestAppContext) {
     }
 }
 
-fn type_into(
+pub(crate) fn type_into(
     input: gpui_kit::EntityId,
     text: &str,
     handle: WindowHandle<Root>,
@@ -382,4 +389,88 @@ fn picking_graphql_makes_the_body_a_query(cx: &mut TestAppContext) {
         (d.method.clone(), query)
     });
     assert_eq!((method.as_str(), query), ("GRAPHQL", true));
+}
+
+pub(crate) fn draft(
+    view: &Entity<ApiWindow>,
+    cx: &mut TestAppContext,
+) -> apitool_core::model::Request {
+    view.read_with(cx, |v, _| v.wb.open.as_ref().unwrap().draft.clone())
+}
+
+/// Typing a key and a value into the blank row of Params makes a query parameter, and the
+/// URL takes it, as in Postman; unticking it takes it out of the URL again.
+#[gpui_kit::test]
+fn a_param_typed_in_the_table_goes_into_the_url(cx: &mut TestAppContext) {
+    let (ws, path) = workspace("params", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    let key = view.read_with(cx, |v, cx| v.params.read(cx).field(None, 0));
+    type_into(key, "page", handle, cx);
+    let value = view.read_with(cx, |v, cx| v.params.read(cx).field(Some(0), 1));
+    type_into(value, "2", handle, cx);
+    let url = view.read_with(cx, |v, cx| v.url.read(cx).value().to_string());
+    assert_eq!(url, "https://example.test/users?page=2");
+    assert_eq!(draft(&view, cx).params[0].key, "page");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click((gpui_kit::SharedString::from("params-on"), 0usize), cx)
+    })
+    .unwrap();
+    settle(handle, cx);
+    let url = view.read_with(cx, |v, cx| v.url.read(cx).value().to_string());
+    assert_eq!(url, "https://example.test/users");
+    assert!(!draft(&view, cx).params[0].enabled);
+}
+
+/// A query typed in the URL fills the Params table, and Remove takes a row out of both.
+#[gpui_kit::test]
+fn the_url_query_fills_the_params_table(cx: &mut TestAppContext) {
+    let (ws, path) = workspace("query", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    paste_url(&view, "https://example.test/users?a=1&b=2", handle, cx);
+    let rows = view.read_with(cx, |v, cx| v.params.read(cx).rows(cx));
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|r| (r.key.as_str(), r.value.as_str()))
+        .collect();
+    assert_eq!(keys, [("a", "1"), ("b", "2")]);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click((gpui_kit::SharedString::from("params-remove"), 0usize), cx)
+    })
+    .unwrap();
+    settle(handle, cx);
+    let url = view.read_with(cx, |v, cx| v.url.read(cx).value().to_string());
+    assert_eq!(url, "https://example.test/users?b=2");
+}
+
+/// Headers take pasted `key: value` lines in Bulk Edit, and a line starting `//` is off.
+#[gpui_kit::test]
+fn headers_take_pasted_lines_in_bulk_edit(cx: &mut TestAppContext) {
+    let (ws, path) = workspace("bulk", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    view.update(cx, |v, cx| {
+        v.pick_req_tab(apitool_core::workbench::tabs::ReqTab::Headers, cx)
+    });
+    settle(handle, cx);
+    click_id(gpui_kit::SharedString::from("headers-bulk"), handle, cx);
+    let bulk = view.read_with(cx, |v, cx| v.headers.read(cx).bulk().unwrap());
+    type_into(bulk, "X-Id: 7\n// X-Off: 1", handle, cx);
+    let headers = draft(&view, cx).headers;
+    let got: Vec<_> = (headers.iter())
+        .map(|h| (h.key.as_str(), h.value.as_str(), h.enabled))
+        .collect();
+    assert_eq!(got, [("X-Id", "7", true), ("X-Off", "1", false)]);
+}
+
+pub(crate) fn click_id(
+    id: impl Into<gpui_kit::ElementId>,
+    handle: WindowHandle<Root>,
+    cx: &mut TestAppContext,
+) {
+    let id = id.into();
+    cx.update_window(handle.into(), |_, window, cx| window.click(id, cx))
+        .unwrap();
+    settle(handle, cx);
 }

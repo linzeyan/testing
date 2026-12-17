@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use gpui_kit::{AssetSource, Result, SharedString};
 
 mod dialog;
+mod kv;
+mod request;
 mod sidebar;
 mod theme;
 mod window;

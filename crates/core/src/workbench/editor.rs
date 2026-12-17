@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::graphql;
-use crate::i18n::{fill, t, tf};
+use crate::i18n::{fill, n_, t, tf};
 use crate::model::{self, KeyValue, Request, Source};
 use crate::store::Workspace;
 use crate::stream;
@@ -341,3 +341,23 @@ pub fn fit_body(draft: &mut Request) -> bool {
     };
     gql
 }
+
+pub const BULK_HINT: &str = n_("key: value, one per line; // in front turns a line off");
+
+pub const VARS_HINT: &str = n_(
+    "Each row sets a variable from the response, before the scripts and Asserts run, so \
+    they can use it. Key: the variable, e.g. token. Value: what to take, as in Asserts: \
+    res.body.access_token, res.body.items[0].id, res.headers['x-request-id'], res.status. \
+    It goes to the selected environment (the globals when there is none), as \
+    pm.environment.set does. A row that fails or finds nothing shows up under Tests.",
+);
+
+pub const ASSERTS_HINT: &str = n_(
+    "Key: what to check, e.g. res.status, res.body.items.length, \
+    res.body[0].id, res.headers['content-type'], res.responseTime.\n\
+    Value: an operator and what to compare with, e.g. eq 200, neq, gt 0, gte, lt 500, lte, \
+    in 200,201, notIn, contains ok, notContains, length 3, matches ^ok, notMatches, \
+    startsWith, endsWith, between 1,10, isEmpty, isNotEmpty, isNull, isUndefined, isDefined, \
+    isTruthy, isFalsy, isJson, isNumber, isString, isBoolean, isArray; no operator is eq. \
+    {{variables}} work. Each row shows up under Tests.",
+);
