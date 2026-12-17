@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
@@ -8,7 +8,6 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 
 use crate::appearance::Appearance;
 use crate::codeedit::MAX_HITS;
-use crate::cookies::Jar;
 use crate::graphql::{self, Operation};
 use crate::http;
 use crate::i18n::{fill, n_, t, tf};
@@ -222,116 +221,8 @@ impl App {
     }
 
     pub fn new(ws: Workspace, renderer: String) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let state = ws.load_state();
-        crate::logfile::set_level(state.log_level);
-        crate::auth::import(&ws.load_tokens());
-        let mut app = Self {
-            wb: Workbench {
-                tree: Vec::new(),
-                names: HashMap::new(),
-                statuses: ws.last_statuses(),
-                envs: ws.env_names(),
-                history: ws.load_history(),
-                show_history: false,
-                history_filter: String::new(),
-                tree_filter: String::new(),
-                tree_picked: Vec::new(),
-                reveal: None,
-                closed: Vec::new(),
-                repeat: None,
-                repeat_secs: 5,
-                cookies: Arc::new(Jar::from_json(&ws.load_cookies())),
-                saved_grants: crate::auth::grants(),
-                cookie_manager: false,
-                code: false,
-                code_lang: state.code_lang,
-                mcp_window: state.mcp_window,
-                mcp_bind_host: state.mcp_bind_host,
-                mcp_bind_port: state.mcp_bind_port,
-                mcp_rebind: false,
-                mcp: None,
-                mcp_client: 0,
-                remote: state.remote,
-                remote_token: String::new(),
-                remote_token_saved: ws.has_sync_secret(crate::store::SYNC_TOKEN),
-                remote_passphrase: String::new(),
-                remote_passphrase_saved: ws.has_sync_secret(crate::store::SYNC_PASSPHRASE),
-                syncing: false,
-                synced_at: None,
-                sync_auto: false,
-                wrap_response: state.wrap_response,
-                side_by_side: !state.stacked,
-                hide_sidebar: state.hide_sidebar,
-                hide_response: state.hide_response,
-                env_colors: state.env_colors.clone(),
-                recent_filters: state.recent_filters.clone(),
-                raw_types: state.raw_types.clone(),
-                appearance: state.appearance.clone(),
-                log_level: state.log_level,
-                forget_responses: state.forget_responses,
-                updates: state.updates.clone(),
-                update: Update::Idle,
-                auto_update: false,
-                settings: false,
-                settings_tab: SettingsTab::General,
-                mock: None,
-                ws,
-                active_env: None,
-                vars: HashMap::new(),
-                globals: HashMap::new(),
-                secrets: HashSet::new(),
-                quick_look: false,
-                open: None,
-                tree_folder: None,
-                tree_focus: false,
-                tabs: Vec::new(),
-                req_tab: ReqTab::Params,
-                script_tab: ScriptTab::Post,
-                resp_tab: RespTab::Body,
-                response: None,
-                pending: Vec::new(),
-                prompted: HashMap::new(),
-                answers: None,
-                stream: None,
-                compose: Compose::default(),
-                grpc_methods: None,
-                explorer: Explorer {
-                    replace: state.gql_replace,
-                    blank: state.gql_blank,
-                    ..Default::default()
-                },
-                load: None,
-                status: String::new(),
-                logged_status: String::new(),
-                dialog: None,
-                env_editor: None,
-                folders: Vec::new(),
-                folder_at: 0,
-                folder_shown: false,
-                runner: None,
-                failed: String::new(),
-                status_since: (String::new(), Instant::now()),
-                runner_shown: false,
-                capture: None,
-                capture_shown: false,
-                run_orders: state.run_orders.clone(),
-                run_options: state.run_options.clone(),
-                next_run_id: 0,
-                network: state.network,
-                network_editor: None,
-                kept_drafts: Vec::new(),
-                drafts_due: None,
-                // One worker is plenty for interactive use; each tokio worker costs a stack.
-                rt: tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime"),
-                client: crate::workbench::SharedClient::default(),
-                tx,
-                rx,
-            },
+        Self {
+            wb: Workbench::new(ws),
             narrow: false,
             crowded: false,
             in_title_bar: false,
@@ -347,20 +238,7 @@ impl App {
             slow_frames: (0, 0.0, None),
             renderer,
             painted: Default::default(),
-        };
-        app.wb.set_tree(app.wb.ws.tree());
-        app.wb.sync();
-        let env = state.active_env.filter(|e| app.wb.envs.contains(e));
-        app.wb.set_env(env);
-        let tabs = state.tabs.into_iter().filter(|p| app.wb.ws.exists(p));
-        app.wb.tabs = tabs.map(|p| Tab::new(p, false)).collect();
-        app.wb.restore_drafts();
-        if let Some(path) = state.open.filter(|p| app.wb.ws.exists(p)) {
-            app.wb.activate(path, true);
         }
-        // Left pointing at a capture that's gone: apitool was killed while capturing.
-        app.wb.restore_system_proxy();
-        app
     }
 
     /// The keys added after the first ones (#15), taken before Ctrl+S, Ctrl+Enter and
@@ -19796,7 +19674,7 @@ mod ui_tests {
         assert!(h.state().wb.dialog.is_none() && !h.state().wb.syncing);
 
         ws.create_request(&ws.collections(), "pulled").unwrap();
-        let jar = crate::cookies::Jar::default();
+        let jar = apitool_core::cookies::Jar::default();
         let site = reqwest::Url::parse("http://h.test/").unwrap();
         jar.set(&site, "sid", "pulled-c00kie").unwrap();
         ws.save_cookies(&jar.to_json().unwrap()).unwrap();
