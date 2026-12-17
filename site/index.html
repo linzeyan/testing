@@ -167,6 +167,9 @@ scoop install linzeyan/apitool</pre>
     </div>
     <p class="note">每個壓縮檔都包含 <code>apitool</code>（GUI）與 <code>apitool-cli</code>（執行器、文件、模擬伺服器與 MCP 伺服器）。</p>
     <div class="stack" style="margin-top:28px">
+      <p>有 GPU 的電腦也可以改用 GPUI 版 <code>apitool-gpui</code>：同一個工作區、同樣的功能與快捷鍵，改用 <a href="https://gpui.rs">GPUI</a> 繪製。每次發版與上面的壓縮檔並列，檔名把 <code>apitool-</code> 換成 <code>apitool-gpui-</code>，例如 <code>apitool-gpui-v&lt;version&gt;-aarch64-apple-darwin.tar.gz</code>；它從自己的壓縮檔更新。VDI 請用上面的 egui 版。</p>
+    </div>
+    <div class="stack" style="margin-top:28px">
       <p>以 stable Rust 從原始碼建置：</p>
 <pre class="block">cargo build --release --locked   <span class="c"># target/release/apitool and apitool-cli</span></pre>
     </div>

@@ -50,6 +50,18 @@ To build from source with stable Rust:
 cargo build --release --locked   # target/release/apitool and apitool-cli
 ```
 
+### GPUI edition
+
+`apitool-gpui` is the same app drawn with [GPUI](https://gpui.rs) instead of egui: the
+same workspace, features and shortcuts, for machines with a GPU rather than for VDI. Its
+archives sit beside the egui ones on each release, named `apitool-gpui-v<version>-<target>`
+(`.zip` on Windows, `.tar.gz` elsewhere), each with `apitool-gpui` and `apitool-cli`. It
+updates itself from its own archives, and opens the same workspace folder as the egui edition.
+
+```sh
+cargo build --release --locked -p apitool-gpui   # target/release/apitool-gpui
+```
+
 ## Protocols
 
 | Protocol | Notes |

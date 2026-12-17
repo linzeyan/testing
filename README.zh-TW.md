@@ -48,6 +48,17 @@ apitool 預設每天檢查一次新版本，找到時會提供原地安裝，下
 cargo build --release --locked   # target/release/apitool and apitool-cli
 ```
 
+### GPUI 版
+
+`apitool-gpui` 是同一個 app 改用 [GPUI](https://gpui.rs) 繪製，取代 egui：工作區、功能與快捷鍵
+都相同，給有 GPU 的電腦用，不是給 VDI 用。每次發版的壓縮檔與 egui 版並列，檔名為
+`apitool-gpui-v<version>-<target>`（Windows 是 `.zip`，其他是 `.tar.gz`），內含 `apitool-gpui` 與
+`apitool-cli`。它從自己的壓縮檔更新，開的工作區資料夾與 egui 版相同。
+
+```sh
+cargo build --release --locked -p apitool-gpui   # target/release/apitool-gpui
+```
+
 ## 通訊協定
 
 | 協定 | 說明 |
