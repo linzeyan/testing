@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,12 +21,19 @@ use crate::model::{
 };
 use crate::net::{self, Network, ProxyMode};
 use crate::runner::{self, Outcome, RunItem, RunOptions, RunPlan, Vars};
-use crate::script::{Changes, TestResult};
+use crate::script::Changes;
 use crate::store::{self, HistoryEntry, Node, State, Synced, Workspace};
 use crate::stream::{self, Event};
 use crate::syntax::{Kind, Lang};
 use crate::varedit::{self, Complete, Picked, clip, var_edit};
 use crate::workbench::log::{Log, LogFilter};
+use crate::workbench::response::{
+    Find, LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
+    remember, shown_view, unhide, wrap_rows,
+};
+
+type ResponseView = crate::workbench::response::ResponseView<egui::TextureHandle>;
+type Shown = crate::workbench::response::Shown<egui::TextureHandle>;
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Below this workbench width (logical px) the response goes under the request: each half
@@ -539,163 +546,6 @@ struct Explorer {
     vars_json: bool,
     /// Variables and fields added start empty, not random (kept in the workspace state).
     blank: bool,
-}
-
-struct ResponseView {
-    head: http::Response,
-    /// Body as displayed (pretty-printed when JSON); `head.body` is emptied to avoid a 2nd copy.
-    text: String,
-    /// A JSON body's other form for the Pretty/Raw switch: as received while `text` is
-    /// pretty, and the other way round. None when the body isn't valid JSON.
-    other: Option<String>,
-    pretty: bool,
-    /// Colour JSON tokens (also when it's cut and no longer parses).
-    json: bool,
-    raw_size: usize,
-    line_starts: Vec<usize>,
-    /// Visual rows for word wrap at a given width in columns, see `wrap_rows`.
-    wrapped: Option<(usize, Vec<Row>)>,
-    /// Folded JSON blocks, opening line → closing line (0-based).
-    folds: BTreeMap<usize, usize>,
-    /// A binary body or an SVG decoded for the preview, with its size in pixels; on first
-    /// show.
-    image: Option<Result<(egui::TextureHandle, [u32; 2]), String>>,
-    /// An SVG drawn rather than shown as text.
-    preview: bool,
-    /// A PDF's page on show (0-based) and its number of pages, known once drawn.
-    page: usize,
-    pages: usize,
-    find: Find,
-    /// The JSON filter as typed, the one `text` shows the result of, and why it can't apply.
-    filter: String,
-    applied: String,
-    filter_error: String,
-    /// The body as shown before a filter replaced `text`.
-    unfiltered: Option<String>,
-    /// What its Set-Cookie headers set, read once: Max-Age counts from when it came.
-    cookies: Vec<crate::cookies::Row>,
-    /// Over `LARGE_BODY`: `text` is the body as received, not laid out until "Show
-    /// anyway"; true if its type is one shown raw.
-    held: Option<bool>,
-}
-
-impl Find {
-    /// The options stay as they were, as in an editor's find.
-    fn close(&mut self) {
-        *self = Find {
-            case: self.case,
-            word: self.word,
-            regex: self.regex,
-            ..Default::default()
-        };
-    }
-}
-
-impl ResponseView {
-    fn set_pretty(&mut self, pretty: bool) {
-        if pretty == self.pretty {
-            return;
-        }
-        let Some(other) = &mut self.other else { return };
-        if let Some(body) = self.unfiltered.take() {
-            self.text = body;
-        }
-        std::mem::swap(&mut self.text, other);
-        self.pretty = pretty;
-        self.apply_filter();
-    }
-
-    /// Shows what the filter selects in place of the body (pretty JSON); an empty filter
-    /// brings the body back. Also re-derives what depends on `text`.
-    fn apply_filter(&mut self) {
-        self.applied = self.filter.clone();
-        self.filter_error.clear();
-        if let Some(body) = self.unfiltered.take() {
-            self.text = body;
-        }
-        let query = self.filter.trim();
-        if !query.is_empty() {
-            // The filter bar is only there for JSON and XML, the bodies with a Pretty form.
-            let picked = match self.json {
-                true => serde_json::from_str(self.raw())
-                    .map_err(|e| e.to_string())
-                    .and_then(|json| crate::jsonpath::select(&json, query))
-                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
-                false => crate::xpath::select(self.raw(), query)
-                    .map(|xml| http::pretty_xml(&xml).unwrap_or(xml)),
-            };
-            match picked {
-                Ok(shown) => self.unfiltered = Some(std::mem::replace(&mut self.text, shown)),
-                Err(e) => self.filter_error = e,
-            }
-        }
-        self.line_starts = line_starts(&self.text);
-        self.wrapped = None;
-        self.folds.clear();
-        self.find = Find::default();
-    }
-
-    /// Lays a held body out as any other.
-    fn reveal(&mut self) {
-        let Some(raw) = self.held.take() else { return };
-        if let Some(pretty) = prettified(&self.head, &self.text, self.json) {
-            self.other = Some(std::mem::replace(&mut self.text, pretty));
-            self.pretty = true;
-        }
-        self.line_starts = line_starts(&self.text);
-        if raw {
-            self.set_pretty(false);
-        }
-    }
-
-    /// The body as the server sent it.
-    fn raw(&self) -> &str {
-        match (&self.other, self.pretty) {
-            (Some(raw), true) => raw,
-            _ => self.unfiltered.as_deref().unwrap_or(&self.text),
-        }
-    }
-}
-
-/// One visual row of a wrapped body.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Row {
-    start: usize,
-    /// 1-based, on the first row of each line; 0 on the rows it wraps onto.
-    line: u32,
-    /// The row starts inside a JSON string, for colouring.
-    in_string: bool,
-}
-
-/// Find-in-body state. Lives in the view; a resend carries the query over, not the hits.
-#[derive(Default)]
-struct Find {
-    /// The find row shows under the response bar.
-    open: bool,
-    /// Put the cursor in the query on the next draw.
-    focus: bool,
-    query: String,
-    case: bool,
-    word: bool,
-    regex: bool,
-    /// The query and options `hits` were computed for; recomputed only when they change.
-    searched: (String, bool, bool, bool),
-    /// Byte ranges of matches in `ResponseView::text`.
-    hits: Vec<std::ops::Range<usize>>,
-    /// Why the pattern can't be used.
-    error: Option<String>,
-    current: usize,
-    /// Scroll the body to `current` on the next frame.
-    scroll: bool,
-}
-
-/// What the response pane shows for the last run of the open request.
-struct Shown {
-    result: Result<ResponseView, String>,
-    tests: Vec<TestResult>,
-    logs: Vec<String>,
-    /// Its id in the request's response history.
-    past: Option<i64>,
 }
 
 enum NameKind {
@@ -3293,100 +3143,6 @@ fn pick_file(current: &str, filters: &[(&str, &[&str])], save: bool) -> Option<S
     Some(shown.display().to_string())
 }
 
-/// "application/json" from "application/json; charset=utf-8".
-fn media_type(head: &http::Response) -> String {
-    let value = (head.headers.iter())
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map_or("", |(_, v)| v.as_str());
-    let media = value.split(';').next().unwrap_or_default();
-    media.trim().to_ascii_lowercase()
-}
-
-/// As the user last chose for its content type: Raw if they switched to it.
-/// Text bodies past this wait for "Show anyway", as in Insomnia: re-indenting, indexing
-/// lines and colouring take a moment and a few copies of the body. Saving needs none of it.
-const LARGE_BODY: usize = 5 << 20;
-
-fn shown_view(head: http::Response, raw_types: &[String]) -> ResponseView {
-    let raw = raw_types.contains(&media_type(&head));
-    let mut view = into_view(head);
-    match &mut view.held {
-        Some(held) => *held = raw,
-        None if raw => view.set_pretty(false),
-        None => {}
-    }
-    view
-}
-
-fn prettified(head: &http::Response, body: &str, json: bool) -> Option<String> {
-    let xml = !json && (head.headers.iter()).any(|(k, v)| k == "content-type" && v.contains("xml"));
-    match (json, xml) {
-        (true, _) => http::pretty_json(body),
-        (_, true) => http::pretty_xml(body),
-        _ => None,
-    }
-}
-
-fn into_view(mut head: http::Response) -> ResponseView {
-    let body = std::mem::take(&mut head.body);
-    let raw_size = head.bytes.as_ref().map_or(body.len(), Vec::len);
-    let json = head.is_json() || body.trim_start().starts_with(['{', '[']);
-    let held = (head.bytes.is_none() && body.len() > LARGE_BODY).then_some(false);
-    let pretty = match held {
-        Some(_) => None,
-        None => prettified(&head, &body, json),
-    };
-    let (text, other) = match pretty {
-        Some(pretty) => (pretty, Some(body)),
-        None => (body, None),
-    };
-    // Drawn first, as Postman's Preview does; Pretty and Raw show the XML.
-    let preview = held.is_none() && head.bytes.is_none() && external_type(&head) == Some("svg");
-    // The last redirect's target answered with these headers.
-    let url = (head.sent.hops.last()).map_or(&head.sent.url, |(_, to)| to);
-    let cookies = reqwest::Url::parse(url)
-        .map(|url| crate::cookies::from_response(&head.headers, &url))
-        .unwrap_or_default();
-    ResponseView {
-        cookies,
-        head,
-        line_starts: match held {
-            Some(_) => Vec::new(),
-            None => line_starts(&text),
-        },
-        held,
-        text,
-        pretty: other.is_some(),
-        other,
-        json,
-        raw_size,
-        wrapped: None,
-        folds: BTreeMap::new(),
-        image: None,
-        preview,
-        page: 0,
-        pages: 0,
-        find: Find::default(),
-        filter: String::new(),
-        applied: String::new(),
-        filter_error: String::new(),
-        unfiltered: None,
-    }
-}
-
-/// Bodies up to this size are filtered as the path is typed; past it, each run re-parses a
-/// big body (a transient several times its size), so Enter applies the filter instead.
-const LIVE_FILTER_MAX: usize = 1 << 20;
-
-const MAX_RECENT_FILTERS: usize = 10;
-
-/// To the front, once.
-fn remember(recent: &mut Vec<String>, path: &str) {
-    recent.retain(|r| r != path);
-    recent.insert(0, path.to_owned());
-    recent.truncate(MAX_RECENT_FILTERS);
-}
-
 fn filter_bar(ui: &mut egui::Ui, view: &mut ResponseView, recent: &mut Vec<String>) {
     ui.horizontal(|ui| {
         let edit = ui.add(
@@ -3440,170 +3196,6 @@ fn filter_bar(ui: &mut egui::Ui, view: &mut ResponseView, recent: &mut Vec<Strin
             ui.weak(t("Enter to apply"));
         }
     });
-}
-
-/// The line that closes the `{`/`[` ending line `open`, found by indentation: pretty JSON
-/// puts the closing bracket at the opening line's indent. None if `open` opens nothing.
-/// The JSONPath of the value on `line` (0-based) of pretty JSON (`http::pretty_json`: one
-/// key or element per line), every array index as `[*]`: clicked on one item's field, the
-/// filter shows that field of them all. None for the root, a closing bracket, or a key
-/// neither quote can hold.
-fn json_path_at(text: &str, line_starts: &[usize], line: usize) -> Option<String> {
-    // Per open container: whether it's an array, and the step that led into it.
-    let mut stack: Vec<(bool, String)> = Vec::new();
-    for i in 0..=line {
-        let end = line_starts.get(i + 1).copied().unwrap_or(text.len());
-        let l = text.get(line_starts[i]..end)?.trim();
-        if l.starts_with(['}', ']']) {
-            stack.pop();
-            if i == line {
-                return None;
-            }
-            continue;
-        }
-        let step = match stack.last() {
-            None => String::new(),
-            Some((true, _)) => "[*]".to_owned(),
-            Some((false, _)) => {
-                // The key: a JSON string up to its unescaped closing quote.
-                let mut close = None;
-                let mut escaped = false;
-                for (j, c) in l.char_indices().skip(1) {
-                    match (escaped, c) {
-                        (true, _) => escaped = false,
-                        (false, '\\') => escaped = true,
-                        (false, '"') => {
-                            close = Some(j);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let key: String = serde_json::from_str(l.get(..close? + 1)?).ok()?;
-                let plain = !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "_$-".contains(c))
-                    && key != "*";
-                match (plain, key.contains('\'')) {
-                    (true, _) => format!(".{key}"),
-                    (false, false) => format!("['{key}']"),
-                    (false, true) if !key.contains('"') => format!("[\"{key}\"]"),
-                    (false, true) => return None,
-                }
-            }
-        };
-        if i == line {
-            if stack.is_empty() {
-                return None;
-            }
-            let path: String = stack.iter().map(|(_, s)| s.as_str()).collect();
-            return Some(format!("${path}{step}"));
-        }
-        if l.trim_end_matches(',').ends_with(['{', '[']) {
-            stack.push((l.trim_end_matches(',').ends_with('['), step));
-        }
-    }
-    None
-}
-
-fn fold_end(text: &str, line_starts: &[usize], open: usize) -> Option<usize> {
-    let line = |i: usize| {
-        let end = line_starts.get(i + 1).copied().unwrap_or(text.len());
-        text[line_starts[i]..end].trim_end()
-    };
-    let indent = |l: &str| l.len() - l.trim_start().len();
-    let head = line(open);
-    if !head.ends_with(['{', '[']) {
-        return None;
-    }
-    let depth = indent(head);
-    (open + 1..line_starts.len())
-        .take_while(|&i| indent(line(i)) >= depth)
-        .find(|&i| indent(line(i)) == depth && line(i).trim_start().starts_with(['}', ']']))
-}
-
-/// Folded `(open, close)` lines as hidden ranges `(first, count)`: each fold hides the
-/// lines after its opening one, its closing line included. Folds inside a folded one add
-/// nothing.
-fn hidden_ranges(folds: &BTreeMap<usize, usize>) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (&open, &close) in folds {
-        if out.last().is_some_and(|&(first, n)| open < first + n) {
-            continue;
-        }
-        out.push((open + 1, close - open));
-    }
-    out
-}
-
-/// The `shown`th visible line (or row), counting past hidden ranges.
-fn unhide(hidden: &[(usize, usize)], shown: usize) -> usize {
-    let mut i = shown;
-    for &(first, n) in hidden {
-        if i < first {
-            break;
-        }
-        i += n;
-    }
-    i
-}
-
-fn line_starts(text: &str) -> Vec<usize> {
-    std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-        .filter(|&i| i < text.len())
-        .collect()
-}
-
-/// Cuts each line into rows of `cols` columns, counting East Asian characters as two
-/// (they're drawn twice as wide). Monospace makes this exact enough to keep `show_rows`,
-/// which wrapped labels of varying height wouldn't allow. One pass over the text.
-// ponytail: "wide" is everything from U+1100 up; emoji and combining marks are off by one.
-fn wrap_rows(text: &str, line_starts: &[usize], cols: usize) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(line_starts.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for (n, &start) in line_starts.iter().enumerate() {
-        let end = line_starts.get(n + 1).copied().unwrap_or(text.len());
-        let line = text[start..end].trim_end_matches(['\n', '\r']);
-        rows.push(Row {
-            start,
-            line: n as u32 + 1,
-            in_string,
-        });
-        let mut used = 0;
-        // Where the row can break between words instead: the start of its last word, the
-        // columns before it and the string state there. Never in the indentation.
-        let (mut word, mut text, mut prev) = (None, false, '\0');
-        for (i, c) in line.char_indices() {
-            let w = if c as u32 >= 0x1100 { 2 } else { 1 };
-            if c != ' ' && prev == ' ' && text {
-                word = Some((i, used, in_string));
-            }
-            // A space may hang past the edge, as in a browser.
-            if used + w > cols && c != ' ' {
-                let (at, before, in_string) = word.take().unwrap_or((i, used, in_string));
-                rows.push(Row {
-                    start: start + at,
-                    line: 0,
-                    in_string,
-                });
-                used -= before;
-            }
-            used += w;
-            text |= c != ' ';
-            prev = c;
-            match c {
-                _ if escaped => escaped = false,
-                '\\' if in_string => escaped = true,
-                '"' => in_string = !in_string,
-                _ => {}
-            }
-        }
-        // Valid JSON has no raw newline in a string; don't let a stray quote colour the rest.
-        in_string = false;
-    }
-    rows
 }
 
 /// JSON tokens on one row as (end byte, kind), for colouring. Works a row at a time, so
@@ -16628,19 +16220,6 @@ fn find_bar(ui: &mut egui::Ui, view: &mut ResponseView) {
     }
 }
 
-/// The file extension for a body a browser shows better than this pane: HTML, PDF, SVG.
-fn external_type(head: &http::Response) -> Option<&'static str> {
-    let content_type = (head.headers.iter())
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map_or("", |(_, v)| v.as_str());
-    match content_type {
-        c if c.contains("html") => Some("html"),
-        c if c.contains("pdf") => Some("pdf"),
-        c if c.contains("svg") => Some("svg"),
-        _ => None,
-    }
-}
-
 /// A body that isn't text, or an SVG in Preview: shown when it's a picture, else only
 /// its size.
 fn binary_body(ui: &mut egui::Ui, view: &mut ResponseView, save_file: &mut bool) {
@@ -17446,6 +17025,8 @@ mod ui_tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
+    use crate::script::TestResult;
+    use crate::workbench::response::{LARGE_BODY, into_view};
 
     fn workspace(name: &str) -> Workspace {
         let dir = std::env::temp_dir().join(format!("apitool-ui-{name}-{}", std::process::id()));
@@ -21570,47 +21151,6 @@ mod ui_tests {
     }
 
     #[test]
-    fn json_paths_of_lines_quote_odd_keys_and_skip_brackets() {
-        let text =
-            http::pretty_json(r#"{"a b":{"it's":[1,{"x.y":true}],"ok":{}},"z":[]}"#).unwrap();
-        let starts = line_starts(&text);
-        let paths: Vec<_> = (0..starts.len())
-            .map(|i| json_path_at(&text, &starts, i))
-            .collect();
-        let want = [
-            None,
-            Some("$['a b']"),
-            Some("$['a b'][\"it's\"]"),
-            Some("$['a b'][\"it's\"][*]"),
-            Some("$['a b'][\"it's\"][*]"),
-            Some("$['a b'][\"it's\"][*]['x.y']"),
-            None,
-            None,
-            Some("$['a b'].ok"),
-            None,
-            Some("$.z"),
-            None,
-        ];
-        assert_eq!(paths, want.map(|p| p.map(String::from)), "{text}");
-        // Each path selects what its line holds.
-        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let x = crate::jsonpath::select(&doc, want[5].unwrap()).unwrap();
-        assert_eq!(x, serde_json::json!([true]));
-    }
-
-    #[test]
-    fn a_filter_used_again_moves_to_the_front_and_the_list_stays_short() {
-        let mut recent = Vec::new();
-        for i in 0..12 {
-            remember(&mut recent, &format!("$.f{i}"));
-        }
-        remember(&mut recent, "$.f5");
-        assert_eq!(recent.len(), MAX_RECENT_FILTERS);
-        assert_eq!(&recent[..3], ["$.f5", "$.f11", "$.f10"]);
-        assert_eq!(recent.iter().filter(|r| *r == "$.f5").count(), 1);
-    }
-
-    #[test]
     fn a_json_filter_narrows_the_body_but_save_keeps_it_whole() {
         let mut h = with_request("json-filter");
         let body = r#"{"items":[{"id":1},{"id":2}]}"#;
@@ -21960,7 +21500,7 @@ mod ui_tests {
         assert_eq!(content_type(&h), None, "plain text needs no header");
 
         // An XML response reads indented; Raw is what came.
-        let view = into_view(http::Response {
+        let view: ResponseView = into_view(http::Response {
             status: 200,
             reason: "OK".into(),
             version: "HTTP/1.1".into(),
@@ -22353,24 +21893,6 @@ mod ui_tests {
         h.run();
         assert!(visible(&h, r#"    "x": "NEEDLE","#));
         assert_eq!(h.get_all_by_label("Unfold").count(), 1, "list stays folded");
-    }
-
-    #[test]
-    fn folds_map_visible_rows_past_hidden_ones() {
-        let text = "{\n  \"a\": [\n    1\n  ],\n  \"b\": {}\n}";
-        let starts = line_starts(text);
-        assert_eq!(fold_end(text, &starts, 0), Some(5));
-        assert_eq!(fold_end(text, &starts, 1), Some(3));
-        // `{}` closes on its own line: nothing to fold.
-        assert_eq!(fold_end(text, &starts, 4), None);
-        let folds = BTreeMap::from([(0, 5), (1, 3)]);
-        // The inner fold is inside the outer one and adds nothing.
-        assert_eq!(hidden_ranges(&folds), [(1, 5)]);
-        let folds = BTreeMap::from([(1, 3)]);
-        let hidden = hidden_ranges(&folds);
-        assert_eq!(hidden, [(2, 2)]);
-        let shown: Vec<_> = (0..4).map(|v| unhide(&hidden, v)).collect();
-        assert_eq!(shown, [0, 1, 4, 5]);
     }
 
     #[test]
@@ -23714,48 +23236,6 @@ mod ui_tests {
         assert_eq!(json_tokens(r#"ue", 1"#, true)[0], (3, Str));
     }
 
-    /// Wrapped rows keep `show_rows` usable: each holds at most `cols` columns (CJK
-    /// counting two), only a line's first row is numbered, and a row cut inside a
-    /// string knows it.
-    #[test]
-    fn long_lines_wrap_into_numbered_rows() {
-        let text = "{\"a\": \"0123456789\"}\n中文中文中文\n";
-        let rows = wrap_rows(text, &line_starts(text), 8);
-        let shown: Vec<(&str, u32, bool)> = (0..rows.len())
-            .map(|i| {
-                let end = rows.get(i + 1).map_or(text.len(), |r| r.start);
-                (
-                    text[rows[i].start..end].trim_end(),
-                    rows[i].line,
-                    rows[i].in_string,
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                ("{\"a\":", 1, false),
-                ("\"0123456", 0, false),
-                ("789\"}", 0, true),
-                ("中文中文", 2, false),
-                ("中文", 0, false),
-            ]
-        );
-        // Between words when there's room, not inside one; never after the indentation, and
-        // not before a space (it hangs instead).
-        let text = "aa bbbb cc\n    aaaaaaaa\naaaaaa bb\n";
-        let rows = wrap_rows(text, &line_starts(text), 6);
-        let starts: Vec<usize> = rows.iter().map(|r| r.start).collect();
-        assert_eq!(starts, [0, 3, 8, 11, 17, 24, 31]);
-        let text = "\"aa bbbbbb\"";
-        let rows = wrap_rows(text, &line_starts(text), 6);
-        assert_eq!(
-            (rows[1].start, rows[1].in_string),
-            (4, true),
-            "a word inside a string"
-        );
-    }
-
     /// The response toolbar: Raw shows the body as received and Pretty brings the
     /// indented one back; Wrap is kept across restarts; Save… writes what the server
     /// sent to the path given, Enter confirming.
@@ -24035,11 +23515,11 @@ mod ui_tests {
             sent: Default::default(),
             bytes: None,
         };
-        let mut view = shown_view(head(body), &["application/json".into()]);
+        let mut view: ResponseView = shown_view(head(body), &["application/json".into()]);
         assert_eq!(view.held, Some(true));
         view.reveal();
         assert!(!view.pretty && view.other.is_some());
-        assert_eq!(into_view(head("{}".into())).held, None);
+        assert_eq!(into_view::<()>(head("{}".into())).held, None);
     }
 
     /// An image response shows as one, and Save… writes the very bytes that came: read as
