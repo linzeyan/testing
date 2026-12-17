@@ -19,6 +19,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::body::BodyFields;
+use crate::graphql::GqlFields;
 use crate::kv::KvTable;
 use crate::theme;
 
@@ -55,7 +57,7 @@ pub fn bind(cx: &mut App) {
 
 pub struct ApiWindow {
     pub wb: Bench,
-    repaint: Repaint,
+    pub(crate) repaint: Repaint,
     pub tree: Entity<TreeState>,
     pub(crate) methods: HashMap<SharedString, String>,
     /// Folders the user opened in the tree, by id; kept across rebuilds.
@@ -70,6 +72,8 @@ pub struct ApiWindow {
     pub headers: Entity<KvTable>,
     pub vars: Entity<KvTable>,
     pub asserts: Entity<KvTable>,
+    pub body: BodyFields,
+    pub gql: GqlFields,
     /// The request whose draft the fields show.
     shown: Option<PathBuf>,
     /// What the response pane shows: status, body length, time.
@@ -135,7 +139,9 @@ impl ApiWindow {
                 cx,
             )
         });
-        let subscriptions = vec![
+        let (body, body_subscriptions) = BodyFields::new(window, cx);
+        let (gql, gql_subscriptions) = GqlFields::new(window, cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&url, window, Self::url_event),
             cx.subscribe(&tree, Self::tree_event),
             cx.subscribe_in(&filter, window, Self::filter_event),
@@ -147,6 +153,8 @@ impl ApiWindow {
             cx.subscribe_in(&vars, window, Self::vars_event),
             cx.subscribe_in(&asserts, window, Self::asserts_event),
         ];
+        subscriptions.extend(body_subscriptions);
+        subscriptions.extend(gql_subscriptions);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -164,6 +172,8 @@ impl ApiWindow {
             headers,
             vars,
             asserts,
+            body,
+            gql,
             shown: None,
             shown_response: None,
             focus,
@@ -246,6 +256,8 @@ impl ApiWindow {
             self.shown_response = key;
         }
         self.sync_request(window, cx);
+        self.sync_body(window, cx);
+        self.sync_graphql(window, cx);
         self.sync_dialog(window, cx);
     }
 
@@ -405,6 +417,7 @@ impl Render for ApiWindow {
         let main = match self.wb.open {
             Some(_) => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()

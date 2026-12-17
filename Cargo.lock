@@ -565,6 +565,8 @@ dependencies = [
  "apitool-core",
  "futures",
  "gpui-kit",
+ "lsp-types",
+ "serde_json",
 ]
 
 [[package]]

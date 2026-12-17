@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+mod body;
 mod dialog;
+mod graphql;
 mod kv;
 mod request;
 mod sidebar;

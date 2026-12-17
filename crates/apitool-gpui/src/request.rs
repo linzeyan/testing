@@ -358,6 +358,7 @@ impl ApiWindow {
                 .child(self.asserts.clone())
                 .child(note(t(ASSERTS_HINT)))
                 .into_any_element(),
+            ReqTab::Body => self.body_tab(cx),
             _ => div().into_any_element(),
         }
     }

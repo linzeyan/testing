@@ -23,11 +23,15 @@ use crate::stream::{self, Event};
 use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::actions::follow;
 use crate::workbench::background::capture_view;
+use crate::workbench::body::{
+    BINARY_KINDS, BODY_KINDS, RAW_TYPES, binary_kind, binary_switched, body_kind, raw_type,
+    set_raw_type, switch_body,
+};
 use crate::workbench::dialogs::{Dialog, Doomed, NameKind, TreeAction};
 use crate::workbench::editor::{ASSERTS_HINT, BULK_HINT, VARS_HINT};
 use crate::workbench::editor::{
-    Compose, Explorer, Format, Rpcs, VarLine, composes, from_bulk, schema_snippet, source_label,
-    streams, to_bulk, var_lines,
+    Compose, Explorer, Format, Rpcs, VarLine, composes, form_lines, from_bulk, schema_snippet,
+    source_label, streams, to_bulk,
 };
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
@@ -154,13 +158,6 @@ const ORANGE: Color32 = {
 /// unsaved edits. The Send button's blue.
 /// macOS's system blue (light), deep enough for white text on the dark theme too.
 const BLUE: Color32 = Color32::from_rgb(0, 122, 255);
-/// The raw body's languages and the Content-Type each sets; Text sends the default.
-const RAW_TYPES: [(&str, &str); 4] = [
-    ("Text", ""),
-    ("XML", "application/xml"),
-    ("HTML", "text/html"),
-    ("JavaScript", "application/javascript"),
-];
 const ENV_COLORS: [(&str, Color32); 5] = [
     (n_("Red"), RED),
     (n_("Orange"), ORANGE),
@@ -2529,7 +2526,7 @@ impl App {
                 ui.weak(t("Variables are filled in; scripts don't run."));
                 ui.separator();
                 match code {
-                    Ok(code) if code.len() > crate::varedit::MAX_EDIT => {
+                    Ok(code) if code.len() > crate::workbench::body::MAX_EDIT => {
                         ui.weak(tf("This snippet is {}: too big to show here. Copy still copies all of it.", &[&human_size(code.len())]));
                     }
                     Ok(code) => {
@@ -4352,7 +4349,7 @@ fn scope_var(
         label.on_hover_text(tf("Overridden by {}", &[&over]));
     }
     let mut out = None;
-    if edit && value.len() <= crate::varedit::MAX_EDIT {
+    if edit && value.len() <= crate::workbench::body::MAX_EDIT {
         // The text being typed lives in egui's memory, so a value reloaded meanwhile
         // doesn't overwrite it.
         let typed = id.with("typed");
@@ -6632,7 +6629,7 @@ fn json_editor(ui: &mut egui::Ui, text: &mut String, vars: &HashMap<String, Stri
         }
         // Parsing it each frame is what an uneditable body can do without.
         if !text.trim().is_empty()
-            && text.len() <= crate::varedit::MAX_EDIT
+            && text.len() <= crate::workbench::body::MAX_EDIT
             && let Some(e) = json_error(ui.ctx(), text)
         {
             // Only a hint: `{{var}}` placeholders legitimately make the raw text invalid.
@@ -6652,7 +6649,7 @@ fn json_error(ctx: &egui::Context, text: &str) -> Option<String> {
     {
         return error;
     }
-    let error = (serde_json::from_str::<serde::de::IgnoredAny>(text).err()).map(|e| e.to_string());
+    let error = crate::workbench::body::json_error(text);
     ctx.data_mut(|d| d.insert_temp(id, (hash, error.clone())));
     error
 }
@@ -6683,58 +6680,22 @@ fn body_editor(
     stash: egui::Id,
 ) -> bool {
     segmented(ui, |ui| {
-        // A type left behind is kept under `stash` (one per request) for coming back to, as
-        // Postman keeps each mode's: one stray click on None emptied a JSON body for good.
-        // JSON <-> Text moves the text instead, since that switch is usually a content-type
-        // correction. Built on a click only: the text moves over instead of being cloned
-        // every frame.
-        type Make = fn(String) -> Body;
-        // No GraphQL: that is a request type of its own (GRAPHQL), as in hoppscotch and bruno.
-        // Each with the Content-Type it goes out as: "Form" vs "Multipart" said nothing.
-        let options: [(&str, &str, Make); 6] = [
-            (t("None"), "", |_| Body::None),
-            ("JSON", "application/json", |text| Body::Json { text }),
-            (t("Text"), "text/plain", |text| Body::Text { text }),
-            (t("Form"), "application/x-www-form-urlencoded", |_| {
-                Body::Form { fields: Vec::new() }
-            }),
-            (t("Multipart"), "multipart/form-data", |_| Body::Multipart {
-                parts: Vec::new(),
-            }),
-            (t("Binary"), "application/octet-stream", |_| Body::File {
-                path: String::new(),
-            }),
-        ];
-        let now = match &*body {
-            Body::None => 0,
-            Body::Json { .. } => 1,
-            Body::Text { .. } => 2,
-            Body::Form { .. } => 3,
-            Body::Multipart { .. } => 4,
-            // Base64 and hex are Binary too, typed instead of read from a file.
-            Body::File { .. } | Body::Base64 { .. } | Body::Hex { .. } => 5,
-            Body::GraphQL { .. } => options.len(),
-        };
+        let now = body_kind(body);
         let mut chosen = None;
-        for (i, (label, mime, make)) in options.into_iter().enumerate() {
-            let mut r = selectable_label(ui, i == now, label);
+        for (i, (label, mime)) in BODY_KINDS.into_iter().enumerate() {
+            let mut r = selectable_label(ui, i == now, t(label));
             if !mime.is_empty() {
                 r = r.on_hover_text(mime);
             }
             if r.clicked() && i != now {
-                chosen = Some((i, make));
+                chosen = Some(i);
             }
         }
-        if let Some((i, make)) = chosen {
-            *body = match std::mem::take(body) {
-                Body::Json { text } | Body::Text { text } if matches!(i, 1 | 2) => make(text),
-                old => ui
-                    .data_mut(|d| {
-                        d.insert_temp(stash.with(now), old);
-                        d.remove_temp::<Body>(stash.with(i))
-                    })
-                    .unwrap_or_else(|| make(String::new())),
-            };
+        if let Some(i) = chosen {
+            let mut stashed: HashMap<usize, Body> =
+                ui.data_mut(|d| d.remove_temp(stash)).unwrap_or_default();
+            switch_body(body, i, &mut stashed);
+            ui.data_mut(|d| d.insert_temp(stash, stashed));
         }
     });
     ui.add_space(4.0);
@@ -6744,15 +6705,7 @@ fn body_editor(
         }
         Body::Json { text } => json_editor(ui, text, vars),
         Body::Text { text } => {
-            // The language is the Content-Type header row, as Postman imports come in: one
-            // place to see and change it.
-            let typed =
-                (headers.iter()).find(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type"));
-            let typed = typed.map(|h| h.value.to_lowercase()).unwrap_or_default();
-            let shown = RAW_TYPES.iter().find(|(_, mime)| {
-                !mime.is_empty() && typed.contains(&mime[mime.find('/').unwrap_or(0) + 1..])
-            });
-            let shown = shown.map_or("Text", |(label, _)| *label);
+            let shown = raw_type(headers);
             ui.horizontal(|ui| {
                 // The header's own name: what the combo changes, untranslated as in the table.
                 ui.label("Content-Type");
@@ -6761,10 +6714,7 @@ fn body_editor(
                     .show_ui(ui, |ui| {
                         for (label, mime) in RAW_TYPES {
                             if selectable_label(ui, shown == label, label).clicked() {
-                                headers.retain(|h| !h.key.eq_ignore_ascii_case("content-type"));
-                                if !mime.is_empty() {
-                                    headers.push(KeyValue::new("Content-Type", mime));
-                                }
+                                set_raw_type(headers, mime);
                             }
                         }
                     })
@@ -6829,41 +6779,17 @@ fn body_editor(
 /// Binary: a file's bytes, or bytes typed as Base64 or hex. Switching between the two
 /// writes the same bytes the other way.
 fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, String>) {
-    use base64::Engine as _;
     let mut pick = None;
     ui.horizontal(|ui| {
-        for (label, which) in [(t("File"), 0), ("Base64", 1), ("Hex", 2)] {
-            let current = matches!(
-                (&*body, which),
-                (Body::File { .. }, 0) | (Body::Base64 { .. }, 1) | (Body::Hex { .. }, 2)
-            );
-            if selectable_label(ui, current, label).clicked() && !current {
+        for (which, label) in BINARY_KINDS.into_iter().enumerate() {
+            let current = binary_kind(body) == Some(which);
+            if selectable_label(ui, current, t(label)).clicked() && !current {
                 pick = Some(which);
             }
         }
     });
     if let Some(which) = pick {
-        let typed = match &*body {
-            Body::Base64 { text } | Body::Hex { text } => text.clone(),
-            _ => String::new(),
-        };
-        // `{{variables}}` only decode once filled in: such text moves over as it is.
-        let bytes = (body.typed_bytes())
-            .and_then(Result::ok)
-            .filter(|_| !typed.contains("{{"));
-        *body = match which {
-            0 => Body::File {
-                path: String::new(),
-            },
-            1 => Body::Base64 {
-                text: bytes.map_or(typed, |b| {
-                    base64::engine::general_purpose::STANDARD.encode(b)
-                }),
-            },
-            _ => Body::Hex {
-                text: bytes.map_or(typed, |b| model::encode_hex(&b)),
-            },
-        };
+        *body = binary_switched(body, which);
     }
     let decoded = body.typed_bytes();
     let base64 = matches!(body, Body::Base64 { .. });
@@ -6892,16 +6818,14 @@ fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, Stri
                     );
                 });
             });
-            if !path.trim().is_empty() && !path.contains("{{") {
-                match std::fs::metadata(&*path) {
-                    Ok(m) if m.is_file() => {
-                        let mime = mime_guess::from_path(&*path).first_or_octet_stream();
-                        ui.weak(format!("{} · {mime}", human_size(m.len() as usize)));
-                    }
-                    _ => {
-                        ui.colored_label(ORANGE, tf("File not found: {}", &[&path]));
-                    }
+            match crate::workbench::body::file_summary(path) {
+                Some(Ok(said)) => {
+                    ui.weak(said);
                 }
+                Some(Err(e)) => {
+                    ui.colored_label(ORANGE, e);
+                }
+                None => {}
             }
         }
         Body::Base64 { text } | Body::Hex { text } => {
@@ -7305,38 +7229,13 @@ fn variables_form(
     random: bool,
 ) {
     use graphql::Input;
-    let Some(members) = graphql::members(variables) else {
+    let Some(lines) = form_lines(query, variables, schema) else {
         ui.colored_label(
             ORANGE,
             t("These variables aren't a JSON object: fix them under JSON."),
         );
         return;
     };
-    let declared = graphql::declared(query);
-    let raw_of = |name: &str| members.iter().find(|m| m.0 == name).map(|m| m.1.clone());
-    let mut lines = Vec::new();
-    for d in &declared {
-        let line = VarLine {
-            path: vec![d.name.clone()],
-            ty: d.ty.clone(),
-            default: d.default.clone(),
-            required: d.required(),
-            known: true,
-            raw: raw_of(&d.name),
-            ticked: None,
-            fields: false,
-        };
-        var_lines(&mut lines, schema, line);
-    }
-    for (name, raw) in &members {
-        if !declared.iter().any(|d| d.name == *name) {
-            lines.push(VarLine::unknown(
-                vec![name.clone()],
-                t("not in the query"),
-                raw,
-            ));
-        }
-    }
     if lines.is_empty() {
         ui.weak(t(
             "The query declares no variables. Declare them as in query Users($first: Int), or click a field with arguments in the schema.",
@@ -7368,18 +7267,10 @@ fn variables_form(
         .fold(0.0, f32::max);
     let label_width = widest.min(ui.available_width() * 0.5);
     let side = button_height(ui);
-    let sample = |line: &VarLine| {
-        let name = &line.path[line.path.len() - 1];
-        schema.map_or(serde_json::Value::Null, |s| {
-            s.sample(name, &line.ty, random)
-        })
-    };
+    let sample = |line: &VarLine| line.sample(schema, random);
     let mut edit = None;
     for line in &lines {
-        let input = match line.known {
-            true => Input::of(&line.ty, schema),
-            false => Input::Json,
-        };
+        let input = line.input(schema);
         let raw = line.raw.as_deref();
         let top = line.path.len() == 1;
         let missing = line.required && raw.is_none_or(|r| r == "null");
@@ -7504,14 +7395,7 @@ fn variables_form(
             }
         });
         if let Some(typed) = typed {
-            // A ticked field cleared stays sent, as an empty string or a null: unticking
-            // is what leaves it out.
-            let value = match (input.stored(&typed), top) {
-                (None, false) if input == Input::Text => Some("\"\"".into()),
-                (None, false) => Some("null".into()),
-                (value, _) => value,
-            };
-            edit = Some((line.path.clone(), value));
+            edit = Some((line.path.clone(), line.stored(&input, &typed)));
         }
     }
     if let Some((path, value)) = edit
@@ -15587,7 +15471,7 @@ mod ui_tests {
         let between = egui::text::CCursorRange::one(egui::text::CCursor::new(1));
         state.cursor.set_char_range(Some(between));
         state.store(&h.ctx, id);
-        let big = "x".repeat(crate::varedit::MAX_EDIT);
+        let big = "x".repeat(crate::workbench::body::MAX_EDIT);
         h.event(egui::Event::Paste(big.clone()));
         h.run();
         let Body::Json { text } = &draft(&h).body else {
