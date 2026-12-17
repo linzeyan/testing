@@ -569,6 +569,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "lsp-types",
+ "memory-stats",
  "reqwest 0.13.5",
  "serde_json",
  "tokio",

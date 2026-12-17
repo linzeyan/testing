@@ -1103,6 +1103,9 @@ impl ApiWindow {
                 .child(
                     div()
                         .id("resp-shortcuts")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap_1()

@@ -5,6 +5,8 @@ use gpui_kit::{AssetSource, Result, SharedString};
 mod auth;
 mod body;
 mod capture;
+mod chrome;
+mod code;
 mod cookies;
 mod dialog;
 mod docs_tab;
@@ -12,6 +14,7 @@ mod env;
 mod find;
 mod folder;
 mod graphql;
+mod history;
 mod import;
 mod kv;
 mod load;
@@ -25,6 +28,7 @@ mod scripts;
 mod settings;
 mod sidebar;
 mod stream;
+mod switcher;
 mod theme;
 mod tree_menu;
 mod varfield;
@@ -55,7 +59,15 @@ gpui_kit::assets::icon_assets!(
         TextWrap,
         Trash,
         Undo2,
-        Upload
+        Upload,
+        Settings,
+        RefreshCw,
+        Hourglass,
+        Globe,
+        PanelBottom,
+        Columns2,
+        CircleArrowUp,
+        Import
     ]
 );
 

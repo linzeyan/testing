@@ -354,6 +354,18 @@ impl ApiWindow {
                         this.ask_name(NameKind::NewFolder(top), window, cx);
                     })),
             )
+            // Out in the open: in the ⋯ menu only, a first-time user never found it.
+            .child(
+                Button::new("import")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::Import))
+                    .tooltip(tf(
+                        "Import: Postman, OpenAPI, Insomnia, HAR ({})",
+                        &[&crate::chrome::key_of(&crate::window::ImportAny, cx)],
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+            )
             .child(self.more_menu(cx))
     }
 
@@ -536,22 +548,67 @@ impl ApiWindow {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
+            .children(self.title_bar_strip())
+            .child(self.sidebar_views(cx))
             .child(self.env_bar(cx))
-            .child(self.sidebar_tools(cx))
-            .child(
-                div()
-                    .id("tree")
-                    .flex_1()
-                    .min_h_0()
-                    .when(into_root, |d| d.border_2().border_color(accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.wb.tree_focus = true),
-                    )
-                    .on_mouse_down_out(cx.listener(|this, _, _, _| this.wb.tree_focus = false))
-                    .on_drag_move::<Held>(cx.listener(Self::drag_over))
-                    .on_drop::<Held>(cx.listener(Self::drop_held))
-                    .child(rows),
-            )
+            .when(self.wb.show_history, |d| d.child(self.history_view(cx)))
+            .when(!self.wb.show_history, |d| {
+                d.child(self.sidebar_tools(cx)).child(
+                    div()
+                        .id("tree")
+                        .flex_1()
+                        .min_h_0()
+                        .when(into_root, |d| d.border_2().border_color(accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| this.wb.tree_focus = true),
+                        )
+                        .on_mouse_down_out(cx.listener(|this, _, _, _| this.wb.tree_focus = false))
+                        .on_drag_move::<Held>(cx.listener(Self::drag_over))
+                        .on_drop::<Held>(cx.listener(Self::drop_held))
+                        .children(self.empty_tree(cx))
+                        .child(rows),
+                )
+            })
+    }
+
+    /// A first start: what to do with nothing here yet.
+    fn empty_tree(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.wb.tree.is_empty() {
+            return None;
+        }
+        let action = |id: &'static str, icon: Lucide, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(Icon::new(icon))
+                .label(label)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .p_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("No requests yet.")),
+                )
+                .child(
+                    action("empty-new-request", Lucide::FilePlus, t("New request")).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.wb.new_request();
+                            this.changed(window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    action("empty-import", Lucide::Import, t("Import…"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                ),
+        )
     }
 }
