@@ -506,6 +506,7 @@ impl ApiWindow {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
+            .child(self.env_bar(cx))
             .child(self.sidebar_tools(cx))
             .child(
                 div()

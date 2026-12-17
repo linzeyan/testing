@@ -86,8 +86,10 @@ impl ApiWindow {
             f.scope.params.clone(),
             f.scope.headers.clone(),
         );
+        let scope = ed.vars(&self.wb.globals, &self.wb.vars);
         let ui = &self.folder_ui;
         ui.vars.update(cx, |t, cx| t.set_rows(&vars, window, cx));
+        ui.vars.update(cx, |t, cx| t.set_vars(Some(scope), cx));
         ui.params
             .update(cx, |t, cx| t.set_rows(&params, window, cx));
         ui.headers

@@ -16,6 +16,7 @@ mod response;
 mod stream;
 mod tabs;
 mod tree;
+mod vars;
 
 /// A workspace of its own with one request, `users`, going to `url`.
 pub(crate) fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {

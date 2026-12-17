@@ -9,7 +9,7 @@ use apitool_core::workbench::tabs::RespTab;
 use apitool_core::workbench::text::{ago, failure_line, human_size, status_meaning};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputState, RangeDecorationCollection};
+use gpui_kit::component::input::{EditorState, InputState, RangeDecorationCollection};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -107,6 +107,7 @@ impl ApiWindow {
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find")));
         let filter = cx.new(|cx| InputState::new(window, cx));
         let marks = body.update(cx, |b, cx| {
+            b.set_context_menu_enabled(false);
             b.create_range_decorations_collection(Vec::new(), cx)
         });
         ResponsePane {
@@ -895,11 +896,7 @@ impl ApiWindow {
             ),
             (_, Ok(v)) if v.head.bytes.is_some() || v.preview => self.picture(v, cx),
             (_, Ok(v)) if v.held.is_some() => self.held_body(v, cx),
-            (_, Ok(_)) => Editor::new(&self.response)
-                .readonly(true)
-                .bordered(false)
-                .size_full()
-                .into_any_element(),
+            (_, Ok(_)) => crate::varfield::response_body(&self.response),
         }
     }
 

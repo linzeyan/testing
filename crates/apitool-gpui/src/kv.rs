@@ -8,6 +8,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::varfield::{self, Completing, var_field};
+
 pub enum KvEvent {
     Changed,
 }
@@ -35,6 +37,11 @@ pub struct KvTable {
     bulk: Option<Entity<TextareaState>>,
     /// Set while the table writes its own fields, whose events aren't edits.
     quiet: bool,
+    /// Values hidden, as secrets are until shown; no bulk edit then, it would show them.
+    masked: bool,
+    /// What `{{…}}` is here; `None`: the window's variables.
+    vars: Option<std::collections::HashMap<String, String>>,
+    completing: Completing,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -57,6 +64,9 @@ impl KvTable {
             files: false,
             bulk: None,
             quiet: false,
+            masked: false,
+            vars: None,
+            completing: Completing::default(),
             _subscriptions: Vec::new(),
         };
         this.hint_blank(window, cx);
@@ -109,7 +119,7 @@ impl KvTable {
         let row = Row {
             enabled: true,
             key: cx.new(|cx| InputState::new(window, cx)),
-            value: cx.new(|cx| InputState::new(window, cx)),
+            value: cx.new(|cx| InputState::new(window, cx).context_menu(false)),
             description: cx.new(|cx| InputState::new(window, cx)),
         };
         for field in [&row.key, &row.value, &row.description] {
@@ -117,6 +127,52 @@ impl KvTable {
             cx.on_release(move |_, _| drop(sub)).detach();
         }
         row
+    }
+
+    fn new_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Row {
+        let row = Self::blank(window, cx);
+        if self.masked {
+            row.value.update(cx, |v, cx| v.set_masked(true, window, cx));
+        }
+        row
+    }
+
+    pub fn set_masked(&mut self, masked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked == masked {
+            return;
+        }
+        self.masked = masked;
+        for row in self.rows.iter().chain([&self.blank]) {
+            row.value
+                .update(cx, |v, cx| v.set_masked(masked, window, cx));
+        }
+        if masked {
+            self.bulk = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_vars(
+        &mut self,
+        vars: Option<std::collections::HashMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vars != vars {
+            self.vars = vars;
+            cx.notify();
+        }
+    }
+
+    /// Puts the cursor in row `row` (the blank row past the last), column `col`.
+    pub fn focus_cell(&self, row: usize, col: usize, window: &mut Window, cx: &mut App) {
+        let r = self.rows.get(row).unwrap_or(&self.blank);
+        let field = [&r.key, &r.value][col.min(1)];
+        field.update(cx, |f, cx| f.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn masked(&self, row: usize, cx: &App) -> bool {
+        self.rows[row].value.read(cx).presentation().is_masked()
     }
 
     fn field_event(
@@ -139,7 +195,8 @@ impl KvTable {
             if !typed {
                 return;
             }
-            let promoted = std::mem::replace(&mut self.blank, Self::blank(window, cx));
+            let blank = self.new_row(window, cx);
+            let promoted = std::mem::replace(&mut self.blank, blank);
             self.rows.push(promoted);
             self.hint_blank(window, cx);
         }
@@ -179,7 +236,7 @@ impl KvTable {
         self.quiet = true;
         self.rows.truncate(rows.len());
         while self.rows.len() < rows.len() {
-            let row = Self::blank(window, cx);
+            let row = self.new_row(window, cx);
             if self.fixed {
                 row.key.update(cx, |k, cx| k.set_disabled(true, cx));
             }
@@ -274,7 +331,14 @@ impl KvTable {
         format!("{}-{part}", self.id).into()
     }
 
-    fn line(&self, ix: Option<usize>, row: &Row, cx: &mut Context<Self>) -> Div {
+    fn line(
+        &self,
+        ix: Option<usize>,
+        row: &Row,
+        vars: &std::collections::HashMap<String, String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let check = match ix {
             Some(_) if self.fixed => div().size(px(16.)).into_any_element(),
             Some(ix) => Checkbox::new((self.id("on"), ix))
@@ -320,7 +384,14 @@ impl KvTable {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().child(Input::new(&row.value).small()))
+                    .child(var_field(
+                        &row.value,
+                        Input::new(&row.value).small(),
+                        vars,
+                        &self.completing,
+                        row.value.read(cx).focus_handle(cx).is_focused(window),
+                        cx,
+                    ))
                     .children(file),
             )
             .when(self.describe, |line| {
@@ -335,7 +406,7 @@ impl KvTable {
 }
 
 impl Render for KvTable {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = match self.bulk.is_some() {
             true => t("Key-Value Edit"),
             false => t("Bulk Edit"),
@@ -349,7 +420,7 @@ impl Render for KvTable {
         let top = div()
             .flex()
             .justify_end()
-            .when(!self.fixed, |top| top.child(toggle));
+            .when(!self.fixed && !self.masked, |top| top.child(toggle));
         if let Some(bulk) = &self.bulk {
             return div()
                 .flex()
@@ -370,10 +441,11 @@ impl Render for KvTable {
                 line.child(div().w(relative(0.25)).child(title(t("Description"))))
             })
             .child(div().w(px(24.)).flex_none());
+        let vars = (self.vars.clone()).unwrap_or_else(|| varfield::all_vars(cx));
         let lines: Vec<Div> = (self.rows.iter().enumerate())
-            .map(|(ix, row)| self.line(Some(ix), row, cx))
+            .map(|(ix, row)| self.line(Some(ix), row, &vars, window, cx))
             .collect();
-        let blank = self.line(None, &self.blank, cx);
+        let blank = self.line(None, &self.blank, &vars, window, cx);
         div()
             .flex()
             .flex_col()

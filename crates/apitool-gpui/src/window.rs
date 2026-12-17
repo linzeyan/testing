@@ -163,6 +163,7 @@ pub struct ApiWindow {
     pub(crate) runner_ui: RunnerFields,
     /// Settings or the cookie jar, while over the window.
     pub(crate) modal: FocusHandle,
+    pub(crate) env_ui: crate::env::EnvFields,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -194,8 +195,11 @@ impl ApiWindow {
 
         let tree = cx.new(|cx| TreeState::new(cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter by name")));
-        let url =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/users"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.example.com/users")
+                .context_menu(false)
+        });
         let response = cx.new(|cx| EditorState::new(window, cx).line_number(true));
         let resp = Self::new_response_pane(&response, window, cx);
         let name = cx.new(|cx| InputState::new(window, cx));
@@ -259,6 +263,8 @@ impl ApiWindow {
         let import_ui = ImportFields::new(window, cx);
         let folder_ui = FolderFields::new(window, cx);
         let runner_ui = RunnerFields::new(window, cx);
+        let (env_ui, env_subscriptions) = crate::env::EnvFields::new(window, cx);
+        subscriptions.extend(env_subscriptions);
         subscriptions.extend(body_subscriptions);
         subscriptions.extend(gql_subscriptions);
         let focus = cx.focus_handle();
@@ -307,6 +313,7 @@ impl ApiWindow {
             folder_ui,
             runner_ui,
             modal: cx.focus_handle(),
+            env_ui,
             _subscriptions: subscriptions,
         };
         theme::set(&this.wb.appearance, window, cx);
@@ -381,10 +388,12 @@ impl ApiWindow {
         self.sync_body(window, cx);
         self.sync_graphql(window, cx);
         self.sync_dialog(window, cx);
+        self.sync_env(window, cx);
     }
 
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.folder_in_front() {
+            _ if self.wb.env_editor.is_some() => drop(self.wb.save_env_editor()),
             true => self.wb.save_folder_editor(),
             false => {
                 self.wb.save();
@@ -507,6 +516,9 @@ impl ApiWindow {
                     }))
                     .context_menu(move |ix, menu, _, cx| tree_menu::tab_menu(&this, ix, menu, cx)),
             )
+            .when(self.wb.hide_sidebar, |row| {
+                row.child(self.env_picker(true, cx))
+            })
             .child(
                 canvas(
                     move |_, _, cx| {
@@ -626,6 +638,7 @@ impl ApiWindow {
 impl Render for ApiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_rpcs();
+        self.env_ui.url_focused = self.url.read(cx).focus_handle(cx).is_focused(window);
         let sidebar = if self.wb.hide_sidebar { 0. } else { 260. };
         self.narrow = f32::from(window.viewport_size().width) - sidebar < NARROW;
         let page = match (self.folder_in_front(), self.runner_in_front()) {
@@ -732,11 +745,14 @@ impl Render for ApiWindow {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .children(self.env_strip())
                     .children(self.page_chips(cx))
                     .child(main),
             )
+            .children(self.quick_look(cx))
             .children(self.settings_modal(cx))
             .children(self.cookie_modal(cx))
+            .children(self.env_modal(cx))
             .children(self.dialog(cx))
     }
 }

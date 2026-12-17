@@ -317,7 +317,14 @@ impl ApiWindow {
             .px_3()
             .py_2()
             .child(picker)
-            .child(div().flex_1().child(Input::new(&self.url)))
+            .child(crate::varfield::var_field(
+                &self.url,
+                Input::new(&self.url),
+                &self.wb.all_vars(),
+                &self.env_ui.url_completing,
+                self.env_ui.url_focused,
+                cx,
+            ))
             .child(self.send_button(pending, live, half_close, cx))
     }
 
@@ -389,17 +396,26 @@ impl ApiWindow {
                     }),
             )
         });
-        TabBar::new("req-tabs")
+        let bar = TabBar::new("req-tabs")
             .underline()
             .small()
             .px_3()
+            .flex_1()
+            .min_w_0()
             .selected_index(selected)
             .children(tabs)
             .on_click(cx.listener(move |this, ix: &usize, _, cx| {
                 if let Some(kind) = shown.get(*ix) {
                     this.pick_req_tab(*kind, cx);
                 }
-            }))
+            }));
+        div()
+            .id("req-tab-row")
+            .flex()
+            .items_center()
+            .child(bar)
+            .children(self.undefined_warning(cx))
+            .test_support()
             .into_any_element()
     }
 
