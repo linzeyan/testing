@@ -1,5 +1,6 @@
 //! What a window keeps while it's open, whichever toolkit draws it.
 
+pub mod dialogs;
 pub mod editor;
 pub mod log;
 pub mod mcp;
