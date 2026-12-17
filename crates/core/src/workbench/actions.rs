@@ -837,6 +837,78 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// The cookie manager's Delete: gone from the jar and from the workspace.
+    pub fn delete_cookie(&mut self, row: &crate::cookies::Row) {
+        self.cookies.remove(row);
+        self.save_cookies();
+    }
+
+    /// The token and passphrase typed in Settings go into the workspace's sealed store,
+    /// never into the window's saved state, and the fields empty.
+    pub fn seal_sync_secrets(&mut self) {
+        let typed = [
+            (
+                store::SYNC_TOKEN,
+                &mut self.remote_token,
+                &mut self.remote_token_saved,
+            ),
+            (
+                store::SYNC_PASSPHRASE,
+                &mut self.remote_passphrase,
+                &mut self.remote_passphrase_saved,
+            ),
+        ];
+        for (name, value, saved) in typed.into_iter().filter(|(_, v, _)| !v.is_empty()) {
+            match self.ws.set_sync_secret(name, std::mem::take(value).trim()) {
+                Ok(()) => *saved = true,
+                Err(e) => {
+                    let e = tf("Sync: {}", &[&e]);
+                    (self.status, self.failed) = (e.clone(), e);
+                }
+            }
+        }
+    }
+
+    /// Why Settings' Sync now can't sync yet: the next thing to fill in.
+    pub fn sync_blocked(&self) -> Option<&'static str> {
+        if self.syncing {
+            Some(t("Syncing…"))
+        } else if !self.remote.is_set() {
+            Some(t("Fill in the repository and branch first"))
+        } else if !self.remote_token_saved && self.remote_token.is_empty() {
+            Some(t("Paste a token first"))
+        } else if self.remote.share.any()
+            && !self.remote_passphrase_saved
+            && self.remote_passphrase.is_empty()
+        {
+            Some(t("Set a passphrase first: what's ticked goes encrypted"))
+        } else {
+            None
+        }
+    }
+
+    /// Settings closed, by Close or otherwise: the MCP endpoint moves if its host or port
+    /// changed, typed secrets are sealed, and what Network has that wasn't applied is
+    /// dropped, saying so.
+    pub fn close_settings(&mut self) {
+        self.mcp_rebind = true;
+        self.seal_sync_secrets();
+        self.settings = false;
+        if (self.network_editor.as_ref()).is_some_and(|n| *n != self.network) {
+            self.status = t("Network settings not applied: closed without Apply").into();
+        }
+        self.save_state();
+        self.network_editor = None;
+    }
+
+    /// The folder page's Discard changes: back to what's on disk.
+    pub fn discard_folder_edits(&mut self) {
+        if let Some(ed) = self.folders.get_mut(self.folder_at) {
+            ed.folder = ed.saved.clone();
+            ed.confirm_discard = false;
+        }
+    }
+
     pub fn save_tokens(&mut self) {
         let grants = crate::auth::grants();
         if grants == self.saved_grants {
@@ -1423,6 +1495,69 @@ impl<I, U> Workbench<I, U> {
             run.abort.abort();
         }
         self.runner = None;
+    }
+
+    /// The runner's scope's requests in tree order, with their methods; the order follows
+    /// the tree: requests made since the pane opened join at the end.
+    pub fn refresh_run_order(&mut self) -> Vec<(PathBuf, String)> {
+        let Some(view) = &mut self.runner else {
+            return Vec::new();
+        };
+        let tree = tree_requests(&self.tree, &view.scope);
+        view.order = run_order(&tree, &view.order);
+        tree
+    }
+
+    /// Back to the tree's order, every request ticked.
+    pub fn reset_run_order(&mut self) {
+        let tree = self.refresh_run_order();
+        if let Some(view) = &mut self.runner {
+            view.order = tree.into_iter().map(|(p, _)| (p, true)).collect();
+        }
+        self.keep_run_order();
+    }
+
+    /// Keeps the runner's order and ticks for its scope, for next time; the tree's own
+    /// order, all ticked, needs no entry.
+    pub fn keep_run_order(&mut self) {
+        let tree = self.refresh_run_order();
+        let Some(view) = &self.runner else {
+            return;
+        };
+        let key = self.ws.key(&view.scope);
+        let as_tree = (view.order.iter().map(|(p, _)| p)).eq(tree.iter().map(|(p, _)| p));
+        match as_tree && view.order.iter().all(|(_, on)| *on) {
+            true => self.run_orders.remove(&key),
+            false => {
+                let keys = view.order.iter().map(|(p, on)| (self.ws.key(p), *on));
+                self.run_orders.insert(key, keys.collect())
+            }
+        };
+    }
+
+    /// Keeps the runner's options for its scope; the defaults need no entry.
+    pub fn keep_run_options(&mut self) {
+        let Some(view) = &self.runner else {
+            return;
+        };
+        let key = self.ws.key(&view.scope);
+        match view.options == runner::RunOptions::default() {
+            true => self.run_options.remove(&key),
+            false => self.run_options.insert(key, view.options.clone()),
+        };
+    }
+
+    /// Cancel: what the run set is dropped.
+    pub fn cancel_run(&mut self) {
+        let Some(run) = (self.runner.as_mut())
+            .and_then(|r| r.run.as_mut())
+            .filter(|r| r.running())
+        else {
+            return;
+        };
+        run.abort.abort();
+        run.finished = Some(run.started.elapsed());
+        self.status = t("Run cancelled; variable changes from it were discarded.").into();
     }
 
     /// The runner's results as JUnit XML: the ones it kept, which are every failure and

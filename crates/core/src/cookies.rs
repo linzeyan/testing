@@ -12,6 +12,7 @@ use reqwest::header::HeaderValue;
 pub struct Jar(RwLock<CookieStore>);
 
 /// One cookie as the manager lists it.
+#[derive(Clone)]
 pub struct Row {
     pub domain: String,
     pub path: String,

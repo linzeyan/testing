@@ -2,10 +2,15 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+mod cookies;
 mod dialog;
+mod folder;
+mod import;
 mod kv;
 mod protocols;
 mod request;
+mod runner;
+mod settings;
 mod sidebar;
 mod stream;
 mod theme;
@@ -15,20 +20,22 @@ mod window;
 gpui_kit::assets::icon_assets!(
     Extra,
     [
-        FilePlus,
-        LayersPlus,
-        Ellipsis,
-        Trash,
-        Pencil,
-        CopyPlus,
-        FolderPlus,
         ArrowUpDown,
         Copy,
-        Upload,
+        CopyPlus,
+        Download,
+        Ellipsis,
         ExternalLink,
+        FilePlus,
+        FolderPlus,
+        GripVertical,
+        Layers,
+        LayersPlus,
         PanelLeft,
-        X,
-        Undo2
+        Pencil,
+        Trash,
+        Undo2,
+        Upload
     ]
 );
 

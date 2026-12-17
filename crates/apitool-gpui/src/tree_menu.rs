@@ -258,11 +258,7 @@ impl ApiWindow {
             TreeAction::OpenNew(path) => self.wb.open_new(path),
             TreeAction::Dialog(dialog) => self.wb.dialog = Some(dialog),
             TreeAction::Duplicate(path) => self.wb.duplicate(&path),
-            TreeAction::Copy(dir, format) => {
-                if let Some(text) = self.wb.copy_as(&dir, format) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }
+            TreeAction::Copy(dir, format) => self.copy_as(&dir, format, cx),
             TreeAction::Export(dir, format) => self.ask_export(dir, format, window, cx),
             TreeAction::Sort(dir, by, descending) => self.wb.sort_folder(&dir, by, descending),
             _ => {}
@@ -271,8 +267,15 @@ impl ApiWindow {
         cx.notify();
     }
 
+    pub(crate) fn copy_as(&mut self, dir: &Path, format: Format, cx: &mut Context<Self>) {
+        if let Some(text) = self.wb.copy_as(dir, format) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
     /// Export asks where, in the system's save dialog, then writes there.
-    fn ask_export(
+    pub(crate) fn ask_export(
         &mut self,
         dir: PathBuf,
         format: Format,

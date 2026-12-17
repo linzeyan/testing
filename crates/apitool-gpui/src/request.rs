@@ -139,10 +139,24 @@ impl ApiWindow {
             .map(|d| d.to_path_buf())
             .collect();
         let muted = cx.theme().muted_foreground;
-        let trail = (crumbs.iter().rev()).flat_map(|dir| {
+        let trail = (crumbs.iter().rev().enumerate()).flat_map(|(i, dir)| {
+            let to = dir.clone();
             [
-                div().text_color(muted).child(leaf_name(dir)),
-                div().text_color(muted).child("›"),
+                div()
+                    .id(("crumb", i))
+                    .role(Role::Button)
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(leaf_name(dir))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.wb.open_folder_editor(to.clone());
+                        this.sync(window, cx);
+                        cx.notify();
+                    }))
+                    .test_support()
+                    .into_any_element(),
+                div().text_color(muted).child("›").into_any_element(),
             ]
         });
         let dirty = open.dirty();

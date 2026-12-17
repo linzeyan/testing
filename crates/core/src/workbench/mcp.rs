@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::sync::mpsc;
 
+use crate::i18n::t;
+
 /// A tool call for the window from the MCP thread, answered on the next frame.
 pub struct WindowCall {
     pub name: String,
@@ -25,6 +27,26 @@ pub fn reach(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
 
 /// The MCP clients Settings has a setup for.
 pub const MCP_CLIENTS: [&str; 3] = ["Claude Code", "Claude Desktop", "Cursor"];
+
+/// Where apitool-cli should be: beside the running app.
+pub fn cli_path() -> std::io::Result<std::path::PathBuf> {
+    let name = match cfg!(windows) {
+        true => "apitool-cli.exe",
+        false => "apitool-cli",
+    };
+    std::env::current_exe().map(|exe| exe.with_file_name(name))
+}
+
+/// What Settings says under the client's setup: where it goes.
+pub fn mcp_hint(client: usize) -> &'static str {
+    match client {
+        0 => t("Run it in a terminal; add --scope user for every project."),
+        1 => t(
+            "Add it to claude_desktop_config.json (Claude's Settings > Developer > Edit Config), then restart Claude.",
+        ),
+        _ => t("Add it to ~/.cursor/mcp.json, or .cursor/mcp.json in a project."),
+    }
+}
 
 /// What `MCP_CLIENTS[client]` is told to start: apitool-cli serving the workspace at
 /// `root`, or with `window`, relaying to this window.

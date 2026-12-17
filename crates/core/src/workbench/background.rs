@@ -282,6 +282,22 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// Settings' Sync now: the typed token and passphrase are kept first.
+    pub fn sync_now(&mut self, repaint: &Repaint) {
+        self.seal_sync_secrets();
+        self.save_state();
+        self.start_sync(repaint, None);
+    }
+
+    /// Settings' Apply: Network's edits, when they change anything.
+    pub fn apply_network_editor(&mut self, repaint: &Repaint) {
+        if let Some(net) = &self.network_editor
+            && *net != self.network
+        {
+            self.apply_network(net.clone(), repaint);
+        }
+    }
+
     pub fn apply_network(&mut self, network: Network, repaint: &Repaint) {
         self.network = network;
         self.client = crate::workbench::SharedClient::default();
@@ -927,6 +943,17 @@ impl<I, U> Workbench<I, U> {
         if let Some(old) = view.abort.replace(task.abort_handle()) {
             old.abort();
         }
+    }
+
+    /// The runner's Run, or with `again` its Run again: what the shown results ran, though
+    /// the pane changed since.
+    pub fn run(&mut self, repaint: &Repaint, again: bool) {
+        let Some(view) = &self.runner else { return };
+        let setup = match (again, &view.run) {
+            (true, Some(run)) => run.setup.clone(),
+            _ => view.setup(),
+        };
+        self.start_run(repaint, setup);
     }
 
     /// "Folder/Request" relative to the collections root, without the extension.

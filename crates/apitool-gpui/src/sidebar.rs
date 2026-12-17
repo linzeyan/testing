@@ -350,6 +350,7 @@ impl ApiWindow {
                         this.ask_name(NameKind::NewFolder(top), window, cx);
                     })),
             )
+            .child(self.more_menu(cx))
     }
 
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -17,7 +17,7 @@ use crate::model::{
     self, Auth, Body, Example, Inherited, KeyValue, METHODS, Request, Scope, SortBy, Source,
 };
 use crate::net::{self, Network, ProxyMode};
-use crate::runner::{RunItem, RunOptions};
+use crate::runner::RunItem;
 use crate::store::{self, Node, Workspace};
 use crate::stream;
 use crate::varedit::{self, Complete, Picked, var_edit};
@@ -34,7 +34,7 @@ use crate::workbench::response::{
     LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
     remember, shown_view, unhide, wrap_rows,
 };
-use crate::workbench::runner::{RunState, run_order, tree_requests};
+use crate::workbench::runner::RunState;
 use crate::workbench::sidebar::{DropAt, TabMenu, TreeRow, can_drop, drop_at};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, switch_targets};
 use crate::workbench::syntax::{Kind, Lang, json_tokens};
@@ -43,7 +43,7 @@ use crate::workbench::tasks::{CaptureView, LoadView, StreamSession};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
-    status_meaning, trust_steps,
+    status_meaning, system_proxy_note, trust_steps,
 };
 use crate::workbench::vars::clip;
 
@@ -3896,9 +3896,8 @@ impl App {
             });
         if save {
             self.wb.save_folder_editor();
-        } else if discard && let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at) {
-            ed.folder = ed.saved.clone();
-            ed.confirm_discard = false;
+        } else if discard {
+            self.wb.discard_folder_edits();
         }
     }
 
@@ -3971,8 +3970,7 @@ impl App {
             footer_ends(ui, id, foot);
         });
         if let Some(i) = remove {
-            self.wb.cookies.remove(&rows[i]);
-            self.wb.save_cookies();
+            self.wb.delete_cookie(&rows[i]);
         }
         if clear {
             self.wb.dialog = Some(Dialog::Confirm(Doomed::Cookies));
@@ -4241,15 +4239,13 @@ impl App {
 
     fn runner_ui(&mut self, ui: &mut egui::Ui) {
         let (mut start, mut close, mut export) = (false, false, None);
-        let (mut again, mut toggled) = (false, None);
+        let (mut again, mut toggled, mut cancel) = (false, None, false);
+        let tree = self.wb.refresh_run_order();
         let Some(view) = &mut self.wb.runner else {
             return;
         };
         let options = view.options.clone();
         let running = view.run.as_ref().is_some_and(RunState::running);
-        // The tree may have changed since the pane opened: new requests join at the end.
-        let tree = tree_requests(&self.wb.tree, &view.scope);
-        view.order = run_order(&tree, &view.order);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.heading(tf("Run: {}", &[&view.title]));
@@ -4309,25 +4305,13 @@ impl App {
                 ui.end_row();
             });
         });
-        if view.options != options {
-            let key = self.wb.ws.key(&view.scope);
-            match view.options == RunOptions::default() {
-                true => self.wb.run_options.remove(&key),
-                false => self.wb.run_options.insert(key, view.options.clone()),
-            };
-        }
+        let options_changed = view.options != options;
         if !view.error.is_empty() {
             ui.colored_label(RED, view.error.as_str());
         }
         ui.horizontal(|ui| {
             if running {
-                if ui.button(t("Cancel")).clicked() {
-                    let run = view.run.as_mut().expect("running");
-                    run.abort.abort();
-                    run.finished = Some(run.started.elapsed());
-                    self.wb.status =
-                        t("Run cancelled; variable changes from it were discarded.").into();
-                }
+                cancel = ui.button(t("Cancel")).clicked();
             } else {
                 let label = RichText::new(t("Run")).strong().color(Color32::WHITE);
                 let play = icon::PLAY
@@ -4372,28 +4356,13 @@ impl App {
             .resizable(true)
             .default_size(280.0)
             .size_range(180.0..=most);
-        let changed = held(ui, "runner-order", panel, |ui| {
+        let order_changed = held(ui, "runner-order", panel, |ui| {
             ui.add_enabled_ui(!running, |ui| {
                 run_order_ui(ui, &mut view.order, &tree, &self.wb.ws)
             })
             .inner
         })
         .inner;
-        if changed {
-            let key = self.wb.ws.key(&view.scope);
-            let as_tree = view
-                .order
-                .iter()
-                .map(|(p, _)| p)
-                .eq(tree.iter().map(|(p, _)| p));
-            match as_tree && view.order.iter().all(|(_, on)| *on) {
-                true => self.wb.run_orders.remove(&key),
-                false => {
-                    let keys = view.order.iter().map(|(p, on)| (self.wb.ws.key(p), *on));
-                    self.wb.run_orders.insert(key, keys.collect())
-                }
-            };
-        }
 
         if let Some(run) = &view.run {
             let (done, failed, (tests_passed, tests_total)) = (run.done, run.failed, run.tests);
@@ -4463,15 +4432,18 @@ impl App {
             run.open = (run.open != Some(i)).then_some(i);
         }
 
+        if options_changed {
+            self.wb.keep_run_options();
+        }
+        if order_changed {
+            self.wb.keep_run_order();
+        }
         if close {
             self.wb.close_runner();
+        } else if cancel {
+            self.wb.cancel_run();
         } else if start || again {
-            let view = self.wb.runner.as_ref().expect("runner open");
-            let setup = match (again, &view.run) {
-                (true, Some(run)) => run.setup.clone(),
-                _ => view.setup(),
-            };
-            self.wb.start_run(&repaint(ui.ctx()), setup);
+            self.wb.run(&repaint(ui.ctx()), again);
         } else if let Some(path) = export {
             self.wb.export_run(Path::new(&path));
         }
@@ -4488,6 +4460,8 @@ impl App {
         // Why the system's script was skipped: what Windows is configured with says nothing
         // about whether it worked.
         let skipped = (self.wb.client.get()).and_then(|c| c.as_ref().ok()?.note.clone());
+        // As of the last frame: what's typed now shows on the next, a moment later.
+        let why = self.wb.sync_blocked();
         let (net_draft, net_now) = (&mut self.wb.network_editor, &self.wb.network);
         let mut apply_net = false;
         let families = self
@@ -4506,16 +4480,11 @@ impl App {
             Some(Err(e)) => Some(Err(e.clone())),
             None => None,
         };
-        let cli_name = if cfg!(windows) {
-            "apitool-cli.exe"
-        } else {
-            "apitool-cli"
-        };
-        let cli = std::env::current_exe().map(|exe| exe.with_file_name(cli_name));
+        let cli = crate::workbench::mcp::cli_path();
         let root = self.wb.ws.root.clone();
         let mut copied = None;
         let (remote, remote_token) = (&mut self.wb.remote, &mut self.wb.remote_token);
-        let (token_saved, syncing) = (self.wb.remote_token_saved, self.wb.syncing);
+        let token_saved = self.wb.remote_token_saved;
         let remote_passphrase = &mut self.wb.remote_passphrase;
         let passphrase_saved = self.wb.remote_passphrase_saved;
         let mut sync_now = false;
@@ -4789,11 +4758,7 @@ impl App {
                                     let client = MCP_CLIENTS[*mcp_client];
                                     copied = Some(tf("Copied the setup for {}", &[&client]));
                                 }
-                                ui.weak(match *mcp_client {
-                                    0 => t("Run it in a terminal; add --scope user for every project."),
-                                    1 => t("Add it to claude_desktop_config.json (Claude's Settings > Developer > Edit Config), then restart Claude."),
-                                    _ => t("Add it to ~/.cursor/mcp.json, or .cursor/mcp.json in a project."),
-                                });
+                                ui.weak(crate::workbench::mcp::mcp_hint(*mcp_client));
                             }
                         });
                     }
@@ -4884,17 +4849,6 @@ impl App {
                                 ui.end_row();
                             }
                             // Greyed with what's missing beside it: greyed alone left a guess.
-                            let why = if syncing {
-                                Some(t("Syncing…"))
-                            } else if !remote.is_set() {
-                                Some(t("Fill in the repository and branch first"))
-                            } else if !token_saved && remote_token.is_empty() {
-                                Some(t("Paste a token first"))
-                            } else if remote.share.any() && !passphrase_saved && remote_passphrase.is_empty() {
-                                Some(t("Set a passphrase first: what's ticked goes encrypted"))
-                            } else {
-                                None
-                            };
                             ui.label("");
                             ui.horizontal(|ui| {
                                 sync_now = (ui.add_enabled_ui(why.is_none(), |ui| {
@@ -4955,61 +4909,19 @@ impl App {
             self.wb.fail(e);
         }
         // Not per keystroke: half a port number would bind somewhere else first.
-        if rebind || close || modal.should_close() {
+        if rebind {
             self.wb.mcp_rebind = true;
         }
-        if sync_now || close || modal.should_close() {
-            let typed = [
-                (
-                    crate::store::SYNC_TOKEN,
-                    &mut self.wb.remote_token,
-                    &mut self.wb.remote_token_saved,
-                ),
-                (
-                    crate::store::SYNC_PASSPHRASE,
-                    &mut self.wb.remote_passphrase,
-                    &mut self.wb.remote_passphrase_saved,
-                ),
-            ];
-            for (name, value, saved) in typed.into_iter().filter(|(_, v, _)| !v.is_empty()) {
-                match self
-                    .wb
-                    .ws
-                    .set_sync_secret(name, std::mem::take(value).trim())
-                {
-                    Ok(()) => *saved = true,
-                    Err(e) => {
-                        let e = tf("Sync: {}", &[&e]);
-                        (self.wb.status, self.wb.failed) = (e.clone(), e);
-                    }
-                }
-            }
-        }
         if sync_now {
-            self.wb.save_state();
-            self.wb.start_sync(&repaint(ctx), None);
+            self.wb.sync_now(&repaint(ctx));
         }
+        if apply_net {
+            self.wb.apply_network_editor(&repaint(ctx));
+        }
+        // Only Apply applies: a click outside closes too, and took a proxy picked on the
+        // way to typing its URL.
         if close || modal.should_close() {
-            self.wb.settings = false;
-            // Only Apply applies: a click outside closes too, and took a proxy picked on
-            // the way to typing its URL.
-            if !apply_net
-                && (self.wb.network_editor.as_ref()).is_some_and(|n| *n != self.wb.network)
-            {
-                self.wb.status = t("Network settings not applied: closed without Apply").into();
-            }
-        }
-        if apply_net
-            && let Some(net) = &self.wb.network_editor
-            && *net != self.wb.network
-        {
-            // Saves the state too.
-            self.wb.apply_network(net.clone(), &repaint(ctx));
-        } else if close || modal.should_close() {
-            self.wb.save_state();
-        }
-        if !self.wb.settings {
-            self.wb.network_editor = None;
+            self.wb.close_settings();
         }
         if check {
             self.wb.check_updates(&repaint(ctx));
@@ -5057,27 +4969,12 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
         ui.radio_value(&mut net.proxy, ProxyMode::Pac, t("PAC script"));
     });
     match net.proxy {
-        ProxyMode::System => match net::system_auto_config() {
-            _ if let Some(skipped) = skipped => {
-                ui.colored_label(ORANGE, skipped);
+        ProxyMode::System => match system_proxy_note(skipped) {
+            (note, true) => {
+                ui.colored_label(ORANGE, note);
             }
-            (Some(url), _) => {
-                ui.weak(tf(
-                    "Windows is configured with a PAC script, which will be used:\n{}",
-                    &[&url],
-                ));
-            }
-            (None, true) => {
-                ui.weak(t(
-                    "Windows has \"Automatically detect settings\" on: the PAC script is \
-                     looked up via WPAD (DHCP, then DNS) before the first request. If \
-                     what it finds isn't a usable script, requests go out directly.",
-                ));
-            }
-            (None, false) => {
-                ui.weak(t(
-                    "Uses the OS proxy settings and HTTP(S)_PROXY / NO_PROXY variables.",
-                ));
+            (note, false) => {
+                ui.weak(note);
             }
         },
         ProxyMode::None => {
@@ -12076,6 +11973,7 @@ mod ui_tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
+    use crate::runner::RunOptions;
     use crate::script::TestResult;
     use crate::store::{HistoryEntry, State};
     use crate::stream::Event;
