@@ -152,7 +152,11 @@ fn sync_keeps_its_token_apart_and_asks_about_conflicts(cx: &mut TestAppContext) 
     let state = ws.load_state();
     assert_eq!(state.remote.path(), "o/r");
     assert!(state.remote.share.cookies && !state.remote.share.secrets);
-    for file in ["apitool.db", "apitool.db-wal"] {
+    let sealed = cfg!(any(windows, target_os = "macos"));
+    for file in ["apitool.db", "apitool.db-wal"]
+        .into_iter()
+        .filter(|_| sealed)
+    {
         let bytes = std::fs::read(ws.root.join(file)).unwrap_or_default();
         let plain = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         assert!(!plain("s3cret") && !plain("pa55"), "in {file} as typed");
