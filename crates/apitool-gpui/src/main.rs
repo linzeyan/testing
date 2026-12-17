@@ -7,9 +7,28 @@ mod kv;
 mod request;
 mod sidebar;
 mod theme;
+mod tree_menu;
 mod window;
 
-gpui_kit::assets::icon_assets!(Extra, [FilePlus, LayersPlus]);
+gpui_kit::assets::icon_assets!(
+    Extra,
+    [
+        FilePlus,
+        LayersPlus,
+        Ellipsis,
+        Trash,
+        Pencil,
+        CopyPlus,
+        FolderPlus,
+        ArrowUpDown,
+        Copy,
+        Upload,
+        ExternalLink,
+        PanelLeft,
+        X,
+        Undo2
+    ]
+);
 
 /// The component icons, and the few more the window uses.
 struct Assets;

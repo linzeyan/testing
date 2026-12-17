@@ -41,7 +41,7 @@ impl ApiWindow {
             });
         }
         self.naming = naming;
-        let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_)));
+        let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_) | Dialog::Delete(_)));
         if asking && !self.question.is_focused(window) {
             window.focus(&self.question, cx);
         } else if self.wb.dialog.is_none()
@@ -91,6 +91,10 @@ impl ApiWindow {
         match self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.wb.answer_unsaved(true),
             Some(Dialog::Name { .. }) => drop(self.wb.submit_name()),
+            Some(Dialog::Delete(ref paths)) => {
+                let paths = paths.clone();
+                self.wb.delete_paths(&paths);
+            }
             _ => {}
         }
         self.sync(window, cx);
@@ -158,6 +162,28 @@ impl ApiWindow {
             ))
     }
 
+    fn delete_card(&self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) -> Div {
+        let (what, lines) = self.wb.delete_question(paths);
+        Self::card(cx)
+            .child(div().font_semibold().child(t("Delete")))
+            .child(div().text_sm().child(what))
+            .children(lines.into_iter().map(|line| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(line)
+            }))
+            .child(Self::buttons(
+                Button::new("delete-cancel")
+                    .label(t("Cancel"))
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                [Button::new("delete-confirm")
+                    .danger()
+                    .label(t("Delete"))
+                    .on_click(cx.listener(|this, _, w, cx| this.confirm(w, cx)))],
+            ))
+    }
+
     fn name_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let Some(Dialog::Name { kind, error, .. }) = &self.wb.dialog else {
             return None;
@@ -210,6 +236,7 @@ impl ApiWindow {
         let card = match &self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.unsaved_card(cx),
             Some(Dialog::Name { .. }) => self.name_card(cx)?,
+            Some(Dialog::Delete(paths)) => self.delete_card(paths, cx),
             _ => return None,
         };
         Some(

@@ -8,6 +8,9 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 
 use crate::window::ApiWindow;
 
+mod tabs;
+mod tree;
+
 /// A workspace of its own with one request, `users`, going to `url`.
 pub(crate) fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
     let dir = std::env::temp_dir().join(format!("apitool-gpui-{name}-{}", std::process::id()));
@@ -473,4 +476,46 @@ pub(crate) fn click_id(
     cx.update_window(handle.into(), |_, window, cx| window.click(id, cx))
         .unwrap();
     settle(handle, cx);
+}
+
+/// Clicks the element read out as `label` (the last of several, the one drawn on top:
+/// a menu's item over the tree's row of the same name).
+pub(crate) fn click_label(label: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let found = window.find_all_by_label(label);
+        let item = (found.iter()).rfind(|e| {
+            matches!(
+                e.role(),
+                Some(gpui_kit::Role::MenuItem | gpui_kit::Role::MenuItemCheckBox)
+            )
+        });
+        let at = item
+            .or(found.last())
+            .unwrap_or_else(|| panic!("nothing reads {label:?}"))
+            .bounds()
+            .center();
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(handle, cx);
+}
+
+/// The tree's rows as shown, top to bottom.
+pub(crate) fn rows(view: &Entity<ApiWindow>, cx: &mut TestAppContext) -> Vec<String> {
+    view.read_with(cx, |v, cx| {
+        let tree = v.tree.read(cx);
+        (0..)
+            .map_while(|i| tree.entry(i).map(|e| e.item().label.to_string()))
+            .collect()
+    })
+}
+
+/// The index of the row named `name`.
+pub(crate) fn row(view: &Entity<ApiWindow>, name: &str, cx: &mut TestAppContext) -> usize {
+    let rows = rows(view, cx);
+    (rows.iter().position(|r| r == name)).unwrap_or_else(|| panic!("no row {name}: {rows:?}"))
 }

@@ -4,23 +4,26 @@ use std::time::Duration;
 
 use apitool_core::i18n::t;
 use apitool_core::store::Workspace;
+use apitool_core::workbench::dialogs::{Dialog, NameKind};
 use apitool_core::workbench::editor::url_edited;
 use apitool_core::workbench::palette::{ORANGE, method_rgb, status_rgb};
+use apitool_core::workbench::sidebar::DropAt;
 use apitool_core::workbench::text::{human_size, short_method};
 use apitool_core::workbench::{Repaint, Workbench};
 use futures::StreamExt as _;
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv::KvTable;
-use crate::theme;
+use crate::{theme, tree_menu};
 
 pub type Bench = Workbench<(), ()>;
 
@@ -31,6 +34,11 @@ actions!(
         SaveRequest,
         CloseTab,
         NewRequest,
+        ReopenTab,
+        DeleteRows,
+        Rename,
+        Duplicate,
+        ToggleSidebar,
         Confirm,
         Dismiss
     ]
@@ -48,6 +56,21 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveRequest, Some("ApiWindow")),
         KeyBinding::new(key("cmd-w", "ctrl-w"), CloseTab, Some("ApiWindow")),
         KeyBinding::new(key("cmd-n", "ctrl-n"), NewRequest, Some("ApiWindow")),
+        KeyBinding::new(
+            key("cmd-shift-t", "ctrl-shift-t"),
+            ReopenTab,
+            Some("ApiWindow"),
+        ),
+        // Delete, or ⌘⌫ on a Mac, whose keyboards have none. A text field takes both first.
+        KeyBinding::new("delete", DeleteRows, Some("ApiWindow")),
+        KeyBinding::new(
+            key("cmd-backspace", "ctrl-backspace"),
+            DeleteRows,
+            Some("ApiWindow"),
+        ),
+        KeyBinding::new("f2", Rename, Some("ApiWindow")),
+        KeyBinding::new(key("cmd-d", "ctrl-d"), Duplicate, Some("ApiWindow")),
+        KeyBinding::new(key("cmd-\\", "ctrl-\\"), ToggleSidebar, Some("ApiWindow")),
         KeyBinding::new("enter", Confirm, Some("Question")),
         KeyBinding::new("escape", Dismiss, Some("Question")),
     ]);
@@ -62,6 +85,17 @@ pub struct ApiWindow {
     pub(crate) expanded: HashSet<SharedString>,
     /// `wb.tree_changes` the tree was last built from.
     pub(crate) shown_tree: u64,
+    /// The tree row under the pointer, and the one whose `⋯` menu is open: they show it.
+    pub(crate) hovered: Option<SharedString>,
+    pub(crate) more_open: Option<SharedString>,
+    /// Where the rows dragged over the tree would land.
+    pub(crate) drop_hint: Option<DropAt>,
+    /// How fast a drag held near the tree's edge scrolls it, and whether that's going on.
+    pub(crate) edge: f32,
+    pub(crate) edge_running: bool,
+    pub(crate) tab_scroll: ScrollHandle,
+    /// Whether the tab strip was wider than its room when last laid out.
+    tabs_overflow: bool,
     pub filter: Entity<InputState>,
     pub url: Entity<InputState>,
     pub response: Entity<EditorState>,
@@ -146,6 +180,15 @@ impl ApiWindow {
             cx.subscribe_in(&headers, window, Self::headers_event),
             cx.subscribe_in(&vars, window, Self::vars_event),
             cx.subscribe_in(&asserts, window, Self::asserts_event),
+            // Edits made outside the window (git pull, an editor) show when it's back.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.wb.sync();
+                if window.is_window_active() {
+                    this.wb.refresh_from_disk();
+                }
+                this.sync(window, cx);
+                cx.notify();
+            }),
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -156,6 +199,13 @@ impl ApiWindow {
             methods: HashMap::new(),
             expanded: HashSet::new(),
             shown_tree: u64::MAX,
+            hovered: None,
+            more_open: None,
+            drop_hint: None,
+            edge: 0.0,
+            edge_running: false,
+            tab_scroll: ScrollHandle::new(),
+            tabs_overflow: false,
             filter,
             url,
             response,
@@ -221,7 +271,14 @@ impl ApiWindow {
             self.shown = open.map(|(p, _)| p);
             if let Some(path) = self.shown.clone() {
                 self.reveal(&path);
+                if let Some(ix) = self.wb.tab_index(&path) {
+                    self.tab_scroll.scroll_to_item(ix);
+                }
             }
+            self.shown_tree = u64::MAX;
+        }
+        if let Some(path) = self.wb.reveal.take() {
+            self.reveal(&path);
             self.shown_tree = u64::MAX;
         }
         if self.shown_tree != self.wb.tree_changes {
@@ -299,23 +356,23 @@ impl ApiWindow {
                 .map(|o| o.draft.method.clone())
                 .or_else(|| self.method_of(&tab.path))
                 .unwrap_or_default();
-            let close =
-                Button::new(("close-tab", ix))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(t("Close tab"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_tab(path.clone(), window, cx)
-                    }));
+            let (close, middle) = (path.clone(), path);
+            let close = Button::new(("close-tab", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip(t("Close tab"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_tab(close.clone(), window, cx)
+                }));
             Tab::new()
-                .child(
+                .label(name)
+                .prefix(Self::method_label(&method).w_auto().pl_2())
+                .suffix(
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(Self::method_label(&method).w_auto())
-                        .child(name)
                         .when(dirty, |row| {
                             row.child(
                                 div()
@@ -324,19 +381,87 @@ impl ApiWindow {
                                     .rounded_full()
                                     .bg(theme::color(ORANGE)),
                             )
-                        }),
+                        })
+                        .child(close),
                 )
-                .suffix(close)
+                // A preview: the next request clicked in the tree takes this tab.
+                .when(tab.preview, |tab| tab.italic())
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_tab(middle.clone(), window, cx)
+                    }),
+                )
         });
-        TabBar::new("tabs")
-            .selected_index(selected.unwrap_or(usize::MAX))
-            .children(tabs)
-            .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                if let Some(tab) = this.wb.tabs.get(*ix) {
-                    let path = tab.path.clone();
-                    this.open(path, window, cx);
-                }
-            }))
+        let this = cx.entity().downgrade();
+        let view = cx.entity();
+        let scroll = self.tab_scroll.clone();
+        let shown = self.tabs_overflow;
+        div()
+            .flex()
+            .items_center()
+            .child(
+                Button::new("sidebar-toggle")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::PanelLeft))
+                    .tooltip(t("Show or hide the sidebar"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
+            .child(
+                TabBar::new("tab-bar")
+                    .flex_1()
+                    .min_w_0()
+                    .track_scroll(&self.tab_scroll)
+                    // A list of every tab at the end, while they don't all fit.
+                    .menu(self.tabs_overflow)
+                    .selected_index(selected.unwrap_or(usize::MAX))
+                    .children(tabs)
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        if let Some(tab) = this.wb.tabs.get(*ix) {
+                            let path = tab.path.clone();
+                            this.open(path, window, cx);
+                        }
+                    }))
+                    .context_menu(move |ix, menu, _, cx| tree_menu::tab_menu(&this, ix, menu, cx)),
+            )
+            .child(
+                canvas(
+                    move |_, _, cx| {
+                        // Known once the strip is laid out: drawn again with the list or
+                        // without it.
+                        let overflow = scroll.max_offset().x > px(0.5);
+                        if overflow != shown {
+                            cx.defer(move |cx| {
+                                view.update(cx, |this, cx| {
+                                    this.tabs_overflow = overflow;
+                                    cx.notify();
+                                })
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_0(),
+            )
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.wb.hide_sidebar = !self.wb.hide_sidebar;
+        self.wb.save_state();
+        cx.notify();
+    }
+
+    fn ask_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .wb
+            .tree_target(self.wb.tree_focus && !self.wb.hide_sidebar);
+        if let Some(path) = target.filter(|_| self.wb.dialog.is_none()) {
+            let name = self.wb.name_of(&path);
+            self.wb.dialog = Some(Dialog::name(NameKind::Rename(path), name));
+            self.sync(window, cx);
+            cx.notify();
+        }
     }
 
     fn method_of(&self, path: &Path) -> Option<String> {
@@ -405,6 +530,7 @@ impl Render for ApiWindow {
         let main = match self.wb.open {
             Some(_) => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
@@ -425,14 +551,22 @@ impl Render for ApiWindow {
                 ),
             None => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(t(
-                    "Open a request from the list, or make one with New request.",
-                )),
+                .flex_col()
+                .child(self.tab_bar(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(
+                            "Open a request from the list, or make one with New request.",
+                        )),
+                ),
         };
         div()
             .key_context("ApiWindow")
@@ -450,12 +584,36 @@ impl Render for ApiWindow {
                     this.close_tab(path, w, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ReopenTab, w, cx| {
+                if this.wb.dialog.is_none() {
+                    this.wb.reopen_tab();
+                    this.sync(w, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteRows, w, cx| {
+                this.wb
+                    .ask_delete(this.wb.tree_focus && !this.wb.hide_sidebar);
+                this.sync(w, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Rename, w, cx| this.ask_rename(w, cx)))
+            .on_action(cx.listener(|this, _: &Duplicate, w, cx| {
+                if let Some(path) = this.wb.open.as_ref().map(|o| o.path.clone())
+                    && this.wb.dialog.is_none()
+                {
+                    this.wb.duplicate(&path);
+                    this.sync(w, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .relative()
             .size_full()
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.sidebar(cx))
+            .when(!self.wb.hide_sidebar, |w| w.child(self.sidebar(cx)))
             .child(main)
             .children(self.dialog(cx))
     }

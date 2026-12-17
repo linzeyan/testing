@@ -35,7 +35,8 @@ use crate::workbench::response::{
     remember, shown_view, unhide, wrap_rows,
 };
 use crate::workbench::runner::{RunState, run_order, tree_requests};
-use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
+use crate::workbench::sidebar::{DropAt, TabMenu, TreeRow, can_drop, drop_at};
+use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, switch_targets};
 use crate::workbench::syntax::{Kind, Lang, json_tokens};
 use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
 use crate::workbench::tasks::{CaptureView, LoadView, StreamSession};
@@ -50,6 +51,7 @@ type ResponseView = crate::workbench::response::ResponseView<egui::TextureHandle
 type Shown = crate::workbench::response::Shown<egui::TextureHandle>;
 type Undo = (egui::Id, egui::text_edit::TextEditState);
 type Open = crate::workbench::open::Open<Undo>;
+#[cfg(test)]
 type Tab = crate::workbench::open::Tab<egui::TextureHandle, Undo>;
 type Workbench = crate::workbench::Workbench<egui::TextureHandle, Undo>;
 
@@ -213,13 +215,7 @@ pub struct App {
 
 impl App {
     fn export_dialog(&mut self, dir: &Path, format: Format) {
-        let name = match dir == self.wb.ws.collections() {
-            true => "API".to_owned(),
-            false => {
-                crate::store::unescape_name(&dir.file_name().unwrap_or_default().to_string_lossy())
-            }
-        };
-        let (file, filter) = format.file(&name);
+        let (file, filter) = self.wb.export_file(dir, format);
         if let Some(to) = pick_file(&file, &[filter], true) {
             self.wb.export(dir, format, Path::new(&to));
         }
@@ -274,7 +270,7 @@ impl App {
         }
         if pressed(&RENAME)
             && free
-            && let Some(path) = self.tree_target()
+            && let Some(path) = self.wb.tree_target(self.tree_focused())
         {
             self.wb.dialog = Some(Dialog::name(
                 NameKind::Rename(path.clone()),
@@ -436,48 +432,6 @@ impl App {
             let ms = *worst * 1000.0;
             log::info!("{count} frames over 50 ms, the slowest {ms:.0} ms");
             (*count, *worst, *logged) = (0, 0.0, Some(Instant::now()));
-        }
-    }
-
-    fn follow_move(&mut self, old: &Path, new: &Path) {
-        self.wb.follow_move(old, new);
-        // The same request still: it keeps its undo history.
-        self.editing.iter_mut().for_each(|p| follow(p, old, new));
-    }
-
-    /// After a drag and drop in the tree, with where each went; a reorder in place keeps
-    /// the path.
-    fn moved(&mut self, moves: Vec<(PathBuf, Result<PathBuf, String>)>) {
-        let (mut last, mut count, mut errors) = (None, 0, Vec::new());
-        for (path, result) in moves {
-            match result {
-                Ok(new) => {
-                    if new != path {
-                        self.follow_move(&path, &new);
-                        count += 1;
-                    }
-                    last = Some(new);
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        self.wb.tree_picked.clear();
-        if let Some(new) = last {
-            if count == 1 {
-                self.wb.status = tf("Moved to \"{}\"", &[&self.wb.ws.display_name(&new)]);
-            } else if count > 1 {
-                let dir = new
-                    .parent()
-                    .map(|d| self.wb.ws.display_name(d))
-                    .unwrap_or_default();
-                self.wb.status = tf("Moved {} items to \"{}\"", &[&count, &dir]);
-            }
-            self.wb.reload();
-            self.wb.save_state();
-            self.wb.reveal = Some(new);
-        }
-        if !errors.is_empty() {
-            self.wb.fail(errors.join("; "));
         }
     }
 
@@ -884,14 +838,8 @@ impl eframe::App for App {
         // is at; ⌘⌫ for Mac keyboards, which have no Delete. Not while typing: there the
         // keys edit the text. Picked rows aside, only after a click in the tree: a stray
         // Delete elsewhere shouldn't offer to delete the open request.
-        let doomed = match self.wb.tree_picked.is_empty() {
-            true => self
-                .tree_target()
-                .filter(|_| self.tree_focused())
-                .map(|p| vec![p]),
-            false => Some(self.wb.tree_picked.clone()),
-        };
-        if let Some(doomed) = doomed
+        let doomed = !self.wb.tree_picked.is_empty() || self.tree_focused();
+        if doomed
             && self.wb.dialog.is_none()
             && self.wb.env_editor.is_none()
             && !ui.ctx().text_edit_focused()
@@ -900,7 +848,7 @@ impl eframe::App for App {
                     || i.consume_key(Modifiers::COMMAND, Key::Backspace)
             })
         {
-            self.wb.dialog = Some(Dialog::Delete(doomed));
+            self.wb.ask_delete(self.tree_focused());
         }
         if ui.input_mut(|i| i.consume_shortcut(&FOCUS_URL))
             && !self.wb.folder_shown
@@ -1477,7 +1425,7 @@ impl App {
             });
         }
         let mut actions = Vec::new();
-        let mut rows = Vec::new();
+        let mut rows = Rows::default();
         let open = self.wb.open.as_ref().map(|o| o.path.clone());
         let query = self.wb.tree_filter.trim().to_lowercase();
         let found;
@@ -1564,59 +1512,12 @@ impl App {
                     self.wb.tree_picked.clear();
                     self.wb.activate(path, pin);
                 }
-                TreeAction::OpenNew(path) => {
-                    // Its tab first, as reopen_tab does: activate would reuse a preview tab.
-                    if self.wb.tab_index(&path).is_none() {
-                        let shown =
-                            (self.wb.open.as_ref()).and_then(|o| self.wb.tab_index(&o.path));
-                        let at = shown.map_or(self.wb.tabs.len(), |i| i + 1);
-                        self.wb.tabs.insert(at, Tab::new(path.clone(), false));
-                    }
-                    self.wb.tree_picked.clear();
-                    self.wb.activate(path, true);
-                }
+                TreeAction::OpenNew(path) => self.wb.open_new(path),
                 TreeAction::Folder(path) => self.wb.tree_folder = Some(path),
-                TreeAction::Pick(path) => {
-                    // The open request was the one picked so far.
-                    if self.wb.tree_picked.is_empty()
-                        && let Some(open) = open.clone().filter(|o| *o != path)
-                    {
-                        self.wb.tree_picked.push(open);
-                    }
-                    match self.wb.tree_picked.iter().position(|p| *p == path) {
-                        Some(i) => drop(self.wb.tree_picked.remove(i)),
-                        None => self.wb.tree_picked.push(path),
-                    }
-                }
-                TreeAction::PickTo(path) => {
-                    let anchor = self.wb.tree_picked.last().cloned().or(open.clone());
-                    let at = |p: &Path| rows.iter().position(|r| r.path == p);
-                    self.wb.tree_picked = match anchor.as_deref().and_then(at).zip(at(&path)) {
-                        // Requests only: a folder in between would take all it holds along.
-                        Some((a, b)) => (rows[a.min(b)..=a.max(b)].iter())
-                            .filter(|r| r.folder.is_none())
-                            .map(|r| r.path.clone())
-                            .collect(),
-                        None => vec![path],
-                    };
-                    // Last stays the anchor for the next Shift+click.
-                    if let Some(anchor) = anchor.filter(|a| self.wb.tree_picked.contains(a)) {
-                        self.wb.tree_picked.retain(|p| *p != anchor);
-                        self.wb.tree_picked.push(anchor);
-                    }
-                }
+                TreeAction::Pick(path) => self.wb.pick(path),
+                TreeAction::PickTo(path) => self.wb.pick_to(path, &rows.rows),
                 TreeAction::Drag(path) => {
-                    let held = match self.wb.tree_picked.contains(&path) {
-                        // In the tree's order, so they land in it.
-                        true => outermost(
-                            &(rows.iter())
-                                .filter(|r| self.wb.tree_picked.contains(&r.path))
-                                .map(|r| r.path.clone())
-                                .collect::<Vec<_>>(),
-                        ),
-                        false => vec![path],
-                    };
-                    egui::DragAndDrop::set_payload(ui.ctx(), held);
+                    egui::DragAndDrop::set_payload(ui.ctx(), self.wb.held(&path, &rows.rows));
                 }
                 TreeAction::Dialog(d) => self.wb.dialog = Some(d),
                 TreeAction::Duplicate(path) => self.wb.duplicate(&path),
@@ -1636,36 +1537,12 @@ impl App {
                 TreeAction::Copy(dir, format) => self.copy_as(&dir, format, ui.ctx()),
                 TreeAction::Export(dir, format) => self.export_dialog(&dir, format),
                 TreeAction::Mock(dir) => self.wb.start_mock(dir, &repaint(ui.ctx())),
-                TreeAction::Sort(dir, by, descending) => {
-                    let sorted = self.wb.ws.load_folder(&dir).and_then(|mut f| {
-                        (f.sort, f.descending) = (by, descending);
-                        self.wb.ws.save_folder(&dir, &f)
-                    });
-                    match sorted {
-                        Ok(()) => self.wb.reload(),
-                        Err(e) => self.wb.fail(e),
+                TreeAction::Sort(dir, by, descending) => self.wb.sort_folder(&dir, by, descending),
+                TreeAction::Drop(held, at) => {
+                    // The same request still: it keeps its undo history.
+                    for (old, new) in self.wb.drop_held(held, at) {
+                        self.editing.iter_mut().for_each(|p| follow(p, &old, &new));
                     }
-                }
-                TreeAction::Move(paths, folder) => {
-                    let moves = (paths.into_iter())
-                        .map(|p| {
-                            let moved = self.wb.ws.move_into(&p, &folder);
-                            (p, moved)
-                        })
-                        .collect();
-                    self.moved(moves);
-                }
-                TreeAction::Place(paths, mut target, mut after) => {
-                    let mut moves = Vec::new();
-                    for p in paths {
-                        let moved = self.wb.ws.place(&p, &target, after);
-                        // Each goes after the one before, so they keep their order.
-                        if let Ok(new) = &moved {
-                            (target, after) = (new.clone(), true);
-                        }
-                        moves.push((p, moved));
-                    }
-                    self.moved(moves);
                 }
             }
         }
@@ -1673,19 +1550,9 @@ impl App {
 
     /// For Postman's Import > Raw text.
     fn copy_as(&mut self, dir: &Path, format: Format, ctx: &egui::Context) {
-        let (file, _) = format.file("API");
-        let vars = (
-            &self.wb.globals,
-            &self.wb.vars,
-            self.wb.active_env.as_deref(),
-        );
-        self.wb.status = match format.text(&self.wb.ws, dir, Path::new(&file), vars) {
-            Ok((text, left)) => {
-                ctx.copy_text(text);
-                tf("Copied as {}{}", &[&format.name(), &left])
-            }
-            Err(e) => e,
-        };
+        if let Some(text) = self.wb.copy_as(dir, format) {
+            ctx.copy_text(text);
+        }
     }
 
     fn capture_ui(&mut self, ui: &mut egui::Ui) {
@@ -2109,13 +1976,6 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        enum Menu {
-            Duplicate,
-            Others,
-            Right,
-            All,
-            Reopen,
-        }
         // No request tab is lit while the runner's, the capture's or a folder's chip is.
         let runner = self
             .wb
@@ -2225,7 +2085,7 @@ impl App {
                                     menu_item(ui, Some(icon::COPY_PLUS), t("Duplicate request"))
                                         .shortcut_text(shortcut(&DUPLICATE));
                                 if ui.add(item).clicked() {
-                                    menu = Some((i, Menu::Duplicate));
+                                    menu = Some((i, TabMenu::Duplicate));
                                 }
                                 ui.separator();
                                 let item = menu_item(ui, Some(icon::X), t("Close tab"))
@@ -2234,9 +2094,9 @@ impl App {
                                     close = Some(tab.path.clone());
                                 }
                                 for (label, action) in [
-                                    (t("Close other tabs"), Menu::Others),
-                                    (t("Close tabs to the right"), Menu::Right),
-                                    (t("Close all tabs"), Menu::All),
+                                    (t("Close other tabs"), TabMenu::Others),
+                                    (t("Close tabs to the right"), TabMenu::Right),
+                                    (t("Close all tabs"), TabMenu::All),
                                 ] {
                                     // One × says closing for the group; the words say which.
                                     if ui.add(menu_item(ui, None, label)).clicked() {
@@ -2247,7 +2107,7 @@ impl App {
                                 let item = menu_item(ui, Some(icon::UNDO), t("Reopen closed tab"))
                                     .shortcut_text(shortcut(&REOPEN_TAB));
                                 if ui.add_enabled(!self.wb.closed.is_empty(), item).clicked() {
-                                    menu = Some((i, Menu::Reopen));
+                                    menu = Some((i, TabMenu::Reopen));
                                 }
                             });
                             let key = shortcut_label(ui.ctx(), &CLOSE_TAB);
@@ -2312,19 +2172,7 @@ impl App {
             show = Some(path);
         }
         if let Some((i, action)) = menu {
-            let paths = self.wb.tabs.iter().map(|t| t.path.clone());
-            let paths: Vec<PathBuf> = match action {
-                Menu::Duplicate => return self.wb.duplicate(&self.wb.tabs[i].path.clone()),
-                Menu::Reopen => return self.wb.reopen_tab(),
-                Menu::Others => paths
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, p)| p)
-                    .collect(),
-                Menu::Right => paths.skip(i + 1).collect(),
-                Menu::All => paths.collect(),
-            };
-            self.wb.close_tabs(paths);
+            self.wb.tab_menu(i, action);
         } else if let Some(path) = close {
             self.wb.close_tab(&path);
         } else if let Some(path) = show {
@@ -3333,13 +3181,16 @@ impl App {
             _ => 0,
         };
         let folders = self.wb.name_folders();
+        let question = match &self.wb.dialog {
+            Some(Dialog::Delete(paths)) => self.wb.delete_question(paths),
+            _ => Default::default(),
+        };
         let Some(dialog) = &mut self.wb.dialog else {
             return;
         };
         let open_name = self.wb.open.as_ref().map(Open::name).unwrap_or_default();
         let root = self.wb.ws.root.display().to_string();
         let collections = self.wb.ws.collections();
-        let names = |p: &Path| (self.wb.names.get(p).cloned()).unwrap_or_else(|| leaf_name(p));
         let mut cancel = false;
         let mut then: Option<Then> = None;
         let targets = match dialog {
@@ -3429,34 +3280,10 @@ impl App {
                 }
                 Dialog::Delete(paths) => {
                     ui.heading(t("Delete"));
-                    let what = match paths.as_slice() {
-                        [path] if !crate::store::is_request(path) => tf(
-                            "Delete the folder \"{}\" and everything in it?",
-                            &[&leaf_name(path)],
-                        ),
-                        [path] => tf("Delete the request \"{}\"?", &[&names(path)]),
-                        _ if paths.iter().all(|p| crate::store::is_request(p)) => {
-                            tf("Delete these {} requests?", &[&paths.len()])
-                        }
-                        _ => tf(
-                            "Delete these {} items, folders with everything in them?",
-                            &[&paths.len()],
-                        ),
-                    };
+                    let (what, lines) = &question;
                     ui.label(what);
-                    if paths.len() > 1 {
-                        const SHOWN: usize = 8;
-                        for path in paths.iter().take(SHOWN) {
-                            let slash = if crate::store::is_request(path) {
-                                ""
-                            } else {
-                                "/"
-                            };
-                            ui.weak(format!("• {}{slash}", names(path)));
-                        }
-                        if paths.len() > SHOWN {
-                            ui.weak(tf("… and {} more", &[&(paths.len() - SHOWN)]));
-                        }
+                    for line in lines {
+                        ui.weak(line);
                     }
                     ui.horizontal(|ui| {
                         let delete = egui::Button::new(
@@ -3464,35 +3291,8 @@ impl App {
                         )
                         .fill(RED);
                         if ui.add(delete).clicked() || enter_pressed(ui) {
-                            let paths = outermost(paths);
-                            then = Some(Box::new(move |app, _| {
-                                app.wb.dialog = None;
-                                let mut deleted = Vec::new();
-                                for path in paths {
-                                    match app.wb.ws.delete(&path) {
-                                        Ok(()) => deleted.push(path),
-                                        Err(e) => app.wb.fail(e),
-                                    }
-                                }
-                                // The delete was confirmed; its tabs close without asking.
-                                let active = app.wb.open.as_ref().map(|o| o.path.clone());
-                                let gone = |p: &Path| deleted.iter().any(|d| p.starts_with(d));
-                                app.wb
-                                    .tabs
-                                    .retain(|t| !gone(&t.path) || Some(&t.path) == active.as_ref());
-                                if let Some(i) = active
-                                    .filter(|p| gone(p))
-                                    .and_then(|p| app.wb.tab_index(&p))
-                                {
-                                    app.wb.drop_tab(i);
-                                }
-                                app.wb.tree_picked.clear();
-                                if app.wb.tree_folder.as_deref().is_some_and(gone) {
-                                    app.wb.tree_folder = None;
-                                }
-                                app.wb.save_state();
-                                app.wb.reload();
-                            }));
+                            let paths = paths.clone();
+                            then = Some(Box::new(move |app, _| app.wb.delete_paths(&paths)));
                         }
                         cancel = ui.button(t("Cancel")).clicked();
                     });
@@ -5645,17 +5445,6 @@ impl App {
         !self.wb.hide_sidebar && !self.crowded
     }
 
-    /// What F2 and Delete are for: the folder last clicked, while the tree has the focus,
-    /// else the open request.
-    fn tree_target(&self) -> Option<PathBuf> {
-        let folder = self.wb.tree_folder.clone().filter(|_| self.tree_focused());
-        // Else what's in front: the folder page shown, not the request behind it.
-        let page = self.wb.folder_editor().filter(|_| self.wb.folder_shown);
-        folder
-            .or_else(|| page.map(|ed| ed.dir.clone()))
-            .or_else(|| self.wb.open.as_ref().map(|o| o.path.clone()))
-    }
-
     fn act(&mut self, action: Action) {
         log::debug!("action {action:?}");
         let root = self.wb.ws.collections();
@@ -5700,20 +5489,28 @@ impl App {
     }
 }
 
-/// A tree row as drawn this frame: where a drop lands, and the order Shift+click picks in.
-struct TreeRow {
-    path: PathBuf,
-    rect: egui::Rect,
-    /// For a folder, whether it's open.
-    folder: Option<bool>,
+/// The tree's rows as drawn this frame, and their rectangles.
+#[derive(Default)]
+struct Rows {
+    rows: Vec<TreeRow>,
+    rects: Vec<egui::Rect>,
 }
 
-/// Where what's held over the tree would go.
-#[derive(Debug, PartialEq)]
-enum DropAt {
-    Into(PathBuf),
-    /// Next to that row: after it, else before.
-    Beside(PathBuf, bool),
+impl Rows {
+    fn push(&mut self, path: &Path, rect: egui::Rect, folder: Option<bool>) {
+        self.rows.push(TreeRow {
+            path: path.to_owned(),
+            top: rect.top(),
+            bottom: rect.bottom(),
+            folder,
+        });
+        self.rects.push(rect);
+    }
+
+    fn rect(&self, path: &Path) -> Option<egui::Rect> {
+        let at = self.rows.iter().position(|r| r.path == path)?;
+        Some(self.rects[at])
+    }
 }
 
 /// What the tree is drawn with, besides its nodes.
@@ -5743,7 +5540,7 @@ fn tree_ui(
     ui: &mut egui::Ui,
     nodes: &[Node],
     view: &TreeView,
-    rows: &mut Vec<TreeRow>,
+    rows: &mut Rows,
     actions: &mut Vec<TreeAction>,
 ) {
     for node in nodes {
@@ -5784,11 +5581,7 @@ fn tree_ui(
                     false => view.picked.contains(path),
                 };
                 let row = tree_row(ui, path, name, picked, lead, None);
-                rows.push(TreeRow {
-                    path: path.clone(),
-                    rect: row.rect,
-                    folder: Some(open),
-                });
+                rows.push(path, row.rect, Some(open));
                 if row.clicked() {
                     match ui.input(|i| i.modifiers.command) {
                         true => actions.push(TreeAction::Pick(path.clone())),
@@ -5831,11 +5624,7 @@ fn tree_ui(
                     method_badge(ui, method, 5);
                 };
                 let row = tree_row(ui, path, name, picked, lead, status);
-                rows.push(TreeRow {
-                    path: path.clone(),
-                    rect: row.rect,
-                    folder: None,
-                });
+                rows.push(path, row.rect, None);
                 let modifiers = ui.input(|i| i.modifiers);
                 if row.clicked() && modifiers.command {
                     actions.push(TreeAction::Pick(path.clone()));
@@ -5977,32 +5766,11 @@ fn shortcut_label(ctx: &egui::Context, k: &KeyboardShortcut) -> String {
     }
 }
 
-/// Where something held at height `y` goes: beside a request by its nearer half; beside a
-/// folder over its top quarter (or the bottom one, when closed), else into it; below every
-/// row, into `root`. Rows reach halfway into the spacing between them, so there's no gap
-/// where a drop does nothing.
-fn drop_at(rows: &[TreeRow], y: f32, gap: f32, root: &Path) -> Option<DropAt> {
-    if rows.first().is_some_and(|r| y < r.rect.top() - gap / 2.0) {
-        return None;
-    }
-    let Some(row) = rows.iter().find(|r| y < r.rect.bottom() + gap / 2.0) else {
-        return Some(DropAt::Into(root.to_owned()));
-    };
-    let f = (y - row.rect.top()) / row.rect.height();
-    let path = row.path.clone();
-    Some(match row.folder {
-        None => DropAt::Beside(path, f >= 0.5),
-        Some(_) if f < 0.25 => DropAt::Beside(path, false),
-        Some(false) if f > 0.75 => DropAt::Beside(path, true),
-        Some(_) => DropAt::Into(path),
-    })
-}
-
 /// While rows are held over the tree: scrolls it near its edges, shows where they would
 /// land, and moves them there on release. `rest` is the space under the last row.
 fn tree_drop(
     ui: &egui::Ui,
-    rows: &[TreeRow],
+    rows: &Rows,
     rest: egui::Rect,
     root: &Path,
     actions: &mut Vec<TreeAction>,
@@ -6032,18 +5800,13 @@ fn tree_drop(
         return;
     }
     let gap = ui.spacing().item_spacing.y;
-    let Some(at) = drop_at(rows, p.y, gap, root) else {
+    let Some(at) = drop_at(&rows.rows, p.y, gap, root) else {
         return;
     };
-    let dir = match &at {
-        DropAt::Into(dir) => dir.as_path(),
-        DropAt::Beside(target, _) => target.parent().unwrap_or(root),
-    };
-    // A folder can't go inside itself.
-    if held.iter().any(|h| dir.starts_with(h)) {
+    if !can_drop(&held, &at, root) {
         return;
     }
-    let rect = |path: &Path| rows.iter().find(|r| r.path == path).map(|r| r.rect);
+    let rect = |path: &Path| rows.rect(path);
     let painter = ui.painter();
     match &at {
         DropAt::Beside(target, after) => {
@@ -6063,11 +5826,7 @@ fn tree_drop(
     }
     if ui.input(|i| i.pointer.any_released()) {
         egui::DragAndDrop::take_payload::<Vec<PathBuf>>(ctx);
-        let held = held.to_vec();
-        actions.push(match at {
-            DropAt::Into(dir) => TreeAction::Move(held, dir),
-            DropAt::Beside(target, after) => TreeAction::Place(held, target, after),
-        });
+        actions.push(TreeAction::Drop(held.to_vec(), at));
     }
 }
 
@@ -14679,34 +14438,6 @@ mod ui_tests {
         assert_eq!(order(&h), ["a", "api", "b"]);
         let a = h.state().wb.ws.request_path("a").unwrap();
         assert!(a.starts_with(&top) && h.state().wb.ws.exists(&a));
-    }
-
-    /// Every height over the tree lands somewhere: the spacing between rows belongs to the
-    /// rows beside it (a drop there did nothing), a folder takes what's dropped on its
-    /// middle, and below the last row is the top level.
-    #[test]
-    fn every_height_over_the_tree_has_a_drop_target() {
-        let root = Path::new("/c");
-        let row = |name: &str, top: f32, folder| TreeRow {
-            path: root.join(name),
-            rect: egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(100.0, 20.0)),
-            folder,
-        };
-        let rows = [
-            row("a.toml", 0.0, None),
-            row("f", 24.0, Some(false)),
-            row("b.toml", 48.0, None),
-        ];
-        let at = |y| drop_at(&rows, y, 4.0, root);
-        let beside = |name: &str, after| Some(DropAt::Beside(root.join(name), after));
-        assert_eq!(at(-3.0), None, "above the tree");
-        assert_eq!(at(5.0), beside("a.toml", false));
-        assert_eq!(at(15.0), beside("a.toml", true));
-        assert_eq!(at(21.5), beside("a.toml", true), "the gap under a");
-        assert_eq!(at(23.0), beside("f", false), "the gap over f");
-        assert_eq!(at(34.0), Some(DropAt::Into(root.join("f"))));
-        assert_eq!(at(43.0), beside("f", true), "the bottom of a closed folder");
-        assert_eq!(at(200.0), Some(DropAt::Into(root.to_owned())));
     }
 
     /// Ctrl+click and Shift+click pick several requests; dragging one of them takes them

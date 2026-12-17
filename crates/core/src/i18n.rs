@@ -1095,6 +1095,7 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Remove", "移除"),
     ("Rename", "重新命名"),
     ("Reopen closed tab", "重新開啟關閉的分頁"),
+    ("Reveal in sidebar", "在側邊欄顯示"),
     ("Repeat every", "每隔一段時間重送"),
     (
         "Replace the body with a request message, each field a random value of its type",
@@ -2370,6 +2371,7 @@ mod tests {
             include_str!("workbench/log.rs"),
             include_str!("workbench/runner.rs"),
             include_str!("workbench/switcher.rs"),
+            include_str!("workbench/sidebar.rs"),
             include_str!("workbench/text.rs"),
             include_str!("workbench/tabs.rs"),
             include_str!("workbench/dialogs.rs"),
