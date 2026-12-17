@@ -59,6 +59,7 @@ type Undo = (egui::Id, egui::text_edit::TextEditState);
 type Open = crate::workbench::open::Open<Undo>;
 type Tab = crate::workbench::open::Tab<egui::TextureHandle, Undo>;
 type Parked = crate::workbench::open::Parked<egui::TextureHandle, Undo>;
+type Workbench = crate::workbench::Workbench<egui::TextureHandle, Undo>;
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Below this workbench width (logical px) the response goes under the request: each half
@@ -168,73 +169,10 @@ const ENV_COLORS: [(&str, Color32); 5] = [
     (n_("Purple"), Color32::from_rgb(160, 100, 220)),
 ];
 
-/// Built lazily on first use (a PAC file may need downloading) and replaced wholesale when
-/// network settings change, so in-flight requests keep the client they started with.
-type SharedClient = Arc<tokio::sync::OnceCell<Result<net::Clients, String>>>;
 type Then = Box<dyn FnOnce(&mut App, &egui::Context)>;
 
 pub struct App {
-    ws: Workspace,
-    tree: Vec<Node>,
-    /// Request names by path, from `tree` (`set_tree`): a request's path ends in its id.
-    names: HashMap<PathBuf, String>,
-    /// Each request's latest kept status, shown on its tree row.
-    statuses: HashMap<PathBuf, u16>,
-    envs: Vec<String>,
-    /// Oldest first.
-    history: Vec<HistoryEntry>,
-    show_history: bool,
-    /// History rows whose name or URL contains it.
-    history_filter: String,
-    /// Sidebar filter: requests whose name contains it, and the folders leading to them.
-    tree_filter: String,
-    /// Rows picked with Ctrl or Shift+click; empty while just the open request is.
-    tree_picked: Vec<PathBuf>,
-    /// Set by a drop: the folders above it open on the next frame, so it stays in sight.
-    reveal: Option<PathBuf>,
-    /// Closed tabs and where they were, newest last, for Reopen Closed Tab. This session
-    /// only, like a browser's.
-    closed: Vec<(PathBuf, usize)>,
-    /// Send ⏷ "Repeat every": the open request, sent again this long after each send
-    /// started, never two at once. Ends with Stop, Cancel or another tab.
-    repeat: Option<Repeat>,
-    repeat_secs: u64,
-    /// Outlives client rebuilds; saved to the workspace after responses.
-    cookies: Arc<Jar>,
-    /// `auth::grants()` when OAuth tokens were last saved to the workspace.
-    saved_grants: u64,
-    cookie_manager: bool,
-    /// The code snippet panel, and its language (kept in the workspace state).
-    code: bool,
-    code_lang: String,
-    /// Settings: MCP clients may operate this window.
-    mcp_window: bool,
-    /// Settings: where it listens. Port 0: one the system picks.
-    mcp_bind_host: String,
-    mcp_bind_port: u16,
-    /// Settings left the host or port: listen there if it changed.
-    mcp_rebind: bool,
-    /// None until it's asked for; Err says why it couldn't start.
-    mcp: Option<Result<McpHost, String>>,
-    /// Which of `MCP_CLIENTS` Settings shows the setup for.
-    mcp_client: usize,
-    /// The repository the workspace syncs with.
-    remote: crate::sync::Remote,
-    /// A token typed in Settings, sealed into the workspace when it closes or syncs.
-    remote_token: String,
-    remote_token_saved: bool,
-    /// Likewise the passphrase for what goes along encrypted.
-    remote_passphrase: String,
-    remote_passphrase_saved: bool,
-    syncing: bool,
-    /// When this run last started a sync, for `remote.every`, and whether that one started
-    /// by itself: then a sync that changed nothing leaves the status bar alone.
-    synced_at: Option<Instant>,
-    sync_auto: bool,
-    /// Word wrap in the response body, kept across restarts.
-    wrap_response: bool,
-    /// The response beside the request instead of under it (Postman's two-pane view).
-    side_by_side: bool,
+    pub wb: Workbench,
     /// Set each frame: the workbench is too narrow for side by side.
     narrow: bool,
     /// Set each frame: the window is too narrow for the sidebar, the request and a panel
@@ -242,20 +180,12 @@ pub struct App {
     /// the panel is closed or the window wider, whatever its toggle says, as the response
     /// goes under the request in a narrow one.
     crowded: bool,
-    hide_sidebar: bool,
     /// macOS: the window's content runs under a transparent title bar, so the top row
     /// keeps clear of the traffic lights and moves the window when dragged.
     pub in_title_bar: bool,
     /// Measured each frame: the widest row of the sidebar's buttons, which its separator
     /// can't be dragged past.
     sidebar_min: f32,
-    hide_response: bool,
-    env_colors: HashMap<String, [u8; 3]>,
-    recent_filters: Vec<String>,
-    raw_types: Vec<String>,
-    appearance: Appearance,
-    log_level: crate::logfile::Level,
-    forget_responses: bool,
     /// What `appearance` was when last applied; differs on the first frame and after a
     /// change in Settings.
     applied: Option<Appearance>,
@@ -266,94 +196,16 @@ pub struct App {
     fitted: bool,
     /// The window as last saved neither maximized nor full screen (see `save`).
     window: Option<WindowSettings>,
-    settings: bool,
-    /// The one Settings shows; the last one looked at, unless something opens another.
-    settings_tab: SettingsTab,
-    updates: crate::update::Updates,
-    update: Update,
-    /// Checks on `updates`' schedule. Only the real app does: tests mustn't reach GitHub.
-    auto_update: bool,
     /// The system's fonts for the pickers, read when Settings first opens.
     font_families: Option<Vec<(String, bool)>>,
-    mock: Option<MockServer>,
-    active_env: Option<String>,
-    vars: HashMap<String, String>,
-    /// Workspace-wide variables (globals.toml + globals.secret.toml), below any environment.
-    globals: HashMap<String, String>,
-    /// Names of the secret ones in `vars` and `globals`, masked in the Variables panel.
-    secrets: HashSet<String>,
-    quick_look: bool,
     /// Focus to move to on the next frame, once the target widget exists.
     focus_request: Option<egui::Id>,
-    open: Option<Open>,
     /// The request the editor showed last frame.
     editing: Option<PathBuf>,
     /// The text fields focused while it showed: their undo history goes with it.
     edited: Vec<egui::Id>,
-    /// The folder last clicked in the tree, until a request is opened: where the tree is,
-    /// for New request, F2 and Delete.
-    tree_folder: Option<PathBuf>,
-    /// The last click was in the tree: Delete and F2 are for it then.
-    tree_focus: bool,
-    tabs: Vec<Tab>,
-    req_tab: ReqTab,
-    script_tab: ScriptTab,
-    resp_tab: RespTab,
-    response: Option<Shown>,
-    /// At most one per request; tabs send independently.
-    pending: Vec<Pending>,
-    /// `{{?name}}` answers: last ones offered again, kept only while the app runs (they're
-    /// often secrets). `answers` is what the next Send uses, taken by it.
-    prompted: HashMap<String, String>,
-    answers: Option<HashMap<String, String>>,
-    stream: Option<StreamSession>,
-    compose: Compose,
-    /// Methods of the last `.proto` the gRPC picker looked at; recompiled only on change.
-    grpc_methods: Rpcs,
-    explorer: Explorer,
-    load: Option<LoadView>,
-    status: String,
-    /// The status as last logged: the log keeps every message the status bar showed.
-    logged_status: String,
     /// Frames over 50 ms not logged yet: how many, the worst (s), when last logged.
     slow_frames: (u32, f32, Option<Instant>),
-    dialog: Option<Dialog>,
-    env_editor: Option<EnvEditor>,
-    /// Open folder and collection pages, in their chips' order: each its own tab, as a
-    /// request is, so comparing two folders doesn't mean closing one.
-    folders: Vec<FolderEditor>,
-    /// Which of `folders` is shown while `folder_shown`, or was last.
-    folder_at: usize,
-    /// A folder page is in front, as `runner_shown`.
-    folder_shown: bool,
-    runner: Option<RunnerView>,
-    /// `status` as it was set by `fail`: red, and kept until dismissed or replaced, while
-    /// other messages fade.
-    failed: String,
-    /// The status shown and since when, for the fade.
-    status_since: (String, Instant),
-    /// The runner's chip is the active tab. Opening a request only hides it: its results,
-    /// or a run still going, wait behind the chip instead of being dropped.
-    runner_shown: bool,
-    capture: Option<CaptureView>,
-    /// The capture pane is in front, as `runner_shown`; there before a capture starts, to
-    /// say what it does.
-    capture_shown: bool,
-    /// `State::run_orders`.
-    run_orders: HashMap<String, Vec<(String, bool)>>,
-    /// `State::run_options`.
-    run_options: HashMap<String, RunOptions>,
-    next_run_id: u64,
-    network: Network,
-    network_editor: Option<Network>,
-    /// The unsaved edits last written for the next start (`Workspace::save_drafts`).
-    kept_drafts: Vec<(PathBuf, Request)>,
-    /// When to write them next: a while after the user did something.
-    drafts_due: Option<Instant>,
-    rt: tokio::runtime::Runtime,
-    client: SharedClient,
-    tx: mpsc::Sender<Msg>,
-    rx: mpsc::Receiver<Msg>,
     renderer: String,
     /// What the window shows: a frame that comes to the same picture isn't drawn again.
     pub painted: crate::paint::Painted,
@@ -366,133 +218,135 @@ impl App {
         crate::logfile::set_level(state.log_level);
         crate::auth::import(&ws.load_tokens());
         let mut app = Self {
-            tree: Vec::new(),
-            names: HashMap::new(),
-            statuses: ws.last_statuses(),
-            envs: ws.env_names(),
-            history: ws.load_history(),
-            show_history: false,
-            history_filter: String::new(),
-            tree_filter: String::new(),
-            tree_picked: Vec::new(),
-            reveal: None,
-            closed: Vec::new(),
-            repeat: None,
-            repeat_secs: 5,
-            cookies: Arc::new(Jar::from_json(&ws.load_cookies())),
-            saved_grants: crate::auth::grants(),
-            cookie_manager: false,
-            code: false,
-            code_lang: state.code_lang,
-            mcp_window: state.mcp_window,
-            mcp_bind_host: state.mcp_bind_host,
-            mcp_bind_port: state.mcp_bind_port,
-            mcp_rebind: false,
-            mcp: None,
-            mcp_client: 0,
-            remote: state.remote,
-            remote_token: String::new(),
-            remote_token_saved: ws.has_sync_secret(crate::store::SYNC_TOKEN),
-            remote_passphrase: String::new(),
-            remote_passphrase_saved: ws.has_sync_secret(crate::store::SYNC_PASSPHRASE),
-            syncing: false,
-            synced_at: None,
-            sync_auto: false,
-            wrap_response: state.wrap_response,
-            side_by_side: !state.stacked,
+            wb: Workbench {
+                tree: Vec::new(),
+                names: HashMap::new(),
+                statuses: ws.last_statuses(),
+                envs: ws.env_names(),
+                history: ws.load_history(),
+                show_history: false,
+                history_filter: String::new(),
+                tree_filter: String::new(),
+                tree_picked: Vec::new(),
+                reveal: None,
+                closed: Vec::new(),
+                repeat: None,
+                repeat_secs: 5,
+                cookies: Arc::new(Jar::from_json(&ws.load_cookies())),
+                saved_grants: crate::auth::grants(),
+                cookie_manager: false,
+                code: false,
+                code_lang: state.code_lang,
+                mcp_window: state.mcp_window,
+                mcp_bind_host: state.mcp_bind_host,
+                mcp_bind_port: state.mcp_bind_port,
+                mcp_rebind: false,
+                mcp: None,
+                mcp_client: 0,
+                remote: state.remote,
+                remote_token: String::new(),
+                remote_token_saved: ws.has_sync_secret(crate::store::SYNC_TOKEN),
+                remote_passphrase: String::new(),
+                remote_passphrase_saved: ws.has_sync_secret(crate::store::SYNC_PASSPHRASE),
+                syncing: false,
+                synced_at: None,
+                sync_auto: false,
+                wrap_response: state.wrap_response,
+                side_by_side: !state.stacked,
+                hide_sidebar: state.hide_sidebar,
+                hide_response: state.hide_response,
+                env_colors: state.env_colors.clone(),
+                recent_filters: state.recent_filters.clone(),
+                raw_types: state.raw_types.clone(),
+                appearance: state.appearance.clone(),
+                log_level: state.log_level,
+                forget_responses: state.forget_responses,
+                updates: state.updates.clone(),
+                update: Update::Idle,
+                auto_update: false,
+                settings: false,
+                settings_tab: SettingsTab::General,
+                mock: None,
+                ws,
+                active_env: None,
+                vars: HashMap::new(),
+                globals: HashMap::new(),
+                secrets: HashSet::new(),
+                quick_look: false,
+                open: None,
+                tree_folder: None,
+                tree_focus: false,
+                tabs: Vec::new(),
+                req_tab: ReqTab::Params,
+                script_tab: ScriptTab::Post,
+                resp_tab: RespTab::Body,
+                response: None,
+                pending: Vec::new(),
+                prompted: HashMap::new(),
+                answers: None,
+                stream: None,
+                compose: Compose::default(),
+                grpc_methods: None,
+                explorer: Explorer {
+                    replace: state.gql_replace,
+                    blank: state.gql_blank,
+                    ..Default::default()
+                },
+                load: None,
+                status: String::new(),
+                logged_status: String::new(),
+                dialog: None,
+                env_editor: None,
+                folders: Vec::new(),
+                folder_at: 0,
+                folder_shown: false,
+                runner: None,
+                failed: String::new(),
+                status_since: (String::new(), Instant::now()),
+                runner_shown: false,
+                capture: None,
+                capture_shown: false,
+                run_orders: state.run_orders.clone(),
+                run_options: state.run_options.clone(),
+                next_run_id: 0,
+                network: state.network,
+                network_editor: None,
+                kept_drafts: Vec::new(),
+                drafts_due: None,
+                // One worker is plenty for interactive use; each tokio worker costs a stack.
+                rt: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime"),
+                client: crate::workbench::SharedClient::default(),
+                tx,
+                rx,
+            },
             narrow: false,
             crowded: false,
-            hide_sidebar: state.hide_sidebar,
             in_title_bar: false,
             sidebar_min: 0.0,
-            hide_response: state.hide_response,
-            env_colors: state.env_colors.clone(),
-            recent_filters: state.recent_filters.clone(),
-            raw_types: state.raw_types.clone(),
-            appearance: state.appearance.clone(),
-            log_level: state.log_level,
-            forget_responses: state.forget_responses,
             applied: None,
             title_bar: None,
             fitted: false,
             window: None,
-            updates: state.updates.clone(),
-            update: Update::Idle,
-            auto_update: false,
-            settings: false,
-            settings_tab: SettingsTab::General,
             font_families: None,
-            mock: None,
-            ws,
-            active_env: None,
-            vars: HashMap::new(),
-            globals: HashMap::new(),
-            secrets: HashSet::new(),
-            quick_look: false,
             focus_request: None,
-            open: None,
             editing: None,
             edited: Vec::new(),
-            tree_folder: None,
-            tree_focus: false,
-            tabs: Vec::new(),
-            req_tab: ReqTab::Params,
-            script_tab: ScriptTab::Post,
-            resp_tab: RespTab::Body,
-            response: None,
-            pending: Vec::new(),
-            prompted: HashMap::new(),
-            answers: None,
-            stream: None,
-            compose: Compose::default(),
-            grpc_methods: None,
-            explorer: Explorer {
-                replace: state.gql_replace,
-                blank: state.gql_blank,
-                ..Default::default()
-            },
-            load: None,
-            status: String::new(),
-            logged_status: String::new(),
             slow_frames: (0, 0.0, None),
-            dialog: None,
-            env_editor: None,
-            folders: Vec::new(),
-            folder_at: 0,
-            folder_shown: false,
-            runner: None,
-            failed: String::new(),
-            status_since: (String::new(), Instant::now()),
-            runner_shown: false,
-            capture: None,
-            capture_shown: false,
-            run_orders: state.run_orders.clone(),
-            run_options: state.run_options.clone(),
-            next_run_id: 0,
-            network: state.network,
-            network_editor: None,
-            kept_drafts: Vec::new(),
-            drafts_due: None,
-            // One worker is plenty for interactive use; each tokio worker costs a stack.
-            rt: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-            client: SharedClient::default(),
-            tx,
-            rx,
             renderer,
             painted: Default::default(),
         };
-        app.set_tree(app.ws.tree());
+        app.set_tree(app.wb.ws.tree());
         app.sync();
-        let env = state.active_env.filter(|e| app.envs.contains(e));
+        let env = state.active_env.filter(|e| app.wb.envs.contains(e));
         app.set_env(env);
-        let tabs = state.tabs.into_iter().filter(|p| app.ws.exists(p));
-        app.tabs = tabs.map(|p| Tab::new(p, false)).collect();
+        let tabs = state.tabs.into_iter().filter(|p| app.wb.ws.exists(p));
+        app.wb.tabs = tabs.map(|p| Tab::new(p, false)).collect();
         app.restore_drafts();
-        if let Some(path) = state.open.filter(|p| app.ws.exists(p)) {
+        if let Some(path) = state.open.filter(|p| app.wb.ws.exists(p)) {
             app.activate(path, true);
         }
         // Left pointing at a capture that's gone: apitool was killed while capturing.
@@ -502,7 +356,7 @@ impl App {
 
     /// Offers Downloads/<request name>.<extension from the content type>.
     fn ask_save_body(&mut self) {
-        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
+        let Some(Ok(view)) = self.wb.response.as_ref().map(|s| &s.result) else {
             return;
         };
         let content_type = (view.head.headers.iter())
@@ -518,9 +372,9 @@ impl App {
             c if c.starts_with("image/") => c[6..].split([';', '+']).next().unwrap_or("bin"),
             _ => "bin",
         };
-        let name = self.open.as_ref().map(Open::name).unwrap_or_default();
+        let name = self.wb.open.as_ref().map(Open::name).unwrap_or_default();
         let file = format!("{}.{ext}", crate::store::safe_name(&name));
-        self.dialog = Some(Dialog::SaveBody {
+        self.wb.dialog = Some(Dialog::SaveBody {
             path: self.downloads().join(file).display().to_string(),
             error: String::new(),
             download: false,
@@ -530,13 +384,13 @@ impl App {
     /// Before Send, so no content type yet: the URL's file name if it has one
     /// (`/files/report.pdf`), else the request's name.
     fn ask_save_as(&mut self) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = &self.wb.open else { return };
         let kind = NameKind::SaveAs {
             old: open.path.clone(),
             folder: (open.path.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| self.ws.collections()),
+                .unwrap_or_else(|| self.wb.ws.collections()),
         };
-        self.dialog = Some(Dialog::name(kind, format!("{} copy", open.name())));
+        self.wb.dialog = Some(Dialog::name(kind, format!("{} copy", open.name())));
     }
 
     /// The keys added after the first ones (#15), taken before Ctrl+S, Ctrl+Enter and
@@ -544,24 +398,24 @@ impl App {
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
         use crate::appearance::{DEFAULT_SIZE, SIZES};
         let pressed = |key: &KeyboardShortcut| ui.input_mut(|i| i.consume_shortcut(key));
-        let free = self.dialog.is_none() && self.env_editor.is_none();
+        let free = self.wb.dialog.is_none() && self.wb.env_editor.is_none();
         for (key, action) in KEYED_ACTIONS {
             if pressed(&key) && free {
                 self.act(action);
             }
         }
         // The request's own keys do nothing while a folder page hides it.
-        let request = !self.folder_shown;
+        let request = !self.wb.folder_shown;
         if pressed(&SAVE_AS) && free && request {
             self.ask_save_as();
         }
         if pressed(&SEND_DOWNLOAD)
             && free
             && request
-            && let Some(open) = &self.open
-            && !streams(&open.draft, &self.grpc_methods)
+            && let Some(open) = &self.wb.open
+            && !streams(&open.draft, &self.wb.grpc_methods)
             && open.draft.method != "GRPC"
-            && !self.pending.iter().any(|p| p.path == open.path)
+            && !self.wb.pending.iter().any(|p| p.path == open.path)
         {
             self.ask_download();
         }
@@ -569,33 +423,33 @@ impl App {
             && free
             && let Some(path) = self.tree_target()
         {
-            self.dialog = Some(Dialog::name(
+            self.wb.dialog = Some(Dialog::name(
                 NameKind::Rename(path.clone()),
                 self.name_of(&path),
             ));
         }
-        if pressed(&CODE) && self.open.is_some() {
-            self.code = !self.code;
+        if pressed(&CODE) && self.wb.open.is_some() {
+            self.wb.code = !self.wb.code;
         }
         if pressed(&EDIT_ENV) && free {
             // The active environment's variables, or the globals when none is.
-            self.open_env_editor(self.active_env.clone(), &[]);
+            self.open_env_editor(self.wb.active_env.clone(), &[]);
         }
         // Zoom steps the text size (Settings > General) a point a press, so there is one
         // scale, kept with the rest of the appearance. egui's own keyboard zoom (off in
         // `appearance::apply`) scaled the whole UI but was never kept, and eframe saves the
         // window's size divided by it, so a zoomed window came back resized at the next start.
         // ⌘= too: "+" unshifted on US keyboards.
-        let size = self.appearance.size;
+        let size = self.wb.appearance.size;
         for (key, step) in [(ZOOM_IN, 1.0), (ZOOM_IN_SECONDARY, 1.0), (ZOOM_OUT, -1.0)] {
             if pressed(&key) && free {
-                self.appearance.size = (size + step).clamp(*SIZES.start(), *SIZES.end());
+                self.wb.appearance.size = (size + step).clamp(*SIZES.start(), *SIZES.end());
             }
         }
         if pressed(&ZOOM_RESET) && free {
-            self.appearance.size = DEFAULT_SIZE;
+            self.wb.appearance.size = DEFAULT_SIZE;
         }
-        if self.appearance.size != size {
+        if self.wb.appearance.size != size {
             self.save_state();
         }
         // Ctrl+1…8 go to that tab, Ctrl+9 to the last, as in browsers.
@@ -611,14 +465,14 @@ impl App {
         let numbered = (keys.enumerate())
             .find(|(_, key)| pressed(&KeyboardShortcut::new(Modifiers::COMMAND, *key)));
         let (prev, next) = (pressed(&PREV_TAB), pressed(&NEXT_TAB));
-        if !free || self.tabs.is_empty() {
+        if !free || self.wb.tabs.is_empty() {
             return;
         }
-        let (last, len) = (self.tabs.len() - 1, self.tabs.len());
+        let (last, len) = (self.wb.tabs.len() - 1, self.wb.tabs.len());
         // The chips come first: from one, next is the first tab and ⌘1 the first too.
-        let runner = self.runner.is_some() && self.runner_shown;
-        let page = runner || self.capture_shown || self.folder_shown;
-        let at = (self.open.as_ref())
+        let runner = self.wb.runner.is_some() && self.wb.runner_shown;
+        let page = runner || self.wb.capture_shown || self.wb.folder_shown;
+        let at = (self.wb.open.as_ref())
             .and_then(|o| self.tab_index(&o.path))
             .filter(|_| !page);
         let to = match (numbered, at) {
@@ -631,19 +485,19 @@ impl App {
             _ => None,
         };
         if let Some(to) = to.filter(|&to| Some(to) != at) {
-            self.activate(self.tabs[to].path.clone(), false);
+            self.activate(self.wb.tabs[to].path.clone(), false);
         }
     }
 
     fn ask_download(&mut self) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = &self.wb.open else { return };
         let url = open.draft.url.split(['?', '#']).next().unwrap_or("");
         let last = url.rsplit('/').next().unwrap_or("");
         let file = match last.contains('.') && !last.contains("{{") {
             true => crate::store::safe_name(last),
             false => crate::store::safe_name(&open.name()),
         };
-        self.dialog = Some(Dialog::SaveBody {
+        self.wb.dialog = Some(Dialog::SaveBody {
             path: self.downloads().join(file).display().to_string(),
             error: String::new(),
             download: true,
@@ -654,34 +508,34 @@ impl App {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
         (home.map(|h| PathBuf::from(h).join("Downloads")))
             .filter(|d| d.is_dir())
-            .unwrap_or_else(|| self.ws.root.clone())
+            .unwrap_or_else(|| self.wb.ws.root.clone())
     }
 
     fn save_body(&mut self, ctx: &egui::Context) {
-        let Some(Dialog::SaveBody { path, download, .. }) = &self.dialog else {
+        let Some(Dialog::SaveBody { path, download, .. }) = &self.wb.dialog else {
             return;
         };
         let path = path.trim().to_owned();
         if *download {
-            self.dialog = None;
+            self.wb.dialog = None;
             return self.send(ctx, Some(path.into()));
         }
-        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
-            self.dialog = None;
+        let Some(Ok(view)) = self.wb.response.as_ref().map(|s| &s.result) else {
+            self.wb.dialog = None;
             return;
         };
         let body = view.head.bytes.as_deref().unwrap_or(view.raw().as_bytes());
         match std::fs::write(&path, body) {
             Ok(()) => {
                 let size = human_size(body.len());
-                self.status = match view.head.truncated {
+                self.wb.status = match view.head.truncated {
                     true => tf("Saved {} (cut at 16 MiB) to {}", &[&size, &path]),
                     false => tf("Saved {} to {}", &[&size, &path]),
                 };
-                self.dialog = None;
+                self.wb.dialog = None;
             }
             Err(e) => {
-                if let Some(Dialog::SaveBody { error, .. }) = &mut self.dialog {
+                if let Some(Dialog::SaveBody { error, .. }) = &mut self.wb.dialog {
                     *error = format!("{path}: {e}");
                 }
             }
@@ -691,7 +545,7 @@ impl App {
     /// HTML and PDF aren't drawn here: the browser (or the system's PDF viewer) shows them
     /// from a temp file, so an HTML page's relative links and assets won't load.
     fn open_external(&mut self) {
-        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
+        let Some(Ok(view)) = self.wb.response.as_ref().map(|s| &s.result) else {
             return;
         };
         let Some(ext) = external_type(&view.head) else {
@@ -709,47 +563,47 @@ impl App {
     }
 
     fn save_state(&self) {
-        self.ws.save_state(&State {
-            active_env: self.active_env.clone(),
-            open: self.open.as_ref().map(|o| o.path.clone()),
-            tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
-            network: self.network.clone(),
-            code_lang: self.code_lang.clone(),
-            wrap_response: self.wrap_response,
-            stacked: !self.side_by_side,
-            hide_sidebar: self.hide_sidebar,
-            hide_response: self.hide_response,
-            env_colors: self.env_colors.clone(),
-            recent_filters: self.recent_filters.clone(),
-            raw_types: self.raw_types.clone(),
-            gql_replace: self.explorer.replace,
-            gql_blank: self.explorer.blank,
-            run_orders: self.run_orders.clone(),
-            run_options: self.run_options.clone(),
-            appearance: self.appearance.clone(),
-            log_level: self.log_level,
-            forget_responses: self.forget_responses,
-            updates: self.updates.clone(),
-            mcp_window: self.mcp_window,
-            mcp_bind_host: self.mcp_bind_host.clone(),
-            mcp_bind_port: self.mcp_bind_port,
+        self.wb.ws.save_state(&State {
+            active_env: self.wb.active_env.clone(),
+            open: self.wb.open.as_ref().map(|o| o.path.clone()),
+            tabs: self.wb.tabs.iter().map(|t| t.path.clone()).collect(),
+            network: self.wb.network.clone(),
+            code_lang: self.wb.code_lang.clone(),
+            wrap_response: self.wb.wrap_response,
+            stacked: !self.wb.side_by_side,
+            hide_sidebar: self.wb.hide_sidebar,
+            hide_response: self.wb.hide_response,
+            env_colors: self.wb.env_colors.clone(),
+            recent_filters: self.wb.recent_filters.clone(),
+            raw_types: self.wb.raw_types.clone(),
+            gql_replace: self.wb.explorer.replace,
+            gql_blank: self.wb.explorer.blank,
+            run_orders: self.wb.run_orders.clone(),
+            run_options: self.wb.run_options.clone(),
+            appearance: self.wb.appearance.clone(),
+            log_level: self.wb.log_level,
+            forget_responses: self.wb.forget_responses,
+            updates: self.wb.updates.clone(),
+            mcp_window: self.wb.mcp_window,
+            mcp_bind_host: self.wb.mcp_bind_host.clone(),
+            mcp_bind_port: self.wb.mcp_bind_port,
             mcp_addr: (self.mcp_host()).map_or(String::new(), |h| reach(h.addr).to_string()),
             mcp_token: self.mcp_host().map(|h| h.token.clone()).unwrap_or_default(),
-            remote: self.remote.clone(),
+            remote: self.wb.remote.clone(),
         });
     }
 
     /// Pulls and pushes the workspace's tree with its repository (Settings > Sync).
     fn start_sync(&mut self, ctx: &egui::Context, resolution: Option<crate::sync::Resolution>) {
-        if self.syncing {
+        if self.wb.syncing {
             return;
         }
-        let token = match self.ws.sync_secret(crate::store::SYNC_TOKEN) {
-            Ok(Some(token)) if self.remote.is_set() => token,
+        let token = match self.wb.ws.sync_secret(crate::store::SYNC_TOKEN) {
+            Ok(Some(token)) if self.wb.remote.is_set() => token,
             Ok(_) => {
-                self.status =
+                self.wb.status =
                     t("Sync: name the repository and give a token in Settings first").into();
-                (self.settings, self.settings_tab) = (true, SettingsTab::Sync);
+                (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Sync);
                 return;
             }
             Err(e) => {
@@ -758,8 +612,8 @@ impl App {
             }
         };
         // None when nothing goes along encrypted; missing when needed, `sync` says so.
-        let passphrase = (self.remote.share.any())
-            .then(|| self.ws.sync_secret(crate::store::SYNC_PASSPHRASE))
+        let passphrase = (self.wb.remote.share.any())
+            .then(|| self.wb.ws.sync_secret(crate::store::SYNC_PASSPHRASE))
             .transpose();
         let passphrase = match passphrase {
             Ok(p) => p.flatten().unwrap_or_default(),
@@ -768,16 +622,17 @@ impl App {
                 return;
             }
         };
-        (self.syncing, self.synced_at, self.sync_auto) = (true, Some(Instant::now()), false);
+        (self.wb.syncing, self.wb.synced_at, self.wb.sync_auto) =
+            (true, Some(Instant::now()), false);
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
-        let (ws, remote) = (self.ws.clone(), self.remote.clone());
+        let (ws, remote) = (self.wb.ws.clone(), self.wb.remote.clone());
         let failed = t("Network settings: {}");
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
@@ -800,37 +655,42 @@ impl App {
     /// Settings to ask each time. Not while Settings is open (a half-typed repository) or
     /// a dialog is (a conflict waiting on its answer).
     fn auto_sync(&mut self, ctx: &egui::Context) {
-        let every = Duration::from_secs(60 * u64::from(self.remote.every));
-        let kept =
-            self.remote_token_saved && (!self.remote.share.any() || self.remote_passphrase_saved);
-        if every.is_zero() || !self.remote.is_set() || !kept {
+        let every = Duration::from_secs(60 * u64::from(self.wb.remote.every));
+        let kept = self.wb.remote_token_saved
+            && (!self.wb.remote.share.any() || self.wb.remote_passphrase_saved);
+        if every.is_zero() || !self.wb.remote.is_set() || !kept {
             return;
         }
-        let wait = (self.synced_at).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
+        let wait =
+            (self.wb.synced_at).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
         if !wait.is_zero() {
             // egui only draws on input: an untouched window would never get round to it.
             ctx.request_repaint_after(wait);
-        } else if !self.syncing && !self.settings && self.dialog.is_none() {
+        } else if !self.wb.syncing && !self.wb.settings && self.wb.dialog.is_none() {
             self.start_sync(ctx, None);
             // Also when it couldn't start: the next try waits its turn, not a frame.
-            (self.synced_at, self.sync_auto) = (Some(Instant::now()), true);
+            (self.wb.synced_at, self.wb.sync_auto) = (Some(Instant::now()), true);
         }
     }
 
     fn mcp_host(&self) -> Option<&McpHost> {
-        self.mcp.as_ref().and_then(|m| m.as_ref().ok())
+        self.wb.mcp.as_ref().and_then(|m| m.as_ref().ok())
     }
 
     /// Starts or stops the window's MCP endpoint as Settings says, and answers its calls.
     fn serve_mcp(&mut self, ctx: &egui::Context) {
         // Settings changed where it listens (or it couldn't start): start over.
-        let bind = (self.mcp_bind_host.trim().to_owned(), self.mcp_bind_port);
-        if std::mem::take(&mut self.mcp_rebind) && self.mcp_host().is_none_or(|h| h.bind != bind) {
+        let bind = (
+            self.wb.mcp_bind_host.trim().to_owned(),
+            self.wb.mcp_bind_port,
+        );
+        if std::mem::take(&mut self.wb.mcp_rebind) && self.mcp_host().is_none_or(|h| h.bind != bind)
+        {
             self.stop_mcp();
         }
-        match (&self.mcp, self.mcp_window) {
+        match (&self.wb.mcp, self.wb.mcp_window) {
             (None, true) => {
-                self.mcp = Some(self.start_mcp(ctx));
+                self.wb.mcp = Some(self.start_mcp(ctx));
                 self.save_state();
             }
             (Some(_), false) => {
@@ -848,7 +708,7 @@ impl App {
     }
 
     fn stop_mcp(&mut self) {
-        if let Some(Ok(host)) = self.mcp.take() {
+        if let Some(Ok(host)) = self.wb.mcp.take() {
             host.stop.store(true, Ordering::Relaxed);
             // Wakes the thread from accept() to see the flag.
             let _ = std::net::TcpStream::connect(reach(host.addr));
@@ -858,7 +718,10 @@ impl App {
     /// Where Settings says (a port the system picks unless one is set) with a fresh token,
     /// each start: `apitool-cli mcp --window` reads both from the workspace state.
     fn start_mcp(&self, ctx: &egui::Context) -> Result<McpHost, String> {
-        let bind = (self.mcp_bind_host.trim().to_owned(), self.mcp_bind_port);
+        let bind = (
+            self.wb.mcp_bind_host.trim().to_owned(),
+            self.wb.mcp_bind_port,
+        );
         let host = match bind.0.as_str() {
             "" => "127.0.0.1",
             h => h,
@@ -890,7 +753,7 @@ impl App {
             (answer.recv_timeout(Duration::from_secs(10)))
                 .map_err(|_| "the apitool window didn't answer; is it minimized?".to_owned())?
         });
-        let (ws, t, s) = (self.ws.clone(), token.clone(), stop.clone());
+        let (ws, t, s) = (self.wb.ws.clone(), token.clone(), stop.clone());
         std::thread::spawn(move || crate::mcp::serve_http(listener, ws, t, window, s));
         log::info!("MCP for this window on {addr}");
         Ok(McpHost {
@@ -923,23 +786,23 @@ impl App {
             "select_environment" => {
                 let env = args["environment"].as_str();
                 if let Some(name) = env
-                    && !self.envs.iter().any(|e| e == name)
+                    && !self.wb.envs.iter().any(|e| e == name)
                 {
                     return Err(format!(
                         "unknown environment \"{name}\"; existing: {:?}",
-                        self.envs
+                        self.wb.envs
                     ));
                 }
                 self.set_env(env.map(str::to_owned));
-                Ok(json!({ "environment": self.active_env }))
+                Ok(json!({ "environment": self.wb.active_env }))
             }
             "send" => {
                 if args["path"].is_string() {
                     self.open_for_mcp(&json!({ "path": args["path"] }))?;
                 }
                 let vars = self.all_vars();
-                let open = self.open.as_ref().ok_or("no request is open")?;
-                let live = (self.stream.as_mut()).filter(|s| s.path == open.path && s.live);
+                let open = self.wb.open.as_ref().ok_or("no request is open")?;
+                let live = (self.wb.stream.as_mut()).filter(|s| s.path == open.path && s.live);
                 if let Some(message) = args["message"].as_str() {
                     let s = live.ok_or("the open request has no live connection to send on")?;
                     if s.outgoing.is_none() {
@@ -956,9 +819,9 @@ impl App {
                 if live.is_some() {
                     return Err("already connected: pass `message` to send on it".into());
                 }
-                let stream = streams(&open.draft, &self.grpc_methods);
+                let stream = streams(&open.draft, &self.wb.grpc_methods);
                 self.send(ctx, None);
-                if self.dialog.is_some() {
+                if self.wb.dialog.is_some() {
                     return Err("Send is waiting for the user to fill in {{?prompted}} values in the window".into());
                 }
                 Ok(json!({ "stream": stream }))
@@ -970,14 +833,14 @@ impl App {
     /// Opens `path` in a tab; `request`, if given, becomes its unsaved edits.
     fn open_for_mcp(&mut self, args: &serde_json::Value) -> Result<(), String> {
         let name = args["path"].as_str().ok_or("missing `path`")?;
-        let path = self.ws.request_path(name)?;
-        if !self.ws.exists(&path) {
+        let path = self.wb.ws.request_path(name)?;
+        if !self.wb.ws.exists(&path) {
             return Err(format!("no request at \"{name}\""));
         }
         self.activate(path.clone(), true);
-        let open = (self.open.as_mut())
+        let open = (self.wb.open.as_mut())
             .filter(|o| o.path == path)
-            .ok_or_else(|| self.status.clone())?;
+            .ok_or_else(|| self.wb.status.clone())?;
         if let Some(inline) = args.get("request").filter(|r| !r.is_null()) {
             let mut req: Request =
                 serde_json::from_value(inline.clone()).map_err(|e| format!("request: {e}"))?;
@@ -996,8 +859,8 @@ impl App {
     /// The window as `get_window` reports it: what the user sees of the open request.
     fn window_state(&self) -> serde_json::Value {
         use serde_json::{Value, json};
-        let open = self.open.as_ref();
-        let response = match &self.response {
+        let open = self.wb.open.as_ref();
+        let response = match &self.wb.response {
             Some(Shown {
                 result: Ok(view),
                 tests,
@@ -1019,7 +882,7 @@ impl App {
             Some(Shown { result: Err(e), .. }) => json!({ "error": e }),
             None => Value::Null,
         };
-        let stream = (self.stream.as_ref())
+        let stream = (self.wb.stream.as_ref())
             .filter(|s| open.is_some_and(|o| o.path == s.path))
             .map(|s| {
                 let log = s.log.lock().unwrap();
@@ -1030,30 +893,30 @@ impl App {
                 json!({ "connected": s.live, "events": events })
             });
         json!({
-            "tabs": self.tabs.iter().map(|t| self.ws.display_name(&t.path)).collect::<Vec<_>>(),
-            "open": open.map(|o| self.ws.display_name(&o.path)),
+            "tabs": self.wb.tabs.iter().map(|t| self.wb.ws.display_name(&t.path)).collect::<Vec<_>>(),
+            "open": open.map(|o| self.wb.ws.display_name(&o.path)),
             "unsaved": open.is_some_and(|o| o.dirty()),
             "request": open.map(|o| &o.draft),
-            "environment": self.active_env,
-            "sending": open.is_some_and(|o| self.pending.iter().any(|p| p.path == o.path)),
+            "environment": self.wb.active_env,
+            "sending": open.is_some_and(|o| self.wb.pending.iter().any(|p| p.path == o.path)),
             "response": response,
             "stream": stream,
         })
     }
 
     fn apply_network(&mut self, network: Network, ctx: &egui::Context) {
-        self.network = network;
-        self.client = SharedClient::default();
+        self.wb.network = network;
+        self.wb.client = crate::workbench::SharedClient::default();
         self.save_state();
         // Build right away so a bad proxy/PAC/cert shows up now, not on the next Send.
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let (applied, failed) = (t("Network settings applied"), t("Network settings: {}"));
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             let msg = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -1068,14 +931,15 @@ impl App {
 
     fn env_color(&self) -> Option<Color32> {
         let rgb = self
+            .wb
             .active_env
             .as_ref()
-            .and_then(|e| self.env_colors.get(e))?;
+            .and_then(|e| self.wb.env_colors.get(e))?;
         Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
     }
 
     fn set_env(&mut self, name: Option<String>) {
-        self.active_env = name;
+        self.wb.active_env = name;
         self.reload_vars();
         self.save_state();
     }
@@ -1084,39 +948,43 @@ impl App {
     /// the status bar instead of quietly leaving every variable undefined.
     fn reload_vars(&mut self) {
         let mut load = |env: Option<&str>| {
-            self.ws.env_vars(env).unwrap_or_else(|e| {
+            self.wb.ws.env_vars(env).unwrap_or_else(|e| {
                 let e = tf("Variables not loaded: {}", &[&e]);
-                (self.status, self.failed) = (e.clone(), e);
+                (self.wb.status, self.wb.failed) = (e.clone(), e);
                 HashMap::new()
             })
         };
         let globals = load(None);
         let vars = self
+            .wb
             .active_env
             .clone()
             .map(|n| load(Some(&n)))
             .unwrap_or_default();
-        (self.globals, self.vars) = (globals, vars);
+        (self.wb.globals, self.wb.vars) = (globals, vars);
         // The environment's headers, auth, scripts and settings come with its variables.
         self.refresh_inherited();
-        let env = self.active_env.as_deref();
+        let env = self.wb.active_env.as_deref();
         let secret = |env| {
-            self.ws
+            self.wb
+                .ws
                 .load_env(env)
                 .map_or_else(|_| Vec::new(), |(_, s)| s)
         };
         let rows = secret(None)
             .into_iter()
             .chain(env.map(|e| secret(Some(e))).into_iter().flatten());
-        self.secrets = rows.filter(|r| r.enabled).map(|r| r.key).collect();
+        self.wb.secrets = rows.filter(|r| r.enabled).map(|r| r.key).collect();
     }
 
     /// `add` appends empty rows for these keys, e.g. the undefined names in the URL.
     fn open_env_editor(&mut self, env: Option<String>, add: &[String]) {
-        let loaded = self.ws.load_env(env.as_deref()).and_then(|vars| {
-            let scope = self.ws.load_scope(env.as_deref())?;
+        let loaded = self.wb.ws.load_env(env.as_deref()).and_then(|vars| {
+            let scope = self.wb.ws.load_scope(env.as_deref())?;
             let parent = match env {
-                Some(_) => Inherited::default().under(Source::Globals, &self.ws.load_scope(None)?),
+                Some(_) => {
+                    Inherited::default().under(Source::Globals, &self.wb.ws.load_scope(None)?)
+                }
                 None => Inherited::default(),
             };
             Ok((vars, scope, parent))
@@ -1133,7 +1001,7 @@ impl App {
                     n => (shared.len() - n, 1),
                 };
                 self.focus_request = Some(egui::Id::new(("env-shared", row, col)));
-                self.env_editor = Some(EnvEditor {
+                self.wb.env_editor = Some(EnvEditor {
                     env,
                     shared,
                     secret,
@@ -1152,21 +1020,21 @@ impl App {
     fn reload(&mut self) {
         // A folder deleted, here or on disk, takes its page along.
         let shown = self.folder_editor().map(|ed| ed.dir.clone());
-        self.folders.retain(|ed| self.ws.exists(&ed.dir));
-        match shown.and_then(|dir| self.folders.iter().position(|ed| ed.dir == dir)) {
-            Some(i) => self.folder_at = i,
-            None => (self.folder_at, self.folder_shown) = (0, false),
+        self.wb.folders.retain(|ed| self.wb.ws.exists(&ed.dir));
+        match shown.and_then(|dir| self.wb.folders.iter().position(|ed| ed.dir == dir)) {
+            Some(i) => self.wb.folder_at = i,
+            None => (self.wb.folder_at, self.wb.folder_shown) = (0, false),
         }
-        self.set_tree(self.ws.tree());
-        self.statuses = self.ws.last_statuses();
-        self.envs = self.ws.env_names();
+        self.set_tree(self.wb.ws.tree());
+        self.wb.statuses = self.wb.ws.last_statuses();
+        self.wb.envs = self.wb.ws.env_names();
     }
 
     /// For the real app, not tests: clears what the last update left and checks for the
     /// next on the schedule chosen in Settings.
     pub fn auto_update(&mut self) {
         crate::update::clean_up();
-        self.auto_update = true;
+        self.wb.auto_update = true;
     }
 
     /// The fonts and style chosen in Settings, when they changed. Called before the first
@@ -1177,7 +1045,7 @@ impl App {
     pub fn install_menu(&self, ctx: &egui::Context) {
         use crate::menu::Row::{Keys, Separator};
         // Before the first frame, which is what sets it otherwise.
-        crate::i18n::set(self.appearance.language);
+        crate::i18n::set(self.wb.appearance.language);
         let file = vec![
             Keys(t("New request"), NEW_REQUEST),
             Keys(t("New collection"), KEYED_ACTIONS[0].0),
@@ -1216,11 +1084,11 @@ impl App {
     }
 
     pub fn apply_appearance(&mut self, ctx: &egui::Context) {
-        if self.applied.as_ref() != Some(&self.appearance) {
-            if let Err(e) = crate::appearance::apply(ctx, &self.appearance) {
+        if self.applied.as_ref() != Some(&self.wb.appearance) {
+            if let Err(e) = crate::appearance::apply(ctx, &self.wb.appearance) {
                 self.fail(e);
             }
-            self.applied = Some(self.appearance.clone());
+            self.applied = Some(self.wb.appearance.clone());
         }
     }
 
@@ -1230,17 +1098,17 @@ impl App {
     }
 
     fn check_updates(&mut self, ctx: &egui::Context) {
-        self.update = Update::Checking;
-        self.updates.checked = store::unix_now();
+        self.wb.update = Update::Checking;
+        self.wb.updates.checked = store::unix_now();
         self.save_state();
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
@@ -1255,15 +1123,15 @@ impl App {
     }
 
     fn install_update(&mut self, release: crate::update::Release, ctx: &egui::Context) {
-        self.update = Update::Installing(release.version.clone());
+        self.wb.update = Update::Installing(release.version.clone());
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -1282,17 +1150,17 @@ impl App {
     /// meanwhile pruned the files written after it read the folder, which the sync then
     /// pushed as deletions. It brings the two into step itself when it is done.
     fn sync(&mut self) {
-        if self.syncing {
+        if self.wb.syncing {
             return;
         }
-        match self.ws.sync() {
+        match self.wb.ws.sync() {
             Ok(Synced::Imported) => {
-                self.status = t("Read the changed workspace files").into();
+                self.wb.status = t("Read the changed workspace files").into();
                 // May replace the status: an open request with unsaved edits is flagged.
                 self.refresh_from_disk();
             }
             // Never over another dialog; the next look asks again.
-            Ok(Synced::Conflict) if self.dialog.is_none() => self.dialog = Some(Dialog::Sync),
+            Ok(Synced::Conflict) if self.wb.dialog.is_none() => self.wb.dialog = Some(Dialog::Sync),
             Ok(_) => {}
             Err(e) => self.fail(tf("Workspace files not in step: {}", &[&e])),
         }
@@ -1302,13 +1170,14 @@ impl App {
     /// user comes back to it. Unsaved work is never replaced, only flagged.
     fn refresh_from_disk(&mut self) {
         self.reload();
-        self.history = self.ws.load_history();
+        self.wb.history = self.wb.ws.load_history();
         if self
+            .wb
             .active_env
             .as_ref()
-            .is_some_and(|e| !self.envs.contains(e))
+            .is_some_and(|e| !self.wb.envs.contains(e))
         {
-            self.active_env = None;
+            self.wb.active_env = None;
         }
         self.reload_vars();
         self.refresh_open();
@@ -1322,23 +1191,25 @@ impl App {
     }
 
     fn refresh_open_file(&mut self) {
-        let Some(open) = &mut self.open else { return };
-        match self.ws.load_request(&open.path) {
+        let Some(open) = &mut self.wb.open else {
+            return;
+        };
+        match self.wb.ws.load_request(&open.path) {
             // As saved, not as typed: an empty body picked in the editor reads back as none.
             Ok(disk) if disk.same_as(&open.saved) => {}
             Ok(disk) if !open.dirty() => {
                 open.saved = disk.clone();
                 open.draft = disk;
-                self.status = tf("Reloaded {}: changed on disk", &[&open.name()]);
+                self.wb.status = tf("Reloaded {}: changed on disk", &[&open.name()]);
             }
             Ok(_) => {
-                self.status = tf(
+                self.wb.status = tf(
                     "{} changed on disk; saving will overwrite that change",
                     &[&open.name()],
                 )
             }
-            Err(_) if !self.ws.exists(&open.path) => {
-                self.status = tf("{} was deleted on disk; Save recreates it", &[&open.name()])
+            Err(_) if !self.wb.ws.exists(&open.path) => {
+                self.wb.status = tf("{} was deleted on disk; Save recreates it", &[&open.name()])
             }
             Err(e) => self.fail(e),
         }
@@ -1347,16 +1218,18 @@ impl App {
     /// Folder and environment settings apply to the open request at once, unsaved edits
     /// or not: they aren't part of its file.
     fn refresh_inherited(&mut self) {
-        let env = self.active_env.clone();
-        for ed in &mut self.folders {
-            match self.ws.inherited(&ed.dir, env.as_deref()) {
+        let env = self.wb.active_env.clone();
+        for ed in &mut self.wb.folders {
+            match self.wb.ws.inherited(&ed.dir, env.as_deref()) {
                 // A folder above that read badly once (a git conflict) and is fixed now.
                 Ok(parent) => (ed.parent, ed.error) = (parent, String::new()),
                 Err(e) => ed.error = e,
             }
         }
-        let Some(open) = &mut self.open else { return };
-        match self.ws.inherited(&open.path, env.as_deref()) {
+        let Some(open) = &mut self.wb.open else {
+            return;
+        };
+        match self.wb.ws.inherited(&open.path, env.as_deref()) {
             Ok(inherited) => {
                 open.saved.inherited = inherited.clone();
                 open.draft.inherited = inherited;
@@ -1366,56 +1239,61 @@ impl App {
     }
 
     fn tab_index(&self, path: &Path) -> Option<usize> {
-        self.tabs.iter().position(|t| t.path == path)
+        self.wb.tabs.iter().position(|t| t.path == path)
     }
 
     /// Shows `path` in its tab, opening one if needed. A clean preview tab is reused, so
     /// clicking through the tree doesn't pile up tabs; `pin` makes the tab a normal one.
     fn activate(&mut self, path: PathBuf, pin: bool) {
-        log::debug!("open {}", self.ws.key(&path));
+        log::debug!("open {}", self.wb.ws.key(&path));
         // The tree is at the request now, not at the folder clicked before.
-        self.tree_folder = None;
-        (self.runner_shown, self.capture_shown, self.folder_shown) = (false, false, false);
-        let current = self.open.as_ref().map(|o| o.path.clone());
-        let kinds = |app: &Self| (app.open.as_ref()).map(|o| ReqTab::of(&o.draft.method));
+        self.wb.tree_folder = None;
+        (
+            self.wb.runner_shown,
+            self.wb.capture_shown,
+            self.wb.folder_shown,
+        ) = (false, false, false);
+        let current = self.wb.open.as_ref().map(|o| o.path.clone());
+        let kinds = |app: &Self| (app.wb.open.as_ref()).map(|o| ReqTab::of(&o.draft.method));
         let before = kinds(self);
         if current.as_ref() != Some(&path) {
             let from = current.as_ref().and_then(|p| self.tab_index(p));
-            let parked = self.open.take().map(|open| {
+            let parked = self.wb.open.take().map(|open| {
                 let mut p = Parked {
                     open,
                     response: None,
                     dropped: false,
-                    load: self.load.take(),
+                    load: self.wb.load.take(),
                 };
-                p.keep(self.response.take());
+                p.keep(self.wb.response.take());
                 p
             });
             let clean = !parked.as_ref().is_some_and(|p| p.open.dirty());
-            let reuse = from.filter(|&i| self.tabs[i].preview && clean);
+            let reuse = from.filter(|&i| self.wb.tabs[i].preview && clean);
             let to = match (self.tab_index(&path), reuse) {
                 (Some(i), _) => i,
                 (None, Some(i)) => {
-                    self.tabs[i] = Tab::new(path.clone(), true);
+                    self.wb.tabs[i] = Tab::new(path.clone(), true);
                     i
                 }
                 (None, None) => {
-                    let at = from.map_or(self.tabs.len(), |i| i + 1);
-                    self.tabs.insert(at, Tab::new(path.clone(), true));
+                    let at = from.map_or(self.wb.tabs.len(), |i| i + 1);
+                    self.wb.tabs.insert(at, Tab::new(path.clone(), true));
                     at
                 }
             };
             // The tab left behind keeps its draft, response and load test (unless reused).
             if let (Some(f), Some(p)) = (from, parked)
-                && self.tabs[f].path == p.open.path
+                && self.wb.tabs[f].path == p.open.path
             {
-                self.tabs[f].parked = Some(p);
+                self.wb.tabs[f].parked = Some(p);
             }
-            match self.tabs[to].parked.take() {
+            match self.wb.tabs[to].parked.take() {
                 Some(p) => {
-                    (self.open, self.response, self.load) = (Some(p.open), p.response, p.load);
+                    (self.wb.open, self.wb.response, self.wb.load) =
+                        (Some(p.open), p.response, p.load);
                     if p.dropped {
-                        self.status = tf(
+                        self.wb.status = tf(
                             "The response was over {} and wasn't kept while the tab was in the background: send again to see it",
                             &[&human_size(MAX_PARKED_RESPONSE)],
                         );
@@ -1425,9 +1303,9 @@ impl App {
                 }
                 None => {
                     self.force_open(path.clone());
-                    if self.open.is_none() {
+                    if self.wb.open.is_none() {
                         // Unreadable file: the status bar says why; go back to where we were.
-                        self.tabs.remove(to);
+                        self.wb.tabs.remove(to);
                         if let Some(back) = current.filter(|p| self.tab_index(p).is_some()) {
                             self.activate(back, false);
                         }
@@ -1438,22 +1316,23 @@ impl App {
             // Another kind lands on its main tab (a gRPC call on Message, MQTT on Topics):
             // the tab read last, Headers say, was the other kind's. HTTP to HTTP keeps it.
             if let Some(now) = kinds(self).filter(|now| before != Some(*now)) {
-                self.req_tab = now[0];
+                self.wb.req_tab = now[0];
             }
         }
         if pin && let Some(i) = self.tab_index(&path) {
-            self.tabs[i].preview = false;
+            self.wb.tabs[i].preview = false;
         }
     }
 
     /// The newest closed tab that still exists and isn't open again, back where it was.
     fn reopen_tab(&mut self) {
-        while let Some((path, at)) = self.closed.pop() {
-            if self.tab_index(&path).is_some() || !self.ws.exists(&path) {
+        while let Some((path, at)) = self.wb.closed.pop() {
+            if self.tab_index(&path).is_some() || !self.wb.ws.exists(&path) {
                 continue;
             }
-            self.tabs
-                .insert(at.min(self.tabs.len()), Tab::new(path.clone(), false));
+            self.wb
+                .tabs
+                .insert(at.min(self.wb.tabs.len()), Tab::new(path.clone(), false));
             self.activate(path, true);
             return;
         }
@@ -1466,17 +1345,17 @@ impl App {
         };
         if self.tab_dirty(i) {
             self.activate(path.to_owned(), false);
-            self.dialog = Some(Dialog::Unsaved(Next::Close(path.to_owned())));
+            self.wb.dialog = Some(Dialog::Unsaved(Next::Close(path.to_owned())));
         } else {
             self.drop_tab(i);
         }
     }
 
     fn tab_dirty(&self, i: usize) -> bool {
-        let path = &self.tabs[i].path;
-        match &self.tabs[i].parked {
+        let path = &self.wb.tabs[i].path;
+        match &self.wb.tabs[i].parked {
             Some(p) => p.open.dirty(),
-            None => (self.open.as_ref()).is_some_and(|o| &o.path == path && o.dirty()),
+            None => (self.wb.open.as_ref()).is_some_and(|o| &o.path == path && o.dirty()),
         }
     }
 
@@ -1492,7 +1371,7 @@ impl App {
             }
         }
         if kept > 0 {
-            self.status = match kept {
+            self.wb.status = match kept {
                 1 => t("1 tab with unsaved edits left open").to_owned(),
                 n => tf("{} tabs with unsaved edits left open", &[&n]),
             };
@@ -1501,20 +1380,21 @@ impl App {
 
     /// Without asking. The tab to its right (else left) takes over if it was active.
     fn drop_tab(&mut self, i: usize) {
-        let tab = self.tabs.remove(i);
-        self.closed.push((tab.path.clone(), i));
-        if self.closed.len() > 20 {
-            self.closed.remove(0);
+        let tab = self.wb.tabs.remove(i);
+        self.wb.closed.push((tab.path.clone(), i));
+        if self.wb.closed.len() > 20 {
+            self.wb.closed.remove(0);
         }
-        if self.stream.as_ref().is_some_and(|s| s.path == tab.path) {
-            self.stream = None;
+        if self.wb.stream.as_ref().is_some_and(|s| s.path == tab.path) {
+            self.wb.stream = None;
         }
-        if self.open.as_ref().is_some_and(|o| o.path == tab.path) {
-            (self.open, self.response, self.load) = (None, None, None);
+        if self.wb.open.as_ref().is_some_and(|o| o.path == tab.path) {
+            (self.wb.open, self.wb.response, self.wb.load) = (None, None, None);
             let next = self
+                .wb
                 .tabs
                 .get(i)
-                .or(i.checked_sub(1).and_then(|j| self.tabs.get(j)));
+                .or(i.checked_sub(1).and_then(|j| self.wb.tabs.get(j)));
             if let Some(next) = next.map(|t| t.path.clone()) {
                 self.activate(next, false);
                 return;
@@ -1527,10 +1407,10 @@ impl App {
     /// changes nothing to write.
     fn drafts(&self) -> Vec<(PathBuf, Request)> {
         let mut drafts = Vec::new();
-        for tab in &self.tabs {
+        for tab in &self.wb.tabs {
             let open = match &tab.parked {
                 Some(p) => Some(&p.open),
-                None => self.open.as_ref().filter(|o| o.path == tab.path),
+                None => self.wb.open.as_ref().filter(|o| o.path == tab.path),
             };
             if let Some(o) = open.filter(|o| o.dirty()) {
                 drafts.push((o.path.clone(), o.draft.clone()));
@@ -1543,11 +1423,11 @@ impl App {
     /// Quitting doesn't ask to save: they come back as they were, like an editor's hot exit.
     fn keep_drafts(&mut self) {
         let drafts = self.drafts();
-        if drafts == self.kept_drafts {
+        if drafts == self.wb.kept_drafts {
             return;
         }
-        match self.ws.save_drafts(&drafts) {
-            Ok(()) => self.kept_drafts = drafts,
+        match self.wb.ws.save_drafts(&drafts) {
+            Ok(()) => self.wb.kept_drafts = drafts,
             Err(e) => self.fail(tf("Unsaved edits not kept for the next start: {}", &[&e])),
         }
     }
@@ -1555,11 +1435,11 @@ impl App {
     /// Puts the unsaved edits the last run left back in their tabs. A request deleted or
     /// renamed meanwhile has no tab to go back to, and its edits are dropped.
     fn restore_drafts(&mut self) {
-        for (path, mut draft) in self.ws.load_drafts() {
+        for (path, mut draft) in self.wb.ws.load_drafts() {
             let Some(i) = self.tab_index(&path) else {
                 continue;
             };
-            let saved = match self.ws.load_request(&path) {
+            let saved = match self.wb.ws.load_request(&path) {
                 Ok(saved) => saved,
                 Err(e) => {
                     self.fail(e);
@@ -1569,14 +1449,14 @@ impl App {
             // As `force_open_with`: examples belong to the file, folder settings to the folder.
             draft.examples = saved.examples.clone();
             draft.inherited = saved.inherited.clone();
-            self.kept_drafts.push((path.clone(), draft.clone()));
+            self.wb.kept_drafts.push((path.clone(), draft.clone()));
             let open = Open {
                 path,
                 saved,
                 draft,
                 undo: Vec::new(),
             };
-            self.tabs[i].parked = Some(Parked {
+            self.wb.tabs[i].parked = Some(Parked {
                 open,
                 response: None,
                 dropped: false,
@@ -1589,8 +1469,8 @@ impl App {
     /// Puts a request from history in its tab, asking first if that has unsaved edits.
     fn restore(&mut self, path: PathBuf, draft: Box<Request>) {
         self.activate(path.clone(), true);
-        if self.open.as_ref().is_some_and(Open::dirty) {
-            self.dialog = Some(Dialog::Unsaved(Next::Open(path, draft)));
+        if self.wb.open.as_ref().is_some_and(Open::dirty) {
+            self.wb.dialog = Some(Dialog::Unsaved(Next::Open(path, draft)));
         } else {
             self.force_open_with(path, draft);
         }
@@ -1598,7 +1478,7 @@ impl App {
 
     fn force_open_with(&mut self, path: PathBuf, mut draft: Box<Request>) {
         self.force_open(path.clone());
-        if let Some(open) = &mut self.open
+        if let Some(open) = &mut self.wb.open
             && open.path == path
         {
             // Examples belong to the file, not to one send; folder settings to the folder.
@@ -1611,24 +1491,24 @@ impl App {
     /// An error for the status bar. Where all of `self` is borrowed, the two fields are set
     /// as here instead.
     fn fail(&mut self, e: impl Into<String>) {
-        self.status = e.into();
-        self.failed = self.status.clone();
+        self.wb.status = e.into();
+        self.wb.failed = self.wb.status.clone();
     }
 
     fn save_cookies(&mut self) {
-        let saved = self.cookies.to_json();
-        if let Err(e) = saved.and_then(|json| self.ws.save_cookies(&json)) {
+        let saved = self.wb.cookies.to_json();
+        if let Err(e) = saved.and_then(|json| self.wb.ws.save_cookies(&json)) {
             self.fail(e);
         }
     }
 
     fn save_tokens(&mut self) {
         let grants = crate::auth::grants();
-        if grants == self.saved_grants {
+        if grants == self.wb.saved_grants {
             return;
         }
-        self.saved_grants = grants;
-        if let Err(e) = self.ws.save_tokens(&crate::auth::export()) {
+        self.wb.saved_grants = grants;
+        if let Err(e) = self.wb.ws.save_tokens(&crate::auth::export()) {
             self.fail(e);
         }
     }
@@ -1639,28 +1519,32 @@ impl App {
             Err(_) => (0, sent.started.elapsed()),
         };
         // The key, not the name as shown: it has to lead back to the request.
-        let path = self.ws.key(&sent.path);
+        let path = self.wb.ws.key(&sent.path);
         let entry = HistoryEntry::new(path, status, elapsed.as_millis() as u64, sent.request);
-        if let Err(e) = self.ws.append_history(&entry) {
+        if let Err(e) = self.wb.ws.append_history(&entry) {
             self.fail(e);
         }
-        self.history.push(entry);
-        if self.history.len() > store::MAX_HISTORY {
-            self.history.remove(0);
+        self.wb.history.push(entry);
+        if self.wb.history.len() > store::MAX_HISTORY {
+            self.wb.history.remove(0);
         }
     }
 
     fn force_open(&mut self, path: PathBuf) {
-        match self.ws.load_request_in(&path, self.active_env.as_deref()) {
+        match self
+            .wb
+            .ws
+            .load_request_in(&path, self.wb.active_env.as_deref())
+        {
             Ok(req) => {
-                self.open = Some(Open {
+                self.wb.open = Some(Open {
                     path,
                     saved: req.clone(),
                     draft: req,
                     undo: Vec::new(),
                 });
-                self.response = None;
-                self.load = None;
+                self.wb.response = None;
+                self.wb.load = None;
                 self.save_state();
             }
             Err(e) => self.fail(e),
@@ -1670,15 +1554,17 @@ impl App {
     /// Written to disk at once on top of the last saved version, so unsaved edits in the
     /// draft are neither saved along with it nor lost.
     fn save_example(&mut self, example: Example) {
-        let Some(open) = &mut self.open else { return };
+        let Some(open) = &mut self.wb.open else {
+            return;
+        };
         let mut on_disk = open.saved.clone();
         on_disk.examples.push(example.clone());
-        match self.ws.save_request(&open.path, &on_disk) {
+        match self.wb.ws.save_request(&open.path, &on_disk) {
             Ok(()) => {
-                self.status = tf("Saved example \"{}\"", &[&example.name]);
+                self.wb.status = tf("Saved example \"{}\"", &[&example.name]);
                 open.saved = on_disk;
                 open.draft.examples.push(example);
-                self.req_tab = ReqTab::Examples;
+                self.wb.req_tab = ReqTab::Examples;
             }
             Err(e) => self.fail(e),
         }
@@ -1686,14 +1572,14 @@ impl App {
 
     /// Returns false if the save failed, so callers never drop unsaved work.
     fn save(&mut self) -> bool {
-        let Some(open) = &mut self.open else {
+        let Some(open) = &mut self.wb.open else {
             return true;
         };
-        match self.ws.save_request(&open.path, &open.draft) {
+        match self.wb.ws.save_request(&open.path, &open.draft) {
             Ok(()) => {
                 open.saved = open.draft.clone();
-                self.status = tf("Saved {}", &[&open.name()]);
-                self.set_tree(self.ws.tree()); // method badge may have changed
+                self.wb.status = tf("Saved {}", &[&open.name()]);
+                self.set_tree(self.wb.ws.tree()); // method badge may have changed
                 true
             }
             Err(e) => {
@@ -1707,11 +1593,11 @@ impl App {
     /// `cpu`: what the last frame took (eframe's measure: the UI, tessellation and drawing,
     /// which WARP does on the CPU). Slow ones are what the VDI's CPU spikes were made of.
     fn log_frame(&mut self, cpu: Option<f32>) {
-        if self.status != self.logged_status {
-            if !self.status.is_empty() {
-                log::info!("status: {}", redact(&self.status));
+        if self.wb.status != self.wb.logged_status {
+            if !self.wb.status.is_empty() {
+                log::info!("status: {}", redact(&self.wb.status));
             }
-            self.logged_status.clone_from(&self.status);
+            self.wb.logged_status.clone_from(&self.wb.status);
         }
         let (count, worst, logged) = &mut self.slow_frames;
         if let Some(cpu) = cpu.filter(|s| *s > 0.05) {
@@ -1726,46 +1612,46 @@ impl App {
     }
 
     fn send(&mut self, ctx: &egui::Context, download: Option<PathBuf>) {
-        let Some(open) = &self.open else { return };
-        if streams(&open.draft, &self.grpc_methods) {
+        let Some(open) = &self.wb.open else { return };
+        if streams(&open.draft, &self.wb.grpc_methods) {
             return self.connect(ctx);
         }
-        if self.pending.iter().any(|p| p.path == open.path) {
+        if self.wb.pending.iter().any(|p| p.path == open.path) {
             return;
         }
         let (cell, net) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
         );
-        let answers = self.answers.take();
+        let answers = self.wb.answers.take();
         let (_, missing) = open.draft.resolved(&self.all_vars());
         let asked: Vec<String> = missing.into_iter().filter(|n| n.starts_with('?')).collect();
         if !asked.is_empty() && answers.is_none() {
             let values = (asked.into_iter())
                 .map(|n| {
-                    let last = self.prompted.get(&n).cloned().unwrap_or_default();
+                    let last = self.wb.prompted.get(&n).cloned().unwrap_or_default();
                     (n, last)
                 })
                 .collect();
-            self.dialog = Some(Dialog::Prompt { values, download });
+            self.wb.dialog = Some(Dialog::Prompt { values, download });
             return;
         }
         let vars = Vars {
-            env: self.vars.clone(),
-            globals: self.globals.clone(),
+            env: self.wb.vars.clone(),
+            globals: self.wb.globals.clone(),
             // This Send's own values, like a data row: never written to an environment.
             data: answers.unwrap_or_default(),
         };
-        self.status.clear();
+        self.wb.status.clear();
         let (path, name, req, tx, ctx) = (
             open.path.clone(),
             open.name(),
             open.draft.clone(),
-            self.tx.clone(),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        let task = self.rt.spawn(async move {
+        let task = self.wb.rt.spawn(async move {
             let outcome = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -1787,7 +1673,7 @@ impl App {
             let _ = tx.send(Msg::Response(path, Box::new(outcome)));
             ctx.request_repaint();
         });
-        self.pending.push(Pending {
+        self.wb.pending.push(Pending {
             path: open.path.clone(),
             request: open.draft.clone(),
             started: Instant::now(),
@@ -1797,7 +1683,7 @@ impl App {
 
     /// Streams skip scripts: pre-request/tests are per-response, a stream has no single response.
     fn connect(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = &self.wb.open else { return };
         let (method, url) = (&open.draft.method, redact(&open.draft.url));
         log::info!("connect {method} {url}");
         let (req, _) = open.draft.resolved(&self.all_vars());
@@ -1808,7 +1694,7 @@ impl App {
                 req.rpc.clone(),
             )
         });
-        let sends = composes(&open.draft, &self.grpc_methods);
+        let sends = composes(&open.draft, &self.wb.grpc_methods);
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
         let (pub_tx, pub_rx) = tokio::sync::mpsc::unbounded_channel();
         let (nats_tx, nats_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1821,13 +1707,13 @@ impl App {
         let started = Instant::now();
         let log = Arc::new(std::sync::Mutex::new(Log::default()));
         let (cell, net, task_log, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
             log.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        let task = self.rt.spawn(async move {
+        let task = self.wb.rt.spawn(async move {
             // A frame per message kept a core busy on a busy stream (WARP draws on the
             // CPU): messages show within a quarter second, opening and closing at once.
             let emit = |e: Event| {
@@ -1849,8 +1735,8 @@ impl App {
                 Err(e) => emit(Event::Error(fill(failed, &[&e]))),
             }
         });
-        self.compose.error.clear();
-        self.stream = Some(StreamSession {
+        self.wb.compose.error.clear();
+        self.wb.stream = Some(StreamSession {
             path: open.path.clone(),
             started,
             opened: std::time::SystemTime::now(),
@@ -1866,7 +1752,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
-        let Some(s) = &mut self.stream else { return };
+        let Some(s) = &mut self.wb.stream else { return };
         match s.outgoing.take() {
             // gRPC half-closes and the server may still answer; pressing again cancels.
             Some(_) if s.grpc.is_some() => return,
@@ -1884,13 +1770,13 @@ impl App {
 
     /// Sends the repeated request when its time has come and the last send is back.
     fn tick_repeat(&mut self, ctx: &egui::Context) {
-        let Some(r) = &mut self.repeat else { return };
-        if self.open.as_ref().map(|o| &o.path) != Some(&r.path) {
-            self.repeat = None;
+        let Some(r) = &mut self.wb.repeat else { return };
+        if self.wb.open.as_ref().map(|o| &o.path) != Some(&r.path) {
+            self.wb.repeat = None;
             return;
         }
         // The answer to the last one wakes this up again.
-        if self.dialog.is_some() || self.pending.iter().any(|p| p.path == r.path) {
+        if self.wb.dialog.is_some() || self.wb.pending.iter().any(|p| p.path == r.path) {
             return;
         }
         let now = Instant::now();
@@ -1903,28 +1789,29 @@ impl App {
     }
 
     fn cancel(&mut self) {
-        let path = self.open.as_ref().map(|o| &o.path);
-        if let Some(i) = self.pending.iter().position(|p| Some(&p.path) == path) {
-            self.pending.remove(i).abort.abort();
-            self.status = t("Request cancelled").into();
+        let path = self.wb.open.as_ref().map(|o| &o.path);
+        if let Some(i) = self.wb.pending.iter().position(|p| Some(&p.path) == path) {
+            self.wb.pending.remove(i).abort.abort();
+            self.wb.status = t("Request cancelled").into();
         }
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
-        if let Some(s) = self.stream.as_mut().filter(|s| s.live)
+        if let Some(s) = self.wb.stream.as_mut().filter(|s| s.live)
             && s.log.lock().unwrap().ended
         {
             s.live = false;
             s.outgoing = None;
         }
-        while let Ok(msg) = self.rx.try_recv() {
+        while let Ok(msg) = self.wb.rx.try_recv() {
             let (path, outcome) = match msg {
                 Msg::Status(s) => {
-                    self.status = s;
+                    self.wb.status = s;
                     continue;
                 }
                 Msg::RunItem(id, item) => {
                     if let Some(run) = self
+                        .wb
                         .runner
                         .as_mut()
                         .and_then(|r| r.run.as_mut())
@@ -1940,6 +1827,7 @@ impl App {
                     self.save_cookies();
                     self.save_tokens();
                     if let Some(run) = self
+                        .wb
                         .runner
                         .as_mut()
                         .and_then(|r| r.run.as_mut())
@@ -1950,25 +1838,25 @@ impl App {
                     continue;
                 }
                 Msg::Schema(url, result) => {
-                    if self.explorer.url == url {
-                        self.explorer.schema = Some(result);
-                        self.explorer.loading = false;
+                    if self.wb.explorer.url == url {
+                        self.wb.explorer.schema = Some(result);
+                        self.wb.explorer.loading = false;
                     }
                     continue;
                 }
                 Msg::Reflected(result) => {
                     // The picker asks again, and this time finds them.
-                    self.grpc_methods = None;
-                    self.status = match result {
+                    self.wb.grpc_methods = None;
+                    self.wb.status = match result {
                         Ok(n) => tf("The server has {} services (gRPC reflection)", &[&n]),
                         Err(e) => e,
                     };
                     continue;
                 }
                 Msg::Latest(result) => {
-                    self.update = match result {
+                    self.wb.update = match result {
                         Ok(release) if crate::update::is_newer(&release.version) => {
-                            if self.updates.install && release.archive.is_some() {
+                            if self.wb.updates.install && release.archive.is_some() {
                                 self.install_update(release, ctx);
                                 continue;
                             }
@@ -1981,7 +1869,7 @@ impl App {
                     continue;
                 }
                 Msg::Installed(release, result) => {
-                    self.update = match result {
+                    self.wb.update = match result {
                         Ok(()) => Update::Installed(release.version),
                         Err(e) => Update::Failed(format!("{}: {e}", release.version)),
                     };
@@ -1989,19 +1877,19 @@ impl App {
                 }
                 Msg::Synced(result) => {
                     use crate::sync::Outcome;
-                    self.syncing = false;
-                    let repo = self.remote.path();
+                    self.wb.syncing = false;
+                    let repo = self.wb.remote.path();
                     match result {
                         Ok(Outcome::Synced {
                             pulled: 0,
                             pushed: 0,
                         }) => {
-                            if !self.sync_auto {
-                                self.status = tf("In step with {}", &[&repo]);
+                            if !self.wb.sync_auto {
+                                self.wb.status = tf("In step with {}", &[&repo]);
                             }
                         }
                         Ok(Outcome::Synced { pulled, pushed }) => {
-                            self.status = tf(
+                            self.wb.status = tf(
                                 "Synced with {}: {} files came in, {} went out",
                                 &[&repo, &pulled, &pushed],
                             );
@@ -2009,12 +1897,12 @@ impl App {
                                 self.refresh_from_disk();
                                 // The clients hold the jar and `auth` the tokens: both take
                                 // in what the sync merged into the workspace.
-                                self.cookies.reload(&self.ws.load_cookies());
-                                crate::auth::replace(&self.ws.load_tokens());
+                                self.wb.cookies.reload(&self.wb.ws.load_cookies());
+                                crate::auth::replace(&self.wb.ws.load_tokens());
                             }
                         }
                         Ok(Outcome::Conflicts(paths)) => {
-                            self.dialog = Some(Dialog::RemoteConflict(paths));
+                            self.wb.dialog = Some(Dialog::RemoteConflict(paths));
                         }
                         Err(e) => self.fail(tf("Sync: {}", &[&e])),
                     }
@@ -2022,8 +1910,8 @@ impl App {
                 }
                 Msg::Response(path, outcome) => (path, *outcome),
             };
-            if let Some(i) = self.pending.iter().position(|p| p.path == path) {
-                let sent = self.pending.remove(i);
+            if let Some(i) = self.wb.pending.iter().position(|p| p.path == path) {
+                let sent = self.wb.pending.remove(i);
                 let (method, url) = (&sent.request.method, redact(&sent.request.url));
                 match &outcome.response {
                     Ok(r) => {
@@ -2034,7 +1922,7 @@ impl App {
                         log::warn!("{method} {url}: {}", redact(e));
                         // In the status bar too: the response pane shows only the open tab's.
                         // The next Send clears it, as it clears any status.
-                        let name = self.ws.display_name(&path);
+                        let name = self.wb.ws.display_name(&path);
                         self.fail(format!("{name}: {}", failure_line(e)));
                     }
                 }
@@ -2046,41 +1934,41 @@ impl App {
             self.save_tokens();
             if !outcome.tests.is_empty() {
                 let passed = outcome.tests.iter().filter(|t| t.passed).count();
-                self.status = tf("Tests: {}/{} passed", &[&passed, &outcome.tests.len()]);
+                self.wb.status = tf("Tests: {}/{} passed", &[&passed, &outcome.tests.len()]);
             }
             let failed = outcome.response.is_err() || outcome.tests.iter().any(|t| !t.passed);
             let to_tests = failed && !outcome.tests.is_empty();
             let past = match &outcome.response {
-                Ok(r) if self.forget_responses => {
-                    self.statuses.insert(path.clone(), r.status);
+                Ok(r) if self.wb.forget_responses => {
+                    self.wb.statuses.insert(path.clone(), r.status);
                     None
                 }
                 Ok(r) => {
-                    self.statuses.insert(path.clone(), r.status);
-                    (self.ws.add_response(&path, r))
+                    self.wb.statuses.insert(path.clone(), r.status);
+                    (self.wb.ws.add_response(&path, r))
                         .inspect_err(|e| self.fail(tf("Keeping the response: {}", &[&e])))
                         .ok()
                 }
                 Err(_) => None,
             };
             let shown = || Shown {
-                result: outcome.response.map(|r| shown_view(r, &self.raw_types)),
+                result: outcome.response.map(|r| shown_view(r, &self.wb.raw_types)),
                 tests: outcome.tests,
                 logs: outcome.logs,
                 past,
             };
             // Kept only while the request has a tab: bodies can be MBs and RAM is the constraint.
-            if self.open.as_ref().is_some_and(|o| o.path == path) {
+            if self.wb.open.as_ref().is_some_and(|o| o.path == path) {
                 // The tab being read stays, as in Postman: resending to watch a header is
                 // common. One this response lacks falls back to the body in `response_ui`.
                 if to_tests {
-                    self.resp_tab = RespTab::Tests;
+                    self.wb.resp_tab = RespTab::Tests;
                 }
                 let mut next = shown();
                 // So are the filter and the find: a resend is mostly to watch that part change.
                 if let Some(Shown {
                     result: Ok(old), ..
-                }) = self.response.take()
+                }) = self.wb.response.take()
                     && let Ok(view) = &mut next.result
                 {
                     if view.other.is_some() && !old.filter.is_empty() {
@@ -2104,8 +1992,8 @@ impl App {
                         ..Default::default()
                     };
                 }
-                self.response = Some(next);
-            } else if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path)
+                self.wb.response = Some(next);
+            } else if let Some(t) = self.wb.tabs.iter_mut().find(|t| t.path == path)
                 && let Some(p) = &mut t.parked
             {
                 p.keep(Some(shown()));
@@ -2119,22 +2007,22 @@ impl App {
         let mut globals = globals;
         let mut failed = false;
         if !env.is_empty() {
-            match self.active_env.clone() {
+            match self.wb.active_env.clone() {
                 Some(name) => {
-                    if let Err(e) = self.ws.apply_changes(Some(&name), &env) {
+                    if let Err(e) = self.wb.ws.apply_changes(Some(&name), &env) {
                         self.fail(tf("Saving environment: {}", &[&e]));
                         failed = true;
                     }
                 }
                 None => {
-                    self.status =
+                    self.wb.status =
                         t("No environment selected: pm.environment.set was stored as a global")
                             .into();
                     globals.extend(env);
                 }
             }
         }
-        if let Err(e) = self.ws.apply_changes(None, &globals) {
+        if let Err(e) = self.wb.ws.apply_changes(None, &globals) {
             self.fail(tf("Saving globals: {}", &[&e]));
             failed = true;
         }
@@ -2152,9 +2040,9 @@ impl App {
         value: &str,
         secret: bool,
     ) -> Result<(), String> {
-        self.ws.set_var(env, name, value, secret)?;
+        self.wb.ws.set_var(env, name, value, secret)?;
         self.reload_vars();
-        self.status = tf("Set {} in {}", &[&name, &env.unwrap_or(t("Globals"))]);
+        self.wb.status = tf("Set {} in {}", &[&name, &env.unwrap_or(t("Globals"))]);
         Ok(())
     }
 
@@ -2162,10 +2050,11 @@ impl App {
     fn all_vars(&self) -> HashMap<String, String> {
         let none = HashMap::new();
         let folders = self
+            .wb
             .open
             .as_ref()
             .map_or(&none, |o| &o.draft.inherited.vars);
-        crate::runner::scoped(&self.globals, &self.vars, folders)
+        crate::runner::scoped(&self.wb.globals, &self.wb.vars, folders)
     }
 
     /// Keeps tabs (and their unsaved drafts) pointing at moved or renamed files.
@@ -2177,17 +2066,17 @@ impl App {
                 *p = new.join(rest);
             }
         };
-        let parked = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
-        let opens = self.open.iter_mut().chain(parked.map(|p| &mut p.open));
+        let parked = self.wb.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
+        let opens = self.wb.open.iter_mut().chain(parked.map(|p| &mut p.open));
         opens.for_each(|o| moved(&mut o.path));
-        self.tabs.iter_mut().for_each(|t| moved(&mut t.path));
-        self.closed.iter_mut().for_each(|(p, _)| moved(p));
+        self.wb.tabs.iter_mut().for_each(|t| moved(&mut t.path));
+        self.wb.closed.iter_mut().for_each(|(p, _)| moved(p));
         // The same request still: it keeps its undo history.
         self.editing.iter_mut().for_each(moved);
-        self.tree_folder.iter_mut().for_each(moved);
-        for ed in &mut self.folders {
+        self.wb.tree_folder.iter_mut().for_each(moved);
+        for ed in &mut self.wb.folders {
             moved(&mut ed.dir);
-            ed.name = store::folder_name(&self.ws.collections(), &ed.dir);
+            ed.name = store::folder_name(&self.wb.ws.collections(), &ed.dir);
         }
         // Folders' names are where a request's inherited parts say they're from.
         self.refresh_inherited();
@@ -2209,20 +2098,20 @@ impl App {
                 Err(e) => errors.push(e),
             }
         }
-        self.tree_picked.clear();
+        self.wb.tree_picked.clear();
         if let Some(new) = last {
             if count == 1 {
-                self.status = tf("Moved to \"{}\"", &[&self.ws.display_name(&new)]);
+                self.wb.status = tf("Moved to \"{}\"", &[&self.wb.ws.display_name(&new)]);
             } else if count > 1 {
                 let dir = new
                     .parent()
-                    .map(|d| self.ws.display_name(d))
+                    .map(|d| self.wb.ws.display_name(d))
                     .unwrap_or_default();
-                self.status = tf("Moved {} items to \"{}\"", &[&count, &dir]);
+                self.wb.status = tf("Moved {} items to \"{}\"", &[&count, &dir]);
             }
             self.reload();
             self.save_state();
-            self.reveal = Some(new);
+            self.wb.reveal = Some(new);
         }
         if !errors.is_empty() {
             self.fail(errors.join("; "));
@@ -2234,58 +2123,60 @@ impl App {
     fn save_as(&mut self, old: &Path, folder: &Path, name: &str) -> Result<PathBuf, String> {
         let new = store::new_request_in(folder);
         let name = store::request_name(name)?;
-        let Some(open) = self.open.as_mut().filter(|o| o.path == old) else {
+        let Some(open) = self.wb.open.as_mut().filter(|o| o.path == old) else {
             return Err(t("The request isn't open any more").into());
         };
         open.draft.name = name;
-        self.ws.save_request(&new, &open.draft)?;
+        self.wb.ws.save_request(&new, &open.draft)?;
         open.saved = open.draft.clone();
         self.follow_move(old, &new);
         // Another folder passes down other variables, auth and scripts.
         self.refresh_inherited();
-        self.reveal = Some(new.clone());
-        self.status = tf("Saved as \"{}\"", &[&self.ws.display_name(&new)]);
+        self.wb.reveal = Some(new.clone());
+        self.wb.status = tf("Saved as \"{}\"", &[&self.wb.ws.display_name(&new)]);
         Ok(new)
     }
 
     fn submit_name(&mut self) {
-        let Some(Dialog::Name { kind, name, .. }) = &mut self.dialog else {
+        let Some(Dialog::Name { kind, name, .. }) = &mut self.wb.dialog else {
             return;
         };
         let name = name.trim().to_owned();
         let result = match kind {
-            NameKind::NewRequest(dir) => self.ws.create_request(dir, &name).map(Some),
-            NameKind::Captured { folder, request } => (self.ws.create_request(folder, &name))
+            NameKind::NewRequest(dir) => self.wb.ws.create_request(dir, &name).map(Some),
+            NameKind::Captured { folder, request } => (self.wb.ws.create_request(folder, &name))
                 .and_then(|path| {
                     request.name = name.clone();
-                    self.ws.save_request(&path, request).map(|()| Some(path))
+                    self.wb.ws.save_request(&path, request).map(|()| Some(path))
                 }),
-            NameKind::NewFolder(dir) => self.ws.create_folder(dir, &name).map(|_| None),
+            NameKind::NewFolder(dir) => self.wb.ws.create_folder(dir, &name).map(|_| None),
             // Never overwrite: an existing name would silently wipe that environment.
-            NameKind::NewEnv | NameKind::DuplicateEnv(_) if self.envs.contains(&name) => {
+            NameKind::NewEnv | NameKind::DuplicateEnv(_) if self.wb.envs.contains(&name) => {
                 Err(tf("Environment \"{}\" already exists", &[&name]))
             }
-            NameKind::NewEnv => self.ws.save_env(Some(&name), &[], &[]).map(|()| None),
+            NameKind::NewEnv => self.wb.ws.save_env(Some(&name), &[], &[]).map(|()| None),
             NameKind::DuplicateEnv(from) => self
+                .wb
                 .ws
                 .load_env(Some(from))
-                .and_then(|(shared, secret)| self.ws.save_env(Some(&name), &shared, &secret))
+                .and_then(|(shared, secret)| self.wb.ws.save_env(Some(&name), &shared, &secret))
                 .and_then(|()| {
-                    self.ws
-                        .save_scope(Some(&name), &self.ws.load_scope(Some(from))?)
+                    self.wb
+                        .ws
+                        .save_scope(Some(&name), &self.wb.ws.load_scope(Some(from))?)
                 })
                 .map(|()| None),
             NameKind::Rename(old) => {
                 let old = old.clone();
-                self.ws.rename(&old, &name).map(|new| {
+                self.wb.ws.rename(&old, &name).map(|new| {
                     self.follow_move(&old, &new);
                     // A request's name is a field of it: its tab saves what it holds, so
                     // a tab still holding the old name put it back on the next Ctrl+S.
                     if store::is_request(&new)
-                        && let Ok(stored) = self.ws.load_request(&new)
+                        && let Ok(stored) = self.wb.ws.load_request(&new)
                     {
-                        let parked = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
-                        let opens = self.open.iter_mut().chain(parked.map(|p| &mut p.open));
+                        let parked = self.wb.tabs.iter_mut().filter_map(|t| t.parked.as_mut());
+                        let opens = self.wb.open.iter_mut().chain(parked.map(|p| &mut p.open));
                         for o in opens.filter(|o| o.path == new) {
                             o.saved.name.clone_from(&stored.name);
                             o.draft.name.clone_from(&stored.name);
@@ -2305,14 +2196,14 @@ impl App {
                     .map(|()| None)
             }
         };
-        let Some(Dialog::Name { kind, error, .. }) = &mut self.dialog else {
+        let Some(Dialog::Name { kind, error, .. }) = &mut self.wb.dialog else {
             return;
         };
         match result {
             Err(e) => *error = e,
             Ok(created) => {
                 let new_env = matches!(kind, NameKind::NewEnv | NameKind::DuplicateEnv(_));
-                self.dialog = None;
+                self.wb.dialog = None;
                 self.reload();
                 self.save_state();
                 if new_env {
@@ -2340,14 +2231,14 @@ impl App {
                 }
             }
         }
-        self.names.clear();
-        walk(&tree, &mut self.names);
-        self.tree = tree;
+        self.wb.names.clear();
+        walk(&tree, &mut self.wb.names);
+        self.wb.tree = tree;
     }
 
     /// A request's or folder's name as the tree shows it.
     fn name_of(&self, path: &Path) -> String {
-        (self.names.get(path).cloned()).unwrap_or_else(|| leaf_name(path))
+        (self.wb.names.get(path).cloned()).unwrap_or_else(|| leaf_name(path))
     }
 }
 
@@ -2568,7 +2459,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        crate::i18n::set(self.appearance.language);
+        crate::i18n::set(self.wb.appearance.language);
         // Less what the frame waited in `wants_paint`: that is not work.
         let waited = self.painted.waited().as_secs_f32();
         self.log_frame(frame.info().cpu_usage.map(|took| took - waited));
@@ -2640,9 +2531,9 @@ impl eframe::App for App {
         self.tick_repeat(ui.ctx());
         // A token forgotten on an Auth tab leaves the workspace too.
         self.save_tokens();
-        if self.auto_update
-            && !matches!(self.update, Update::Checking | Update::Installing(_))
-            && (self.updates).due(store::unix_now(), !matches!(self.update, Update::Idle))
+        if self.wb.auto_update
+            && !matches!(self.wb.update, Update::Checking | Update::Installing(_))
+            && (self.wb.updates).due(store::unix_now(), !matches!(self.wb.update, Update::Idle))
         {
             self.check_updates(ui.ctx());
         }
@@ -2665,103 +2556,103 @@ impl eframe::App for App {
         self.shortcuts(ui);
         if ui.input_mut(|i| i.consume_shortcut(&SAVE)) {
             // Save what the user is looking at, not the request hidden behind the editor.
-            if self.env_editor.is_some() {
+            if self.wb.env_editor.is_some() {
                 self.save_env_editor();
-            } else if self.folder_shown && self.folder_editor().is_some() {
+            } else if self.wb.folder_shown && self.folder_editor().is_some() {
                 self.save_folder_editor();
             } else {
                 self.save();
             }
         }
         if ui.input_mut(|i| i.consume_shortcut(&FIND)) {
-            self.resp_tab = RespTab::Body;
+            self.wb.resp_tab = RespTab::Body;
             if let Some(Shown {
                 result: Ok(view), ..
-            }) = &mut self.response
+            }) = &mut self.wb.response
                 && view.held.is_none()
             {
                 (view.find.open, view.find.focus) = (true, true);
             }
         }
-        if ui.input_mut(|i| i.consume_shortcut(&SEND)) && !self.folder_shown {
+        if ui.input_mut(|i| i.consume_shortcut(&SEND)) && !self.wb.folder_shown {
             let vars = self.all_vars();
-            let draft = self.open.as_ref().map(|o| &o.draft);
-            match self.stream.as_mut().filter(|s| s.live) {
+            let draft = self.wb.open.as_ref().map(|o| &o.draft);
+            match self.wb.stream.as_mut().filter(|s| s.live) {
                 Some(s) => {
-                    let sent = s.send_compose(&self.compose, draft, &vars);
-                    self.compose.error = sent.err().unwrap_or_default();
+                    let sent = s.send_compose(&self.wb.compose, draft, &vars);
+                    self.wb.compose.error = sent.err().unwrap_or_default();
                 }
                 None => self.send(ui.ctx(), None),
             }
         }
         if ui.input_mut(|i| i.consume_shortcut(&CLOSE_TAB))
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
         {
             // The tab in front, which may be a folder page's.
-            if self.folder_shown && self.folder_editor().is_some() {
-                self.close_folder_page(self.folder_at);
-            } else if let Some(path) = self.open.as_ref().map(|o| o.path.clone()) {
+            if self.wb.folder_shown && self.folder_editor().is_some() {
+                self.close_folder_page(self.wb.folder_at);
+            } else if let Some(path) = self.wb.open.as_ref().map(|o| o.path.clone()) {
                 self.close_tab(&path);
             }
         }
         if ui.input_mut(|i| i.consume_shortcut(&REOPEN_TAB))
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
         {
             self.reopen_tab();
         }
         if ui.input_mut(|i| i.consume_shortcut(&DUPLICATE))
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
-            && !self.folder_shown
-            && let Some(path) = self.open.as_ref().map(|o| o.path.clone())
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
+            && !self.wb.folder_shown
+            && let Some(path) = self.wb.open.as_ref().map(|o| o.path.clone())
         {
             self.duplicate(&path);
         }
         if ui.input_mut(|i| i.consume_shortcut(&NEW_REQUEST))
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
         {
             self.new_request();
         }
         if ui.input_mut(|i| i.consume_shortcut(&SWITCH))
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
         {
-            self.dialog = Some(Dialog::Switch {
+            self.wb.dialog = Some(Dialog::Switch {
                 query: String::new(),
                 selected: 0,
             });
         }
         if ui.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
-            self.settings = true;
+            self.wb.settings = true;
         }
         // As the picked rows' "Delete N items", else the menu's Delete for the row the tree
         // is at; ⌘⌫ for Mac keyboards, which have no Delete. Not while typing: there the
         // keys edit the text. Picked rows aside, only after a click in the tree: a stray
         // Delete elsewhere shouldn't offer to delete the open request.
-        let doomed = match self.tree_picked.is_empty() {
+        let doomed = match self.wb.tree_picked.is_empty() {
             true => self
                 .tree_target()
                 .filter(|_| self.tree_focused())
                 .map(|p| vec![p]),
-            false => Some(self.tree_picked.clone()),
+            false => Some(self.wb.tree_picked.clone()),
         };
         if let Some(doomed) = doomed
-            && self.dialog.is_none()
-            && self.env_editor.is_none()
+            && self.wb.dialog.is_none()
+            && self.wb.env_editor.is_none()
             && !ui.ctx().text_edit_focused()
             && ui.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Delete)
                     || i.consume_key(Modifiers::COMMAND, Key::Backspace)
             })
         {
-            self.dialog = Some(Dialog::Delete(doomed));
+            self.wb.dialog = Some(Dialog::Delete(doomed));
         }
         if ui.input_mut(|i| i.consume_shortcut(&FOCUS_URL))
-            && !self.folder_shown
-            && let Some(open) = &self.open
+            && !self.wb.folder_shown
+            && let Some(open) = &self.wb.open
         {
             // Selected, as in a browser's address bar, so typing replaces it.
             focus_all(ui.ctx(), egui::Id::new("url"), &open.draft.url);
@@ -2769,15 +2660,15 @@ impl eframe::App for App {
         // Unsaved edits are written for the next start a while after the user did
         // something, not only on quitting: a kill or a VDI logoff loses at most that while.
         // Not on a timer of its own: an idle window draws no frames, which WARP pays for.
-        if self.drafts_due.is_none() && ui.input(|i| !i.events.is_empty()) {
-            self.drafts_due = Some(Instant::now() + KEEP_DRAFTS);
+        if self.wb.drafts_due.is_none() && ui.input(|i| !i.events.is_empty()) {
+            self.wb.drafts_due = Some(Instant::now() + KEEP_DRAFTS);
         }
-        if let Some(due) = self.drafts_due {
+        if let Some(due) = self.wb.drafts_due {
             match due.saturating_duration_since(Instant::now()) {
                 // Nearly due is due: a repaint asked for within the next frame's time is
                 // drawn at once, again and again until the moment comes.
                 left if left < DRAFTS_SLACK => {
-                    self.drafts_due = None;
+                    self.wb.drafts_due = None;
                     self.keep_drafts();
                 }
                 left => ui.ctx().request_repaint_after(left),
@@ -2786,12 +2677,12 @@ impl eframe::App for App {
         if ui.input(|i| i.viewport().close_requested()) {
             // A request's unsaved edits are kept for the next start; a folder page's aren't,
             // so quitting asks about them as closing the page does, and again quits.
-            let unsaved =
-                (self.folders.iter()).position(|ed| ed.folder != ed.saved && !ed.confirm_discard);
+            let unsaved = (self.wb.folders.iter())
+                .position(|ed| ed.folder != ed.saved && !ed.confirm_discard);
             if let Some(i) = unsaved {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                (self.runner_shown, self.capture_shown) = (false, false);
+                (self.wb.runner_shown, self.wb.capture_shown) = (false, false);
                 self.close_folder_page(i);
             } else {
                 self.keep_drafts();
@@ -2803,10 +2694,10 @@ impl eframe::App for App {
         // the same ids whichever request is open: Ctrl+Z after a switch brought back the
         // last request's URL. So each request keeps its own: the fields focused while it
         // showed go with its tab, and come back with it.
-        if self.open.as_ref().map(|o| &o.path) != self.editing.as_ref() {
+        if self.wb.open.as_ref().map(|o| &o.path) != self.editing.as_ref() {
             use egui::text_edit::TextEditState;
             let ctx = ui.ctx().clone();
-            let left = (self.tabs.iter_mut())
+            let left = (self.wb.tabs.iter_mut())
                 .find(|t| Some(&t.path) == self.editing.as_ref())
                 .and_then(|t| t.parked.as_mut());
             if let Some(p) = left {
@@ -2814,12 +2705,13 @@ impl eframe::App for App {
                 p.open.undo = self.edited.iter().filter_map(kept).collect();
             }
             ui.data_mut(|d| d.remove_by_type::<TextEditState>());
-            let back = (self.open.as_mut()).map_or_else(Vec::new, |o| std::mem::take(&mut o.undo));
+            let back =
+                (self.wb.open.as_mut()).map_or_else(Vec::new, |o| std::mem::take(&mut o.undo));
             self.edited = back.iter().map(|(id, _)| *id).collect();
             for (id, state) in back {
                 state.store(&ctx, id);
             }
-            self.editing = self.open.as_ref().map(|o| o.path.clone());
+            self.editing = self.wb.open.as_ref().map(|o| o.path.clone());
         }
         // The active environment's colour across the top: hard to miss when it's prod.
         if let Some(color) = self.env_color() {
@@ -2830,7 +2722,7 @@ impl eframe::App for App {
         }
         // Where the fields' right-click menus can store a selection. None under the
         // environment editor: its Save writes back what it loaded, over a value set meanwhile.
-        let scopes = match self.env_editor {
+        let scopes = match self.wb.env_editor {
             Some(_) => Vec::new(),
             None => {
                 let names = |vars: &HashMap<String, String>| {
@@ -2838,9 +2730,9 @@ impl eframe::App for App {
                     names.sort_by_key(|n| n.to_lowercase());
                     names
                 };
-                let env = (self.active_env.clone()).map(|e| (Some(e), names(&self.vars)));
+                let env = (self.wb.active_env.clone()).map(|e| (Some(e), names(&self.wb.vars)));
                 env.into_iter()
-                    .chain([(None, names(&self.globals))])
+                    .chain([(None, names(&self.wb.globals))])
                     .collect()
             }
         };
@@ -2854,7 +2746,7 @@ impl eframe::App for App {
             .map_or(260.0, |state| state.size().x);
         // As it is now: asked for from the sidebar, it comes with the next frame, which
         // knows to make room for it.
-        let quick_look = self.quick_look;
+        let quick_look = self.wb.quick_look;
         let beside = quick_look || self.code_beside();
         self.crowded = beside && ui.available_width() - sidebar - MAIN_LEAST < SIDE_LEAST;
         self.status_bar(ui);
@@ -2904,9 +2796,9 @@ impl eframe::App for App {
                         value,
                         secret: true,
                     };
-                    self.dialog = Some(Dialog::name(kind, ""));
+                    self.wb.dialog = Some(Dialog::name(kind, ""));
                 }
-                Picked::Status(s) => self.status = s,
+                Picked::Status(s) => self.wb.status = s,
             }
             // The status bar is already drawn.
             ui.ctx().request_repaint();
@@ -2922,17 +2814,18 @@ impl eframe::App for App {
         // stream went on, out of reach), a Send under way or a load test.
         let busy = |o: &&Open| {
             o.dirty()
-                || self.stream.as_ref().is_some_and(|s| s.path == o.path)
-                || self.pending.iter().any(|p| p.path == o.path)
-                || self.load.is_some()
+                || self.wb.stream.as_ref().is_some_and(|s| s.path == o.path)
+                || self.wb.pending.iter().any(|p| p.path == o.path)
+                || self.wb.load.is_some()
         };
         if let Some(i) = self
+            .wb
             .open
             .as_ref()
             .filter(busy)
             .and_then(|o| self.tab_index(&o.path))
         {
-            self.tabs[i].preview = false;
+            self.wb.tabs[i].preview = false;
         }
         self.dialog_ui(ui.ctx());
         self.env_editor_ui(ui.ctx());
@@ -2953,19 +2846,19 @@ impl App {
                     .on_hover_text(tf("Settings ({})", &[&shortcut]))
                     .clicked()
                 {
-                    self.settings = true;
+                    self.wb.settings = true;
                 }
-                if self.remote.is_set() {
-                    let shape = if self.syncing { icon::HOURGLASS } else { icon::REFRESH };
+                if self.wb.remote.is_set() {
+                    let shape = if self.wb.syncing { icon::HOURGLASS } else { icon::REFRESH };
                     let hint = tf(
                         "Sync with {} on {}",
-                        &[&self.remote.path(), &self.remote.provider.name()],
+                        &[&self.wb.remote.path(), &self.wb.remote.provider.name()],
                     );
                     if icon_button(ui, shape, t("Sync"), None).on_hover_text(hint).clicked() {
                         self.start_sync(&ui.ctx().clone(), None);
                     }
                 }
-                let news = match &self.update {
+                let news = match &self.wb.update {
                     Update::Available(r) => Some((&r.version, t("{} is available"))),
                     Update::Installed(v) => Some((v, t("{} is installed and starts next time"))),
                     _ => None,
@@ -2974,16 +2867,16 @@ impl App {
                     let text = RichText::new(version).color(GREEN);
                     let button = named(ui.add(icon_text(ui, icon::UPDATE, text)), t("Update"), None);
                     if button.on_hover_text(tf(hint, &[version])).clicked() {
-                        (self.settings, self.settings_tab) = (true, SettingsTab::Updates);
+                        (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Updates);
                     }
                 }
-                let proxy = match self.network.proxy {
+                let proxy = match self.wb.network.proxy {
                     ProxyMode::System => t("System proxy"),
  ProxyMode::None => t("No proxy"),
  ProxyMode::Manual => t("Manual proxy"),
                     ProxyMode::Pac => "PAC",
                 };
-                let note = match self.client.get() {
+                let note = match self.wb.client.get() {
                     Some(Ok(c)) => c.note.as_deref(),
                     _ => None,
                 };
@@ -2991,7 +2884,7 @@ impl App {
                 if note.is_some() {
                     label = RichText::new(format!("{proxy} · {}", t("direct"))).color(ORANGE);
                 }
-                if self.network.insecure {
+                if self.wb.network.insecure {
                     label = RichText::new(format!("{proxy} · {}", t("TLS verify OFF"))).color(RED);
                 }
                 if ui
@@ -2999,10 +2892,10 @@ impl App {
                     .on_hover_text(note.unwrap_or(t("Network settings")))
                     .clicked()
                 {
-                    (self.settings, self.settings_tab) = (true, SettingsTab::Network);
+                    (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network);
                 }
                 ui.separator();
-                let shown = !self.hide_sidebar;
+                let shown = !self.wb.hide_sidebar;
                 let hint = match self.crowded {
                     true => t("The window is too narrow: the sidebar is back once the panel beside the request is closed"),
                     false => t("Show or hide collections and history, for more room"),
@@ -3018,14 +2911,14 @@ impl App {
                     .on_disabled_hover_text(hint)
                     .clicked()
                 {
-                    self.hide_sidebar = shown;
+                    self.wb.hide_sidebar = shown;
                     self.save_state();
                 }
                 ui.separator();
                 // Where the response goes: one place or the other, lit as it is laid out.
                 // A show/hide toggle beside Side by side was lit with it and read as a
                 // second place. Picking one shows a folded response there.
-                let beside = self.side_by_side && !self.narrow;
+                let beside = self.wb.side_by_side && !self.narrow;
                 let key = shortcut_label(ui.ctx(), &KEYED_ACTIONS[3].0);
                 let mut pick = None;
                 if icon_button(ui, icon::PANEL_BOTTOM, t("Response below"), Some(!beside))
@@ -3050,12 +2943,12 @@ impl App {
                     pick = Some(true);
                 }
                 if let Some(side) = pick {
-                    (self.side_by_side, self.hide_response) = (side, false);
+                    (self.wb.side_by_side, self.wb.hide_response) = (side, false);
                     self.save_state();
                 }
                 ui.separator();
                 let mut stop_mock = false;
-                if let Some(m) = &self.mock {
+                if let Some(m) = &self.wb.mock {
                     dot(ui, GREEN);
                     let hover = tf(
                         "Answers with the saved examples of {}. Click to copy the URL.",
@@ -3067,26 +2960,26 @@ impl App {
                         .clicked()
                     {
                         ui.ctx().copy_text(m.url.clone());
-                        self.status = t("Copied the mock server URL").into();
+                        self.wb.status = t("Copied the mock server URL").into();
                     }
                     stop_mock = ui.add(icon_text(ui, icon::STOP, t("Stop"))).clicked();
                     ui.separator();
                 }
                 if stop_mock {
-                    self.mock = None;
-                    self.status = t("Mock server stopped").into();
+                    self.wb.mock = None;
+                    self.wb.status = t("Mock server stopped").into();
                 }
                 // Always here: the pane has no other way in but the command palette.
                 let label = match self.capturing() {
                     // The system's traffic, not only what apps were set to send here.
-                    Some(addr) if self.capture.as_ref().is_some_and(|c| c.system) => {
+                    Some(addr) if self.wb.capture.as_ref().is_some_and(|c| c.system) => {
                         dot(ui, GREEN);
-                        let on = listening_on(self.capture.as_ref(), addr);
+                        let on = listening_on(self.wb.capture.as_ref(), addr);
                         tf("Capturing on {}, as the system proxy", &[&on])
                     }
                     Some(addr) => {
                         dot(ui, GREEN);
-                        let on = listening_on(self.capture.as_ref(), addr);
+                        let on = listening_on(self.wb.capture.as_ref(), addr);
                         tf("Capturing on {}", &[&on])
                     }
                     None => t("Capture").into(),
@@ -3096,21 +2989,21 @@ impl App {
                     .on_hover_text(t("Capture what apps send through a local HTTP or SOCKS proxy"))
                     .clicked()
                 {
-                    (self.capture_shown, self.runner_shown, self.folder_shown) = (true, false, false);
+                    (self.wb.capture_shown, self.wb.runner_shown, self.wb.folder_shown) = (true, false, false);
                 }
                 ui.separator();
                 // Before the path, which pushed it out of sight. A message fades; an error
                 // stays, red, until dismissed or replaced.
-                if self.status_since.0 != self.status {
-                    self.status_since = (self.status.clone(), Instant::now());
+                if self.wb.status_since.0 != self.wb.status {
+                    self.wb.status_since = (self.wb.status.clone(), Instant::now());
                 }
-                let failed = !self.status.is_empty() && self.status == self.failed;
-                let left = STATUS_FADE.saturating_sub(self.status_since.1.elapsed());
+                let failed = !self.wb.status.is_empty() && self.wb.status == self.wb.failed;
+                let left = STATUS_FADE.saturating_sub(self.wb.status_since.1.elapsed());
                 if !failed && left.is_zero() {
-                    self.status.clear();
+                    self.wb.status.clear();
                 }
-                if !self.status.is_empty() && !failed {
-                    ui.label(&self.status);
+                if !self.wb.status.is_empty() && !failed {
+                    ui.label(&self.wb.status);
                     ui.ctx().request_repaint_after(left);
                     ui.separator();
                 }
@@ -3132,13 +3025,13 @@ impl App {
                             .on_hover_text(t("Dismiss"))
                             .clicked()
                         {
-                            self.status.clear();
+                            self.wb.status.clear();
                         }
-                        let text = RichText::new(&self.status).color(RED);
+                        let text = RichText::new(&self.wb.status).color(RED);
                         ui.add(egui::Label::new(text).truncate());
                         ui.separator();
                     }
-                    let root = self.ws.root.display().to_string();
+                    let root = self.wb.ws.root.display().to_string();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(root).weak()).truncate());
                     });
@@ -3179,7 +3072,7 @@ impl App {
         });
         let env_row = ui.horizontal(|ui| {
             self.env_combo(ui);
-            if let Some(name) = self.active_env.clone() {
+            if let Some(name) = self.wb.active_env.clone() {
                 let colour = square_button(ui, t("Environment colour"), None)
                     .on_hover_text(t("Colour this environment, e.g. prod in red"));
                 let fill = self.env_color().unwrap_or(Color32::GRAY);
@@ -3188,8 +3081,8 @@ impl App {
                     let mut pick = |ui: &mut egui::Ui, label: RichText, rgb: Option<[u8; 3]>| {
                         if ui.button(label).clicked() {
                             match rgb {
-                                Some(rgb) => self.env_colors.insert(name.clone(), rgb),
-                                None => self.env_colors.remove(&name),
+                                Some(rgb) => self.wb.env_colors.insert(name.clone(), rgb),
+                                None => self.wb.env_colors.remove(&name),
                             };
                             self.save_state();
                             ui.close();
@@ -3205,7 +3098,7 @@ impl App {
                     pick(ui, RichText::new(t("None")), None);
                 });
             }
-            if let Some(name) = self.active_env.clone()
+            if let Some(name) = self.wb.active_env.clone()
                 && icon_button(ui, icon::PENCIL, t("Edit"), None)
                     .on_hover_text(format!(
                         "{} ({})",
@@ -3216,12 +3109,12 @@ impl App {
             {
                 self.open_env_editor(Some(name), &[]);
             }
-            let on = self.quick_look;
+            let on = self.wb.quick_look;
             if icon_button(ui, icon::EYE, t("Quick look"), Some(on))
                 .on_hover_text(t("Quick look: every variable in scope"))
                 .clicked()
             {
-                self.quick_look = !on;
+                self.wb.quick_look = !on;
             }
         });
         // Rows lay out past a narrow panel's edge, so each is as wide as its buttons.
@@ -3230,23 +3123,23 @@ impl App {
         segmented(ui, |ui| {
             selectable_value(
                 ui,
-                &mut self.show_history,
+                &mut self.wb.show_history,
                 false,
                 RichText::new(t("Collections")).strong(),
             );
             selectable_value(
                 ui,
-                &mut self.show_history,
+                &mut self.wb.show_history,
                 true,
                 RichText::new(t("History")).strong(),
             );
         });
-        if self.show_history {
+        if self.wb.show_history {
             self.history_ui(ui);
             return;
         }
         let tools = ui.horizontal(|ui| {
-            let root = self.ws.collections();
+            let root = self.wb.ws.collections();
             let shortcut = shortcut_label(ui.ctx(), &NEW_REQUEST);
             if icon_button(ui, icon::FILE_PLUS, t("New request"), None)
                 .on_hover_text(tf("New request ({})", &[&shortcut]))
@@ -3262,7 +3155,7 @@ impl App {
                 ))
                 .clicked()
             {
-                self.dialog = Some(Dialog::name(NameKind::NewFolder(root.clone()), ""));
+                self.wb.dialog = Some(Dialog::name(NameKind::NewFolder(root.clone()), ""));
             }
             // Out in the open: in the ⋯ menu only, a first-time user never found it.
             let key = shortcut_label(ui.ctx(), &KEYED_ACTIONS[1].0);
@@ -3292,7 +3185,7 @@ impl App {
                     ))
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Paste {
+                    self.wb.dialog = Some(Dialog::Paste {
                         text: String::new(),
                         note: String::new(),
                     });
@@ -3307,15 +3200,15 @@ impl App {
             }
         });
         self.sidebar_min = self.sidebar_min.max(tools.response.rect.width());
-        if !self.tree.is_empty() {
+        if !self.wb.tree.is_empty() {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let clear = !self.tree_filter.is_empty()
+                    let clear = !self.wb.tree_filter.is_empty()
                         && icon_button(ui, icon::X, t("Clear"), None)
                             .on_hover_text(t("Clear"))
                             .clicked();
                     let filter = ui.add(
-                        egui::TextEdit::singleline(&mut self.tree_filter)
+                        egui::TextEdit::singleline(&mut self.wb.tree_filter)
                             // Not an auto id: the × appearing would change it and drop focus.
                             .id(egui::Id::new("tree-filter"))
                             .hint_text(t("Filter by name"))
@@ -3326,30 +3219,30 @@ impl App {
                         .on_hover_text(tf("{} jumps to any request or environment", &[&switch]));
                     // Escape leaves the box, and clears it like a search field.
                     if clear || (filter.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape))) {
-                        self.tree_filter.clear();
+                        self.wb.tree_filter.clear();
                     }
                 });
             });
         }
         let mut actions = Vec::new();
         let mut rows = Vec::new();
-        let open = self.open.as_ref().map(|o| o.path.clone());
-        let query = self.tree_filter.trim().to_lowercase();
+        let open = self.wb.open.as_ref().map(|o| o.path.clone());
+        let query = self.wb.tree_filter.trim().to_lowercase();
         let found;
         let nodes = if query.is_empty() {
-            &self.tree
+            &self.wb.tree
         } else {
-            found = filtered(&self.tree, &query);
+            found = filtered(&self.wb.tree, &query);
             &found
         };
-        let reveal = self.reveal.take();
+        let reveal = self.wb.reveal.take();
         let expand =
             |p: &Path| !query.is_empty() || reveal.as_ref().is_some_and(|r| r.starts_with(p));
         let (mut create, mut import) = (false, false);
         let tree = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                if self.tree.is_empty() {
+                if self.wb.tree.is_empty() {
                     ui.weak(t("No requests yet."));
                     create = ui
                         .add(icon_text(ui, icon::FILE_PLUS, t("New request")))
@@ -3358,20 +3251,26 @@ impl App {
                 } else if nodes.is_empty() {
                     ui.weak(t("Nothing matches."));
                 }
-                let collections = self.ws.collections();
+                let collections = self.wb.ws.collections();
                 let view = TreeView {
                     root: &collections,
                     open: open.as_deref(),
-                    folder: self.tree_folder.as_deref(),
-                    picked: &self.tree_picked,
-                    statuses: &self.statuses,
+                    folder: self.wb.tree_folder.as_deref(),
+                    picked: &self.wb.tree_picked,
+                    statuses: &self.wb.statuses,
                     expand: &expand,
                 };
                 tree_ui(ui, nodes, &view, &mut rows, &mut actions);
                 // The empty space under the tree takes a drop to the top level.
                 let size = egui::vec2(ui.available_width(), ui.available_height().max(24.0));
                 let rest = ui.allocate_response(size, egui::Sense::hover());
-                tree_drop(ui, &rows, rest.rect, &self.ws.collections(), &mut actions);
+                tree_drop(
+                    ui,
+                    &rows,
+                    rest.rect,
+                    &self.wb.ws.collections(),
+                    &mut actions,
+                );
             });
         if import {
             self.act(Action::ImportAny);
@@ -3385,7 +3284,7 @@ impl App {
                 .then_some(i.pointer.interact_pos())
         });
         if let Some(pos) = click.flatten() {
-            self.tree_focus = tree.inner_rect.contains(pos);
+            self.wb.tree_focus = tree.inner_rect.contains(pos);
         }
         // What is being dragged follows the pointer, on a backing of its own: bare text
         // ran over the rows' names.
@@ -3410,36 +3309,36 @@ impl App {
         for action in actions {
             match action {
                 TreeAction::Open(path, pin) => {
-                    self.tree_picked.clear();
+                    self.wb.tree_picked.clear();
                     self.activate(path, pin);
                 }
                 TreeAction::OpenNew(path) => {
                     // Its tab first, as reopen_tab does: activate would reuse a preview tab.
                     if self.tab_index(&path).is_none() {
-                        let shown = (self.open.as_ref()).and_then(|o| self.tab_index(&o.path));
-                        let at = shown.map_or(self.tabs.len(), |i| i + 1);
-                        self.tabs.insert(at, Tab::new(path.clone(), false));
+                        let shown = (self.wb.open.as_ref()).and_then(|o| self.tab_index(&o.path));
+                        let at = shown.map_or(self.wb.tabs.len(), |i| i + 1);
+                        self.wb.tabs.insert(at, Tab::new(path.clone(), false));
                     }
-                    self.tree_picked.clear();
+                    self.wb.tree_picked.clear();
                     self.activate(path, true);
                 }
-                TreeAction::Folder(path) => self.tree_folder = Some(path),
+                TreeAction::Folder(path) => self.wb.tree_folder = Some(path),
                 TreeAction::Pick(path) => {
                     // The open request was the one picked so far.
-                    if self.tree_picked.is_empty()
+                    if self.wb.tree_picked.is_empty()
                         && let Some(open) = open.clone().filter(|o| *o != path)
                     {
-                        self.tree_picked.push(open);
+                        self.wb.tree_picked.push(open);
                     }
-                    match self.tree_picked.iter().position(|p| *p == path) {
-                        Some(i) => drop(self.tree_picked.remove(i)),
-                        None => self.tree_picked.push(path),
+                    match self.wb.tree_picked.iter().position(|p| *p == path) {
+                        Some(i) => drop(self.wb.tree_picked.remove(i)),
+                        None => self.wb.tree_picked.push(path),
                     }
                 }
                 TreeAction::PickTo(path) => {
-                    let anchor = self.tree_picked.last().cloned().or(open.clone());
+                    let anchor = self.wb.tree_picked.last().cloned().or(open.clone());
                     let at = |p: &Path| rows.iter().position(|r| r.path == p);
-                    self.tree_picked = match anchor.as_deref().and_then(at).zip(at(&path)) {
+                    self.wb.tree_picked = match anchor.as_deref().and_then(at).zip(at(&path)) {
                         // Requests only: a folder in between would take all it holds along.
                         Some((a, b)) => (rows[a.min(b)..=a.max(b)].iter())
                             .filter(|r| r.folder.is_none())
@@ -3448,17 +3347,17 @@ impl App {
                         None => vec![path],
                     };
                     // Last stays the anchor for the next Shift+click.
-                    if let Some(anchor) = anchor.filter(|a| self.tree_picked.contains(a)) {
-                        self.tree_picked.retain(|p| *p != anchor);
-                        self.tree_picked.push(anchor);
+                    if let Some(anchor) = anchor.filter(|a| self.wb.tree_picked.contains(a)) {
+                        self.wb.tree_picked.retain(|p| *p != anchor);
+                        self.wb.tree_picked.push(anchor);
                     }
                 }
                 TreeAction::Drag(path) => {
-                    let held = match self.tree_picked.contains(&path) {
+                    let held = match self.wb.tree_picked.contains(&path) {
                         // In the tree's order, so they land in it.
                         true => outermost(
                             &(rows.iter())
-                                .filter(|r| self.tree_picked.contains(&r.path))
+                                .filter(|r| self.wb.tree_picked.contains(&r.path))
                                 .map(|r| r.path.clone())
                                 .collect::<Vec<_>>(),
                         ),
@@ -3466,14 +3365,14 @@ impl App {
                     };
                     egui::DragAndDrop::set_payload(ui.ctx(), held);
                 }
-                TreeAction::Dialog(d) => self.dialog = Some(d),
+                TreeAction::Dialog(d) => self.wb.dialog = Some(d),
                 TreeAction::Duplicate(path) => self.duplicate(&path),
                 TreeAction::Run(path) => self.open_runner(path),
                 TreeAction::FolderPage(dir) => self.open_folder_editor(dir),
                 TreeAction::FolderSettings(dir) => {
                     self.open_folder_editor(dir.clone());
                     // Ready to type into the blank row, like the environment editor.
-                    if let Some(ed) = self.folders.get_mut(self.folder_at)
+                    if let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at)
                         && ed.dir == dir
                     {
                         ed.tab = FolderTab::Vars;
@@ -3485,9 +3384,9 @@ impl App {
                 TreeAction::Export(dir, format) => self.export_dialog(&dir, format),
                 TreeAction::Mock(dir) => self.start_mock(dir, ui.ctx()),
                 TreeAction::Sort(dir, by, descending) => {
-                    let sorted = self.ws.load_folder(&dir).and_then(|mut f| {
+                    let sorted = self.wb.ws.load_folder(&dir).and_then(|mut f| {
                         (f.sort, f.descending) = (by, descending);
-                        self.ws.save_folder(&dir, &f)
+                        self.wb.ws.save_folder(&dir, &f)
                     });
                     match sorted {
                         Ok(()) => self.reload(),
@@ -3497,7 +3396,7 @@ impl App {
                 TreeAction::Move(paths, folder) => {
                     let moves = (paths.into_iter())
                         .map(|p| {
-                            let moved = self.ws.move_into(&p, &folder);
+                            let moved = self.wb.ws.move_into(&p, &folder);
                             (p, moved)
                         })
                         .collect();
@@ -3506,7 +3405,7 @@ impl App {
                 TreeAction::Place(paths, mut target, mut after) => {
                     let mut moves = Vec::new();
                     for p in paths {
-                        let moved = self.ws.place(&p, &target, after);
+                        let moved = self.wb.ws.place(&p, &target, after);
                         // Each goes after the one before, so they keep their order.
                         if let Ok(new) = &moved {
                             (target, after) = (new.clone(), true);
@@ -3523,10 +3422,10 @@ impl App {
     /// Copies what's saved, like Postman: unsaved edits stay in the original's tab. A
     /// duplicated request opens, ready to change.
     fn duplicate(&mut self, path: &Path) {
-        match self.ws.duplicate(path) {
+        match self.wb.ws.duplicate(path) {
             Ok(new) => {
                 self.reload();
-                self.status = tf("Duplicated as \"{}\"", &[&self.ws.display_name(&new)]);
+                self.wb.status = tf("Duplicated as \"{}\"", &[&self.wb.ws.display_name(&new)]);
                 if crate::store::is_request(&new) {
                     self.activate(new, true);
                 }
@@ -3538,11 +3437,11 @@ impl App {
     /// Closes the dialog when everything came over; else it stays to say what didn't.
     fn submit_import(&mut self, input: &str) {
         let result = self.import_text(input);
-        let Some(Dialog::Paste { text, note }) = &mut self.dialog else {
+        let Some(Dialog::Paste { text, note }) = &mut self.wb.dialog else {
             return;
         };
         match result {
-            Ok(warnings) if warnings.is_empty() => self.dialog = None,
+            Ok(warnings) if warnings.is_empty() => self.wb.dialog = None,
             Ok(warnings) => {
                 const SHOWN: usize = 12;
                 let mut lines: Vec<String> = warnings
@@ -3556,7 +3455,7 @@ impl App {
                 text.clear();
                 *note = tf(
                     "{}. Not carried over as it was:\n{}",
-                    &[&self.status, &lines.join("\n")],
+                    &[&self.wb.status, &lines.join("\n")],
                 );
             }
             Err(e) => *note = e,
@@ -3566,8 +3465,12 @@ impl App {
     /// For Postman's Import > Raw text.
     fn copy_as(&mut self, dir: &Path, format: Format, ctx: &egui::Context) {
         let (file, _) = format.file("API");
-        let vars = (&self.globals, &self.vars, self.active_env.as_deref());
-        self.status = match format.text(&self.ws, dir, Path::new(&file), vars) {
+        let vars = (
+            &self.wb.globals,
+            &self.wb.vars,
+            self.wb.active_env.as_deref(),
+        );
+        self.wb.status = match format.text(&self.wb.ws, dir, Path::new(&file), vars) {
             Ok((text, left)) => {
                 ctx.copy_text(text);
                 tf("Copied as {}{}", &[&format.name(), &left])
@@ -3582,13 +3485,13 @@ impl App {
         let input = input.trim();
         // One line that isn't JSON is a path; YAML is never a single line worth importing.
         let i = match input.starts_with('{') || input.contains('\n') {
-            true => crate::import::into_workspace(&self.ws, input)?,
+            true => crate::import::into_workspace(&self.wb.ws, input)?,
             false => {
                 let path = Path::new(input.trim_matches('"'));
-                crate::import::path_into_workspace(&self.ws, path)?
+                crate::import::path_into_workspace(&self.wb.ws, path)?
             }
         };
-        self.status = match (i.folders.as_slice(), i.environments.as_slice()) {
+        self.wb.status = match (i.folders.as_slice(), i.environments.as_slice()) {
             ([], []) => tf("Imported {} globals", &[&i.globals]),
             ([], [env]) => tf("Imported environment \"{}\"", &[env]),
             ([], envs) => tf("Imported {} environments", &[&envs.len()]),
@@ -3604,14 +3507,14 @@ impl App {
             }
         };
         if i.globals > 0 && !(i.folders.is_empty() && i.environments.is_empty()) {
-            self.status += &tf(" and {} globals", &[&i.globals]);
+            self.wb.status += &tf(" and {} globals", &[&i.globals]);
         }
         self.reload();
         Ok(i.warnings)
     }
 
     fn export_dialog(&mut self, dir: &Path, format: Format) {
-        let name = match dir == self.ws.collections() {
+        let name = match dir == self.wb.ws.collections() {
             true => "API".to_owned(),
             false => {
                 crate::store::unescape_name(&dir.file_name().unwrap_or_default().to_string_lossy())
@@ -3625,14 +3528,18 @@ impl App {
 
     fn export(&mut self, dir: &Path, format: Format, to: &Path) {
         let shown = to.display();
-        let vars = (&self.globals, &self.vars, self.active_env.as_deref());
+        let vars = (
+            &self.wb.globals,
+            &self.wb.vars,
+            self.wb.active_env.as_deref(),
+        );
         let written = format
-            .text(&self.ws, dir, to, vars)
+            .text(&self.wb.ws, dir, to, vars)
             .and_then(|(text, left)| {
                 std::fs::write(to, text).map_err(|e| format!("{shown}: {e}"))?;
                 Ok(left)
             });
-        self.status = match written {
+        self.wb.status = match written {
             Ok(left) => tf("Saved {}{}", &[&shown, &left]),
             Err(e) => e,
         };
@@ -3642,10 +3549,10 @@ impl App {
     /// holds across restarts. On 127.0.0.1 only unless other devices are let in: what
     /// reaches it goes out with this machine's network settings.
     fn start_capture(&mut self, ctx: &egui::Context) {
-        let view = (self.capture).get_or_insert_with(|| capture_view(ctx, &self.ws));
+        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ctx, &self.wb.ws));
         let (open, wanted) = (view.open, view.port);
         let host = if open { "0.0.0.0" } else { "127.0.0.1" };
-        let bound = self.rt.block_on(async {
+        let bound = self.wb.rt.block_on(async {
             match tokio::net::TcpListener::bind((host, wanted)).await {
                 Ok(l) => Ok(l),
                 Err(_) => tokio::net::TcpListener::bind((host, 0)).await,
@@ -3657,22 +3564,22 @@ impl App {
         };
         if port != wanted {
             // An app set to the port it asked for would miss everything: told, not quiet.
-            self.status = tf(
+            self.wb.status = tf(
                 "Port {} is taken: capturing on {} instead",
                 &[&wanted, &port],
             );
         }
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let view = (self.capture).get_or_insert_with(|| capture_view(ctx, &self.ws));
+        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ctx, &self.wb.ws));
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let (flows, controls) = (view.flows.clone(), view.controls.clone());
         let failed = t("Capture: {}");
-        let task = self.rt.spawn(async move {
+        let task = self.wb.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
             match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
@@ -3697,12 +3604,12 @@ impl App {
 
     /// Where the capture proxy listens, if it still does.
     fn capturing(&mut self) -> Option<std::net::SocketAddr> {
-        let view = self.capture.as_mut()?;
+        let view = self.wb.capture.as_mut()?;
         if view.server.as_ref().is_some_and(|s| s.abort.is_finished()) {
             view.server = None;
             self.restore_system_proxy();
         }
-        self.capture.as_ref()?.server.as_ref().map(|s| s.addr)
+        self.wb.capture.as_ref()?.server.as_ref().map(|s| s.addr)
     }
 
     /// The system's proxy at the capture, what it was kept in the workspace first: killed
@@ -3710,9 +3617,9 @@ impl App {
     fn point_system_proxy(&mut self, addr: std::net::SocketAddr) -> Result<(), String> {
         // The capture's clients, which it may still be building, read the system's proxy
         // before it points here: after, they would forward into the capture itself.
-        let (cell, net) = (self.client.clone(), self.network.clone());
-        let built = self.rt.block_on(async {
-            let build = || net::build_client_with_jar(net, self.cookies.clone());
+        let (cell, net) = (self.wb.client.clone(), self.wb.network.clone());
+        let built = self.wb.rt.block_on(async {
+            let build = || net::build_client_with_jar(net, self.wb.cookies.clone());
             cell.get_or_init(build)
                 .await
                 .as_ref()
@@ -3723,9 +3630,9 @@ impl App {
         let saved = crate::sysproxy::current()?;
         let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
         log::info!("system proxy: was {json}, now {addr}");
-        self.ws.save_system_proxy(&json)?;
+        self.wb.ws.save_system_proxy(&json)?;
         crate::sysproxy::point(&saved, addr).inspect_err(|_| {
-            let _ = self.ws.save_system_proxy("");
+            let _ = self.wb.ws.save_system_proxy("");
         })?;
         self.follow_system_proxy();
         Ok(())
@@ -3735,26 +3642,26 @@ impl App {
     /// through the capture while it's the system's proxy. The capture keeps forwarding
     /// with the clients it started with, so it doesn't go into itself.
     fn follow_system_proxy(&mut self) {
-        if self.network.proxy == net::ProxyMode::System {
-            self.client = SharedClient::default();
+        if self.wb.network.proxy == net::ProxyMode::System {
+            self.wb.client = crate::workbench::SharedClient::default();
         }
     }
 
     /// The system's proxy as it was before the capture pointed it at itself, if it did.
     fn restore_system_proxy(&mut self) {
-        if let Some(view) = &mut self.capture {
+        if let Some(view) = &mut self.wb.capture {
             view.system = false;
         }
-        let kept = self.ws.load_system_proxy();
+        let kept = self.wb.ws.load_system_proxy();
         let Ok(saved) = serde_json::from_str::<crate::sysproxy::Saved>(&kept) else {
             return;
         };
         match crate::sysproxy::restore(&saved) {
             Ok(()) => {
                 log::info!("system proxy: back to {kept}");
-                let _ = self.ws.save_system_proxy("");
+                let _ = self.wb.ws.save_system_proxy("");
                 self.follow_system_proxy();
-                self.status = t("The system proxy is back as it was").into();
+                self.wb.status = t("The system proxy is back as it was").into();
             }
             // Kept in the workspace: the next start tries again.
             Err(e) => self.fail(tf("The system proxy couldn't be put back: {}", &[&e])),
@@ -3764,7 +3671,7 @@ impl App {
     /// Decrypting's CA: made the first time, then kept in the workspace, its key sealed as
     /// secrets are, so an app that trusts it once goes on doing so.
     fn capture_ca(&self) -> Result<Arc<crate::capture::Ca>, String> {
-        let kept = serde_json::from_str::<(String, String)>(&self.ws.load_capture_ca());
+        let kept = serde_json::from_str::<(String, String)>(&self.wb.ws.load_capture_ca());
         match kept {
             Ok((cert, sealed)) => {
                 crate::capture::Ca::load(&cert, &crate::vault::open(&sealed)?).map(Arc::new)
@@ -3779,13 +3686,13 @@ impl App {
         let (cert, key) = crate::capture::Ca::generate()?;
         let sealed = crate::vault::seal(&key)?;
         let json = serde_json::to_string(&(&cert, sealed)).map_err(|e| e.to_string())?;
-        self.ws.save_capture_ca(&json)?;
+        self.wb.ws.save_capture_ca(&json)?;
         crate::capture::Ca::load(&cert, &key).map(Arc::new)
     }
 
     fn capture_ui(&mut self, ui: &mut egui::Ui) {
         let listening = self.capturing();
-        let view = (self.capture).get_or_insert_with(|| capture_view(ui.ctx(), &self.ws));
+        let view = (self.wb.capture).get_or_insert_with(|| capture_view(ui.ctx(), &self.wb.ws));
         let decrypting = view.controls.decrypt.lock().unwrap().is_some();
         let (pointing, open) = (view.system, view.open);
         let (mut let_in, mut port_set) = (None, None);
@@ -3868,7 +3775,7 @@ impl App {
                 ))
                 .clicked();
         });
-        let port = self.capture.as_ref().map_or(9090, |v| v.port);
+        let port = self.wb.capture.as_ref().map_or(9090, |v| v.port);
         let addr = listening.map_or(format!("127.0.0.1:{port}"), |a| a.to_string());
         let hint = match decrypting {
             false => t(
@@ -3880,7 +3787,11 @@ impl App {
         };
         ui.weak(fill(hint, &[&addr]));
         if let (true, Some(addr)) = (open, listening) {
-            let lan = self.capture.as_ref().and_then(|v| v.server.as_ref()?.lan);
+            let lan = self
+                .wb
+                .capture
+                .as_ref()
+                .and_then(|v| v.server.as_ref()?.lan);
             let lan = lan.map_or(t("this machine's address").to_owned(), |ip| ip.to_string());
             let port = addr.port();
             ui.weak(tf(
@@ -3888,7 +3799,7 @@ impl App {
                 &[&lan, &port, &port],
             ));
         }
-        if decrypting && let Some(view) = &mut self.capture {
+        if decrypting && let Some(view) = &mut self.wb.capture {
             let lan = (view.server.as_ref()).and_then(|s| s.lan);
             let lan = lan.map_or(t("this machine's address").to_owned(), |ip| ip.to_string());
             let port = listening.map_or(view.port, |a| a.port());
@@ -3912,25 +3823,25 @@ impl App {
                 })
                 .body_returned;
             match shown {
-                Some((_, true)) => self.dialog = Some(Dialog::Confirm(Doomed::Ca)),
-                Some((true, _)) => self.status = t("Copied the command").into(),
+                Some((_, true)) => self.wb.dialog = Some(Dialog::Confirm(Doomed::Ca)),
+                Some((true, _)) => self.wb.status = t("Copied the command").into(),
                 _ => {}
             }
         }
         if let Some(on) = let_in
-            && let Some(view) = &mut self.capture
+            && let Some(view) = &mut self.wb.capture
         {
             view.open = on;
-            if let Err(e) = self.ws.save_capture_open(on) {
+            if let Err(e) = self.wb.ws.save_capture_open(on) {
                 self.fail(e);
             }
         }
         if let Some(port) = port_set
-            && let Err(e) = self.ws.save_capture_port(port)
+            && let Err(e) = self.wb.ws.save_capture_port(port)
         {
             self.fail(e);
         }
-        if let Some(view) = &self.capture {
+        if let Some(view) = &self.wb.capture {
             let mut rules = view.controls.rules.lock().unwrap();
             let on = rules.iter().filter(|r| r.on).count();
             let edited = egui::CollapsingHeader::new(tf("Rules ({} on)", &[&on]))
@@ -3941,12 +3852,12 @@ impl App {
             let json = edited.then(|| serde_json::to_string(&*rules).unwrap_or_default());
             drop(rules);
             if let Some(json) = json
-                && let Err(e) = self.ws.save_capture_rules(&json)
+                && let Err(e) = self.wb.ws.save_capture_rules(&json)
             {
                 self.fail(e);
             }
         }
-        if let Some(view) = &self.capture {
+        if let Some(view) = &self.wb.capture {
             let mut paused = view.controls.paused.lock().unwrap();
             let waiting = paused.len().saturating_sub(1);
             let (mut go, mut abort) = (false, false);
@@ -3997,7 +3908,7 @@ impl App {
             conns_shown,
             conns,
             ..
-        }) = &mut self.capture
+        }) = &mut self.wb.capture
         {
             ui.horizontal(|ui| {
                 selectable_value(ui, conns_shown, false, t("Flows"));
@@ -4053,7 +3964,7 @@ impl App {
             _ => None,
         };
         // Ticked, `ca` is the CA; unticked, None.
-        if let (Some(_), Some(view)) = (decrypt, &self.capture) {
+        if let (Some(_), Some(view)) = (decrypt, &self.wb.capture) {
             *view.controls.decrypt.lock().unwrap() = ca.clone();
         }
         if export_ca
@@ -4064,8 +3975,8 @@ impl App {
         {
             match std::fs::write(&to, ca.pem()) {
                 Ok(()) => {
-                    self.status = tf("Saved {}", &[&to]);
-                    if let Some(view) = &mut self.capture {
+                    self.wb.status = tf("Saved {}", &[&to]);
+                    if let Some(view) = &mut self.wb.capture {
                         view.ca_file = Some(to);
                     }
                 }
@@ -4075,10 +3986,10 @@ impl App {
         match (system, listening) {
             (Some(true), Some(addr)) => match self.point_system_proxy(addr) {
                 Ok(()) => {
-                    if let Some(view) = &mut self.capture {
+                    if let Some(view) = &mut self.wb.capture {
                         view.system = true;
                     }
-                    self.status = tf("The system proxy points at {}", &[&addr]);
+                    self.wb.status = tf("The system proxy points at {}", &[&addr]);
                 }
                 Err(e) => self.fail(tf("Setting the system proxy: {}", &[&e])),
             },
@@ -4086,12 +3997,12 @@ impl App {
             _ => {}
         }
         if stop {
-            if let Some(view) = &mut self.capture {
+            if let Some(view) = &mut self.wb.capture {
                 view.server = None;
                 // Their exchanges went with the server.
                 view.controls.paused.lock().unwrap().clear();
             }
-            self.status = t("Capture stopped").into();
+            self.wb.status = t("Capture stopped").into();
             // After: a failure to put it back is the message that stays.
             self.restore_system_proxy();
         }
@@ -4100,16 +4011,16 @@ impl App {
         }
         if let Some((name, request)) = open_as {
             let kind = NameKind::Captured {
-                folder: self.ws.collections(),
+                folder: self.wb.ws.collections(),
                 request: Box::new(request),
             };
-            self.dialog = Some(Dialog::name(kind, name));
+            self.wb.dialog = Some(Dialog::name(kind, name));
         }
     }
 
     /// Every flow kept, as HAR.
     fn export_capture(&mut self, to: &Path) {
-        let Some(view) = &self.capture else {
+        let Some(view) = &self.wb.capture else {
             return;
         };
         let har = view
@@ -4117,20 +4028,21 @@ impl App {
             .with(|list| crate::capture::har(&list.iter().collect::<Vec<_>>()));
         let text = serde_json::to_string_pretty(&har).unwrap_or_default();
         match std::fs::write(to, text) {
-            Ok(()) => self.status = tf("Saved {}", &[&to.display()]),
+            Ok(()) => self.wb.status = tf("Saved {}", &[&to.display()]),
             Err(e) => self.fail(format!("{}: {e}", to.display())),
         }
     }
 
     /// Port 3000 when free, so a frontend can keep one base URL across restarts.
     fn start_mock(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        let requests = self.ws.load_requests_in(&dir, None).unwrap_or_default();
+        let requests = self.wb.ws.load_requests_in(&dir, None).unwrap_or_default();
         if !requests.iter().any(|(_, r)| !r.examples.is_empty()) {
-            self.status = t("Nothing to mock yet: send a request, then \"Save as example\"").into();
+            self.wb.status =
+                t("Nothing to mock yet: send a request, then \"Save as example\"").into();
             return;
         }
-        self.mock = None;
-        let bound = self.rt.block_on(async {
+        self.wb.mock = None;
+        let bound = self.wb.rt.block_on(async {
             match tokio::net::TcpListener::bind("127.0.0.1:3000").await {
                 Ok(l) => Ok(l),
                 Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await,
@@ -4141,23 +4053,24 @@ impl App {
             Err(e) => return self.fail(tf("Mock server: {}", &[&e])),
         };
         let (addr, listener) = listener;
-        let folder = if dir == self.ws.collections() {
+        let folder = if dir == self.wb.ws.collections() {
             t("all collections").to_owned()
         } else {
-            store::folder_name(&self.ws.collections(), &dir)
+            store::folder_name(&self.wb.ws.collections(), &dir)
         };
-        let (tx, ctx, logged) = (self.tx.clone(), ctx.clone(), t("Mock: {}"));
+        let (tx, ctx, logged) = (self.wb.tx.clone(), ctx.clone(), t("Mock: {}"));
         let log = move |line: String| {
             let _ = tx.send(Msg::Status(fill(logged, &[&line])));
             // A load test against the mock is thousands of lines a second.
             ctx.request_repaint_after(BATCHED);
         };
         let task = self
+            .wb
             .rt
-            .spawn(crate::mock::serve(self.ws.clone(), dir, listener, log));
+            .spawn(crate::mock::serve(self.wb.ws.clone(), dir, listener, log));
         let url = format!("http://{addr}");
-        self.status = tf("Mock server for {} at {}", &[&folder, &url]);
-        self.mock = Some(MockServer {
+        self.wb.status = tf("Mock server for {} at {}", &[&folder, &url]);
+        self.wb.mock = Some(MockServer {
             url,
             folder,
             abort: task.abort_handle(),
@@ -4166,7 +4079,7 @@ impl App {
 
     fn history_ui(&mut self, ui: &mut egui::Ui) {
         let mut restore = None;
-        if !self.history.is_empty() {
+        if !self.wb.history.is_empty() {
             ui.horizontal(|ui| {
                 ui.weak(t("Click to load what was sent."));
                 // Up to 200 requests with no undo: asked first. A second click on a button
@@ -4175,24 +4088,24 @@ impl App {
                     .on_hover_text(t("Clear history"))
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Confirm(Doomed::History));
+                    self.wb.dialog = Some(Dialog::Confirm(Doomed::History));
                 }
             });
             ui.add(
-                egui::TextEdit::singleline(&mut self.history_filter)
+                egui::TextEdit::singleline(&mut self.wb.history_filter)
                     .hint_text(t("Filter by name or URL"))
                     .desired_width(f32::INFINITY),
             );
         }
-        let query = self.history_filter.trim().to_lowercase();
+        let query = self.wb.history_filter.trim().to_lowercase();
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                if self.history.is_empty() {
+                if self.wb.history.is_empty() {
                     ui.weak(t("Requests you send show up here."));
                 }
                 let mut shown = 0;
-                for (i, e) in self.history.iter().enumerate().rev() {
+                for (i, e) in self.wb.history.iter().enumerate().rev() {
                     let name = e.display();
                     let hit = |s: &str| s.to_lowercase().contains(&query);
                     if !query.is_empty() && !hit(&name) && !hit(&e.request.url) {
@@ -4234,14 +4147,14 @@ impl App {
                         restore = Some(i);
                     }
                 }
-                if shown == 0 && !self.history.is_empty() {
+                if shown == 0 && !self.wb.history.is_empty() {
                     ui.weak(t("Nothing matches."));
                 }
             });
         if let Some(i) = restore {
-            let e = &self.history[i];
-            match self.ws.request_path(&e.path) {
-                Ok(path) if self.ws.exists(&path) => {
+            let e = &self.wb.history[i];
+            match self.wb.ws.request_path(&e.path) {
+                Ok(path) if self.wb.ws.exists(&path) => {
                     let mut draft = Box::new(e.request.clone());
                     // Renamed since, it isn't an edit to bring back.
                     draft.name = self.name_of(&path);
@@ -4249,7 +4162,7 @@ impl App {
                 }
                 _ => {
                     let name = e.display();
-                    self.status = tf("\"{}\" no longer exists", &[&name]);
+                    self.wb.status = tf("\"{}\" no longer exists", &[&name]);
                 }
             }
         }
@@ -4264,13 +4177,19 @@ impl App {
             Reopen,
         }
         // No request tab is lit while the runner's, the capture's or a folder's chip is.
-        let runner = self.runner.as_ref().filter(|_| self.runner_shown).is_some();
-        let folder = self.folder_shown && self.folder_editor().is_some();
+        let runner = self
+            .wb
+            .runner
+            .as_ref()
+            .filter(|_| self.wb.runner_shown)
+            .is_some();
+        let folder = self.wb.folder_shown && self.folder_editor().is_some();
         let active = self
+            .wb
             .open
             .as_ref()
             .map(|o| o.path.clone())
-            .filter(|_| !runner && !self.capture_shown && !folder);
+            .filter(|_| !runner && !self.wb.capture_shown && !folder);
         let (mut show, mut close, mut menu) = (None, None, None);
         let (mut show_runner, mut close_runner) = (false, false);
         let (mut show_capture, mut close_capture) = (false, false);
@@ -4291,12 +4210,14 @@ impl App {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (i, ed) in self.folders.iter().enumerate() {
+                        for (i, ed) in self.wb.folders.iter().enumerate() {
                             let unsaved = (ed.folder != ed.saved).then_some(ORANGE);
-                            let lit =
-                                folder && i == self.folder_at && !runner && !self.capture_shown;
+                            let lit = folder
+                                && i == self.wb.folder_at
+                                && !runner
+                                && !self.wb.capture_shown;
                             // As its page's heading, as the runner's chip is "Run: …".
-                            let name = match ed.dir.parent() == Some(&self.ws.collections()) {
+                            let name = match ed.dir.parent() == Some(&self.wb.ws.collections()) {
                                 true => tf("Collection: {}", &[&ed.name]),
                                 false => tf("Folder: {}", &[&ed.name]),
                             };
@@ -4310,18 +4231,18 @@ impl App {
                             }
                             ui.separator();
                         }
-                        if self.capture_shown || self.capture.is_some() {
-                            if self.capture.as_ref().is_some_and(|c| c.server.is_some()) {
+                        if self.wb.capture_shown || self.wb.capture.is_some() {
+                            if self.wb.capture.as_ref().is_some_and(|c| c.server.is_some()) {
                                 dot(ui, GREEN);
                             }
                             show_capture =
-                                tab_label(ui, self.capture_shown, t("Capture"), None).clicked();
+                                tab_label(ui, self.wb.capture_shown, t("Capture"), None).clicked();
                             close_capture = tab_close(ui, t("Close the capture"))
                                 .on_hover_text(t("Stops capturing and drops what it captured"))
                                 .clicked();
                             ui.separator();
                         }
-                        if let Some(view) = &self.runner {
+                        if let Some(view) = &self.wb.runner {
                             if view.run.as_ref().is_some_and(RunState::running) {
                                 ui.spinner();
                             }
@@ -4332,10 +4253,10 @@ impl App {
                                 .clicked();
                             ui.separator();
                         }
-                        for (i, tab) in self.tabs.iter().enumerate() {
+                        for (i, tab) in self.wb.tabs.iter().enumerate() {
                             let is_active = active.as_ref() == Some(&tab.path);
                             let open = match &tab.parked {
-                                _ if is_active => self.open.as_ref(),
+                                _ if is_active => self.wb.open.as_ref(),
                                 Some(p) => Some(&p.open),
                                 None => None,
                             };
@@ -4353,7 +4274,7 @@ impl App {
                             }
                             let unsaved = open.is_some_and(Open::dirty).then_some(ORANGE);
                             let label = tab_label(ui, is_active, text, unsaved)
-                                .on_hover_text(self.ws.display_name(&tab.path));
+                                .on_hover_text(self.wb.ws.display_name(&tab.path));
                             if label.clicked() {
                                 show = Some(tab.path.clone());
                             }
@@ -4385,7 +4306,7 @@ impl App {
                                 ui.separator();
                                 let item = menu_item(ui, Some(icon::UNDO), t("Reopen closed tab"))
                                     .shortcut_text(shortcut(&REOPEN_TAB));
-                                if ui.add_enabled(!self.closed.is_empty(), item).clicked() {
+                                if ui.add_enabled(!self.wb.closed.is_empty(), item).clicked() {
                                     menu = Some((i, Menu::Reopen));
                                 }
                             });
@@ -4422,10 +4343,10 @@ impl App {
             let button = icon_button(ui, icon::CHEVRON_DOWN, t("Open tabs"), None)
                 .on_hover_text(t("Open tabs"));
             egui::Popup::menu(&button).show(|ui| {
-                for tab in &self.tabs {
+                for tab in &self.wb.tabs {
                     let is_active = active.as_ref() == Some(&tab.path);
                     let open = match &tab.parked {
-                        _ if is_active => self.open.as_ref(),
+                        _ if is_active => self.wb.open.as_ref(),
                         Some(p) => Some(&p.open),
                         None => None,
                     };
@@ -4451,9 +4372,9 @@ impl App {
             show = Some(path);
         }
         if let Some((i, action)) = menu {
-            let paths = self.tabs.iter().map(|t| t.path.clone());
+            let paths = self.wb.tabs.iter().map(|t| t.path.clone());
             let paths: Vec<PathBuf> = match action {
-                Menu::Duplicate => return self.duplicate(&self.tabs[i].path.clone()),
+                Menu::Duplicate => return self.duplicate(&self.wb.tabs[i].path.clone()),
                 Menu::Reopen => return self.reopen_tab(),
                 Menu::Others => paths
                     .enumerate()
@@ -4469,31 +4390,43 @@ impl App {
         } else if let Some(path) = show {
             self.activate(path, false);
         } else if show_runner {
-            (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
+            (
+                self.wb.runner_shown,
+                self.wb.capture_shown,
+                self.wb.folder_shown,
+            ) = (true, false, false);
         } else if close_runner {
             self.close_runner();
         } else if show_capture {
-            (self.capture_shown, self.runner_shown, self.folder_shown) = (true, false, false);
+            (
+                self.wb.capture_shown,
+                self.wb.runner_shown,
+                self.wb.folder_shown,
+            ) = (true, false, false);
         } else if let Some(i) = show_folder {
             // The tree follows, as it does to a request tab clicked: F2 renames this one.
-            self.tree_folder = Some(self.folders[i].dir.clone());
-            self.folder_at = i;
-            (self.folder_shown, self.runner_shown, self.capture_shown) = (true, false, false);
+            self.wb.tree_folder = Some(self.wb.folders[i].dir.clone());
+            self.wb.folder_at = i;
+            (
+                self.wb.folder_shown,
+                self.wb.runner_shown,
+                self.wb.capture_shown,
+            ) = (true, false, false);
         } else if let Some(i) = close_folder {
             self.close_folder_page(i);
         } else if close_capture {
             self.restore_system_proxy();
-            (self.capture, self.capture_shown) = (None, false);
+            (self.wb.capture, self.wb.capture_shown) = (None, false);
         }
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui) {
-        let capture = self.capture_shown || self.capture.is_some();
-        let folder = !self.folders.is_empty();
+        let capture = self.wb.capture_shown || self.wb.capture.is_some();
+        let folder = !self.wb.folders.is_empty();
         // As the title bar the row is always there: it's what the window is moved by.
         let title_bar = self.title_bar(ui.ctx());
-        if !self.tabs.is_empty()
-            || self.runner.is_some()
+        if !self.wb.tabs.is_empty()
+            || self.wb.runner.is_some()
             || capture
             || folder
             || !self.sidebar_shown()
@@ -4539,20 +4472,20 @@ impl App {
                 });
             });
         }
-        if self.capture_shown {
+        if self.wb.capture_shown {
             self.capture_ui(ui);
             return;
         }
-        if self.runner.is_some() && self.runner_shown {
+        if self.wb.runner.is_some() && self.wb.runner_shown {
             self.runner_ui(ui);
             return;
         }
-        if self.folder_shown && self.folder_editor().is_some() {
+        if self.wb.folder_shown && self.folder_editor().is_some() {
             self.folder_page(ui);
             return;
         }
         let all_vars = self.all_vars();
-        let Some(open) = &mut self.open else {
+        let Some(open) = &mut self.wb.open else {
             ui.centered_and_justified(|ui| {
                 let key = shortcut_label(ui.ctx(), &NEW_REQUEST);
                 ui.weak(tf(
@@ -4566,18 +4499,18 @@ impl App {
         let (mut toggle_load, mut start_load) = (false, false);
         let (mut download, mut save_as) = (false, false);
         let (mut start_repeat, mut stop_repeat) = (false, false);
-        let repeating = (self.repeat.as_ref())
+        let repeating = (self.wb.repeat.as_ref())
             .filter(|r| r.path == open.path)
             .map(|r| r.every.as_secs());
         let mut define: Option<Vec<String>> = None;
         let mut fetch_schema = false;
         let mut change_defaults = false;
-        let explorer_flags = (self.explorer.replace, self.explorer.blank);
+        let explorer_flags = (self.wb.explorer.replace, self.wb.explorer.blank);
         let mut reflect = false;
         let mut example = None;
-        let pending = self.pending.iter().find(|p| p.path == open.path);
+        let pending = self.wb.pending.iter().find(|p| p.path == open.path);
         // The folders above the request, outermost first, for the breadcrumb.
-        let root = self.ws.collections();
+        let root = self.wb.ws.collections();
         let crumbs: Vec<(String, PathBuf)> = (open.path.ancestors().skip(1))
             .take_while(|d| d.starts_with(&root) && *d != root)
             .map(|d| (leaf_name(d), d.to_path_buf()))
@@ -4598,13 +4531,13 @@ impl App {
             crate::grpc::source(&open.draft.proto, &url, imports)
         });
         if let Some(source) = &grpc_source
-            && (self.grpc_methods.as_ref()).is_none_or(|(p, _)| p != source)
+            && (self.wb.grpc_methods.as_ref()).is_none_or(|(p, _)| p != source)
         {
             let methods = crate::grpc::methods(source);
-            self.grpc_methods = Some((source.clone(), methods));
+            self.wb.grpc_methods = Some((source.clone(), methods));
         }
-        let streaming = streams(&open.draft, &self.grpc_methods);
-        let session = self.stream.as_mut().filter(|s| s.path == open.path);
+        let streaming = streams(&open.draft, &self.wb.grpc_methods);
+        let session = self.wb.stream.as_mut().filter(|s| s.path == open.path);
         let live = session.as_ref().is_some_and(|s| s.live);
         let half_close = session
             .as_ref()
@@ -4614,10 +4547,10 @@ impl App {
         let mut lang_changed = false;
         let mut save_file = false;
         let mut open_external = false;
-        let wrap_before = self.wrap_response;
-        let filters_before = self.recent_filters.first().cloned();
+        let wrap_before = self.wb.wrap_response;
+        let filters_before = self.wb.recent_filters.first().cloned();
         let mut raw_changed = false;
-        if self.code {
+        if self.wb.code {
             let panel = egui::Panel::right("code")
                 .resizable(true)
                 .default_size(380.0)
@@ -4625,7 +4558,7 @@ impl App {
             held(ui, "code", panel, |ui| {
                 let (wire, _) = open.draft.resolved(&all_vars);
                 // code_lang is the last pick; each kind of request shows its nearest.
-                let target = crate::codegen::pick(&wire.method, &self.code_lang);
+                let target = crate::codegen::pick(&wire.method, &self.wb.code_lang);
                 let targets = crate::codegen::targets(&wire.method);
                 let code = crate::codegen::generate(target, wire);
                 ui.add_space(4.0);
@@ -4633,8 +4566,8 @@ impl App {
                     combo("code_lang").selected_text(target).show_ui(ui, |ui| {
                         for name in targets {
                             if selectable_label(ui, name == target, name).clicked() {
-                                lang_changed |= self.code_lang != name;
-                                self.code_lang = name.to_owned();
+                                lang_changed |= self.wb.code_lang != name;
+                                self.wb.code_lang = name.to_owned();
                             }
                         }
                     });
@@ -4643,13 +4576,13 @@ impl App {
                             .on_hover_text(t("Close"))
                             .clicked()
                         {
-                            self.code = false;
+                            self.wb.code = false;
                         }
                         if let Ok(code) = &code
                             && ui.add(primary(t("Copy"))).clicked()
                         {
                             ui.ctx().copy_text(code.clone());
-                            self.status = tf("Copied {} snippet", &[&target]);
+                            self.wb.status = tf("Copied {} snippet", &[&target]);
                         }
                     });
                 });
@@ -4686,16 +4619,16 @@ impl App {
         // Too narrow for two columns of URL bar and JSON: stacked whatever the toggle says,
         // like yaak and insomnia; widening the window puts it back.
         self.narrow = ui.available_width() < NARROW;
-        let beside = self.side_by_side && !self.narrow;
+        let beside = self.wb.side_by_side && !self.narrow;
         // Folded where it was: a bar a button tall under the request, a strip a button wide
         // at its right; the request gets the rest, the central panel's margins around it.
         let folded = button_height(ui) + 2.0 * 8.0 + 1.0;
         // Separate ids, so each layout keeps its own dragged size.
-        let (id, panel) = if self.hide_response && beside {
+        let (id, panel) = if self.wb.hide_response && beside {
             let rest = (ui.available_width() - folded).max(0.0);
             let id = "request-full-side";
             (id, egui::Panel::left(id).exact_size(rest).resizable(false))
-        } else if self.hide_response {
+        } else if self.wb.hide_response {
             let rest = (ui.available_height() - folded).max(0.0);
             let id = "request-full";
             (id, egui::Panel::top(id).exact_size(rest).resizable(false))
@@ -4713,7 +4646,7 @@ impl App {
             // taller window there was none.
             // With a size of its own for a stream one writes to: held to that least in a
             // short window, the request stayed as small under every tab opened after it.
-            let (id, least) = match streaming && composes(&open.draft, &self.grpc_methods) {
+            let (id, least) = match streaming && composes(&open.draft, &self.wb.grpc_methods) {
                 true => ("request-composing", STREAM_LEAST),
                 false => ("request", RESPONSE_LEAST),
             };
@@ -4747,26 +4680,26 @@ impl App {
                         .on_hover_text(shortcut_label(ui.ctx(), &SAVE))
                         .clicked();
                     if !streaming {
-                        let on = self.load.is_some();
+                        let on = self.wb.load.is_some();
                         toggle_load = icon_button(ui, icon::GAUGE, t("Load test"), Some(on))
                             .on_hover_text(t("Load test: many virtual users sending this request"))
                             .clicked();
                     }
-                    let on = self.cookie_manager;
+                    let on = self.wb.cookie_manager;
                     if icon_button(ui, icon::COOKIE, t("Cookies"), Some(on))
                         .on_hover_text(t("Cookies the server set, sent back automatically"))
                         .clicked()
                     {
-                        self.cookie_manager = !on;
+                        self.wb.cookie_manager = !on;
                     }
-                    let on = self.code;
+                    let on = self.wb.code;
                     let hint = t("This request as curl, Python, Go, … to copy");
                     let key = shortcut_label(ui.ctx(), &CODE);
                     if icon_button(ui, icon::CODE, t("Code"), Some(on))
                         .on_hover_text(format!("{hint} ({key})"))
                         .clicked()
                     {
-                        self.code = !on;
+                        self.wb.code = !on;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         // Sideways only: the row is a button tall, and a name in a taller
@@ -4815,7 +4748,7 @@ impl App {
                         false => Body::None,
                     };
                     if gql {
-                        self.req_tab = ReqTab::Body;
+                        self.wb.req_tab = ReqTab::Body;
                     }
                 }
                 let button = [80.0, 22.0];
@@ -4866,11 +4799,11 @@ impl App {
                             (d.method, d.url, d.params) = (r.method, r.url, r.params);
                             (d.headers, d.body, d.auth) = (r.headers, r.body, r.auth);
                             d.settings = r.settings;
-                            self.status = t("Imported curl command").into();
+                            self.wb.status = t("Imported curl command").into();
                         }
                         Err(e) => {
                             let e = tf("curl import: {}", &[&e]);
-                            (self.status, self.failed) = (e.clone(), e);
+                            (self.wb.status, self.wb.failed) = (e.clone(), e);
                         }
                     }
                 } else if url.changed() {
@@ -4944,16 +4877,16 @@ impl App {
                                         "Send now and again at this interval, until stopped",
                                     ))
                                     .clicked();
-                                let secs = egui::DragValue::new(&mut self.repeat_secs);
+                                let secs = egui::DragValue::new(&mut self.wb.repeat_secs);
                                 ui.add(secs.range(1..=3600).suffix(" s"));
                             });
                         });
                 }
             });
             if let Some(source) = &grpc_source {
-                let (error, ask) = grpc_bar(ui, &mut open.draft, source, &mut self.grpc_methods);
+                let (error, ask) = grpc_bar(ui, &mut open.draft, source, &mut self.wb.grpc_methods);
                 if let Some(e) = error {
-                    (self.status, self.failed) = (e.clone(), e);
+                    (self.wb.status, self.wb.failed) = (e.clone(), e);
                 }
                 reflect |= ask;
             }
@@ -4967,7 +4900,7 @@ impl App {
                 missing.clear();
             }
             // Without an environment, Globals is where a value works right away.
-            let target = self.active_env.as_deref().unwrap_or(t("Globals"));
+            let target = self.wb.active_env.as_deref().unwrap_or(t("Globals"));
             ui.add_space(2.0);
             // Wraps: a narrow pane cut the last tabs off.
             ui.horizontal_wrapped(|ui| {
@@ -4980,7 +4913,7 @@ impl App {
                         name.to_owned()
                     }
                 };
-                let current = &mut self.req_tab;
+                let current = &mut self.wb.req_tab;
                 let d = &open.draft;
                 let (method, kinds) = (d.method.as_str(), ReqTab::of(&d.method));
                 let examples = d.examples.len();
@@ -5082,7 +5015,7 @@ impl App {
             ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
-                .show(ui, |ui| match self.req_tab {
+                .show(ui, |ui| match self.wb.req_tab {
                     ReqTab::Params => {
                         if kv_table(ui, "params", &mut open.draft.params, &all_vars, true) {
                             open.draft.url_from_params();
@@ -5121,7 +5054,7 @@ impl App {
                         // What an HTTP send adds; a gRPC call goes out its own way.
                         if d.method != "GRPC" {
                             let (wire, _) = d.resolved(&all_vars);
-                            let mut auto = http::auto_headers(wire, &d.headers, &self.network);
+                            let mut auto = http::auto_headers(wire, &d.headers, &self.wb.network);
                             // Listed above, with where they're from.
                             auto.retain(|(k, _, _)| {
                                 !came.iter().any(|c| c.key.trim().eq_ignore_ascii_case(k))
@@ -5143,7 +5076,7 @@ impl App {
                                 variables,
                                 &mut open.draft.operation,
                                 &all_vars,
-                                &mut self.explorer,
+                                &mut self.wb.explorer,
                             );
                             return;
                         }
@@ -5164,7 +5097,7 @@ impl App {
                             &mut open.draft.operation,
                             &mut open.draft.headers,
                             &all_vars,
-                            &mut self.explorer,
+                            &mut self.wb.explorer,
                             egui::Id::new(("body-stash", &open.path)),
                         );
                     }
@@ -5187,7 +5120,7 @@ impl App {
                         }
                     }
                     ReqTab::Scripts => {
-                        let json_response = match self.response.as_ref().map(|s| &s.result) {
+                        let json_response = match self.wb.response.as_ref().map(|s| &s.result) {
                             Some(Ok(view))
                                 if (view.head.headers.iter()).any(|(k, v)| {
                                     k.eq_ignore_ascii_case("content-type") && v.contains("json")
@@ -5199,7 +5132,7 @@ impl App {
                         };
                         scripts_editor(
                             ui,
-                            &mut self.script_tab,
+                            &mut self.wb.script_tab,
                             &mut open.draft.pre_request,
                             &mut open.draft.tests,
                             &open.draft.inherited,
@@ -5219,7 +5152,7 @@ impl App {
                         ui.weak(t(ASSERTS_HINT));
                     }
                     ReqTab::Settings => {
-                        let (d, timeout) = (&mut open.draft, self.network.timeout_secs);
+                        let (d, timeout) = (&mut open.draft, self.wb.network.timeout_secs);
                         let (s, above) = (&mut d.settings, &d.inherited);
                         match d.method.as_str() {
                             "MQTT" => mqtt_settings(ui, &mut d.mqtt, s, above, timeout),
@@ -5292,7 +5225,7 @@ impl App {
         // ponytail: read from SQLite every frame (an indexed query for at most
         // MAX_RESPONSES rows); cache it per request if it ever shows up in a profile.
         let mut past = Past {
-            list: self.ws.responses(&open.path),
+            list: self.wb.ws.responses(&open.path),
             pick: None,
             delete: None,
             clear: false,
@@ -5300,7 +5233,7 @@ impl App {
         let mut fold = None;
         egui::CentralPanel::default().show(ui, |ui| {
             let key = shortcut_label(ui.ctx(), &KEYED_ACTIONS[5].0);
-            if self.hide_response && beside {
+            if self.wb.hide_response && beside {
                 ui.vertical_centered(|ui| {
                     if icon_button(ui, icon::CHEVRON_LEFT, t("Show the response"), None)
                         .on_hover_text(format!("{} ({key})", t("Show the response")))
@@ -5309,11 +5242,11 @@ impl App {
                         fold = Some(false);
                     }
                     // The status code alone: the strip has no room for the rest of the line.
-                    match (&pending, &self.response) {
+                    match (&pending, &self.wb.response) {
                         (Some(_), _) => {
                             icon_label(ui, icon::HOURGLASS, None);
                         }
-                        (None, Some(shown)) if !streaming && self.load.is_none() => {
+                        (None, Some(shown)) if !streaming && self.wb.load.is_none() => {
                             match &shown.result {
                                 Ok(view) => {
                                     let s = view.head.status;
@@ -5332,7 +5265,7 @@ impl App {
                 });
                 return;
             }
-            if self.hide_response {
+            if self.wb.hide_response {
                 ui.horizontal(|ui| {
                     if icon_button(ui, icon::CHEVRON_UP, t("Show the response"), None)
                         .on_hover_text(format!("{} ({key})", t("Show the response")))
@@ -5341,11 +5274,11 @@ impl App {
                         fold = Some(false);
                     }
                     // What came back, so a Send needn't unfold it to be seen.
-                    match (&pending, &self.response) {
+                    match (&pending, &self.wb.response) {
                         (Some(_), _) => {
                             ui.weak(t("Sending…"));
                         }
-                        (None, Some(shown)) if !streaming && self.load.is_none() => {
+                        (None, Some(shown)) if !streaming && self.wb.load.is_none() => {
                             match &shown.result {
                                 Ok(view) => status_line(ui, view),
                                 Err(_) => {
@@ -5370,13 +5303,13 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
                 return;
             }
-            if let Some(view) = self.load.as_mut() {
+            if let Some(view) = self.wb.load.as_mut() {
                 (start_load, toggle_load) = load_ui(ui, view);
                 return;
             }
             if streaming {
-                let sends = composes(&open.draft, &self.grpc_methods);
-                let compose = &mut self.compose;
+                let sends = composes(&open.draft, &self.wb.grpc_methods);
+                let compose = &mut self.wb.compose;
                 match session {
                     Some(s) => stream_ui(ui, s, compose, sends, &mut open.draft, &all_vars),
                     None => {
@@ -5396,7 +5329,7 @@ impl App {
                 }
                 return;
             }
-            match &mut self.response {
+            match &mut self.wb.response {
                 None => {
                     ui.horizontal(|ui| {
                         ui.weak(tf("Press Send or {} to see the response.", &[&shortcut_label(ui.ctx(), &SEND)]));
@@ -5411,11 +5344,11 @@ impl App {
                 }
                 Some(shown) => {
                     let pretty_before = shown.result.as_ref().ok().map(|v| v.pretty);
-                    let wrap = &mut self.wrap_response;
-                    let tab = &mut self.resp_tab;
-                    let recent = &mut self.recent_filters;
+                    let wrap = &mut self.wb.wrap_response;
+                    let tab = &mut self.wb.resp_tab;
+                    let recent = &mut self.wb.recent_filters;
                     let hide = &mut false;
-                    let status = &mut self.status;
+                    let status = &mut self.wb.status;
                     example = response_ui(ui, shown, tab, wrap, &mut save_file, &mut open_external, &mut past, recent, hide, beside, status);
                     if *hide {
                         fold = Some(true);
@@ -5424,9 +5357,9 @@ impl App {
                         && pretty_before != Some(view.pretty)
                     {
                         let media = media_type(&view.head);
-                        self.raw_types.retain(|t| *t != media);
+                        self.wb.raw_types.retain(|t| *t != media);
                         if !view.pretty {
-                            self.raw_types.push(media);
+                            self.wb.raw_types.push(media);
                         }
                         raw_changed = true;
                     }
@@ -5434,26 +5367,26 @@ impl App {
             }
         });
         if let Some(hide) = fold {
-            self.hide_response = hide;
+            self.wb.hide_response = hide;
             self.save_state();
         }
-        let path = self.open.as_ref().map(|o| o.path.clone());
+        let path = self.wb.open.as_ref().map(|o| o.path.clone());
         if past.clear
             && let Some(path) = &path
         {
-            match self.ws.clear_responses(path) {
+            match self.wb.ws.clear_responses(path) {
                 Ok(()) => {
-                    self.statuses.remove(path);
-                    self.status = t("Cleared this request's response history").into();
+                    self.wb.statuses.remove(path);
+                    self.wb.status = t("Cleared this request's response history").into();
                 }
                 Err(e) => self.fail(e),
             }
         }
         if let Some(id) = past.delete {
-            match self.ws.delete_response(id) {
+            match self.wb.ws.delete_response(id) {
                 Ok(()) => {
                     // Still on screen, but no longer one History can bring back.
-                    if let Some(shown) = self.response.as_mut().filter(|s| s.past == Some(id)) {
+                    if let Some(shown) = self.wb.response.as_mut().filter(|s| s.past == Some(id)) {
                         shown.past = None;
                     }
                 }
@@ -5461,11 +5394,11 @@ impl App {
             }
         }
         if let Some(id) = past.pick {
-            match self.ws.load_response(id) {
+            match self.wb.ws.load_response(id) {
                 // Tests and console output aren't kept: the response is what's looked back at.
                 Ok(r) => {
-                    self.response = Some(Shown {
-                        result: Ok(shown_view(r, &self.raw_types)),
+                    self.wb.response = Some(Shown {
+                        result: Ok(shown_view(r, &self.wb.raw_types)),
                         tests: Vec::new(),
                         logs: Vec::new(),
                         past: Some(id),
@@ -5478,8 +5411,8 @@ impl App {
             self.save_example(example);
         }
         if lang_changed
-            || wrap_before != self.wrap_response
-            || filters_before != self.recent_filters.first().cloned()
+            || wrap_before != self.wb.wrap_response
+            || filters_before != self.wb.recent_filters.first().cloned()
             || raw_changed
         {
             self.save_state();
@@ -5495,7 +5428,7 @@ impl App {
             self.save();
         }
         if cancel || stop_repeat {
-            self.repeat = None;
+            self.wb.repeat = None;
         }
         if cancel {
             if live {
@@ -5504,10 +5437,10 @@ impl App {
                 self.cancel()
             }
         }
-        if start_repeat && let Some(open) = &self.open {
-            self.repeat = Some(Repeat {
+        if start_repeat && let Some(open) = &self.wb.open {
+            self.wb.repeat = Some(Repeat {
                 path: open.path.clone(),
-                every: Duration::from_secs(self.repeat_secs),
+                every: Duration::from_secs(self.wb.repeat_secs),
                 next: Instant::now(),
             });
         }
@@ -5527,16 +5460,16 @@ impl App {
             self.fetch_schema(ui.ctx());
         }
         if change_defaults {
-            (self.settings, self.settings_tab) = (true, SettingsTab::Network);
+            (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network);
         }
-        if (self.explorer.replace, self.explorer.blank) != explorer_flags {
+        if (self.wb.explorer.replace, self.wb.explorer.blank) != explorer_flags {
             self.save_state();
         }
         if let Some(names) = define {
-            self.open_env_editor(self.active_env.clone(), &names);
+            self.open_env_editor(self.wb.active_env.clone(), &names);
         }
         if toggle_load {
-            self.load = match self.load.take() {
+            self.wb.load = match self.wb.load.take() {
                 Some(_) => None,
                 None => Some(LoadView {
                     vus: 10,
@@ -5550,10 +5483,10 @@ impl App {
             self.start_load(ui.ctx());
         }
         if let Some(dir) = folder_clicked {
-            self.reveal = Some(dir.clone());
+            self.wb.reveal = Some(dir.clone());
             self.open_folder_editor(dir.clone());
             if folder_auth
-                && let Some(ed) = self.folders.get_mut(self.folder_at)
+                && let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at)
                 && ed.dir == dir
             {
                 ed.tab = FolderTab::Auth;
@@ -5561,20 +5494,20 @@ impl App {
         }
         if let Some(env) = env_clicked {
             self.open_env_editor(env, &[]);
-            if folder_auth && let Some(ed) = &mut self.env_editor {
+            if folder_auth && let Some(ed) = &mut self.wb.env_editor {
                 // Not the Variables tab's blank row: it isn't drawn on this one.
                 (ed.tab, self.focus_request) = (FolderTab::Auth, None);
             }
         }
-        if rename && let Some(open) = &self.open {
+        if rename && let Some(open) = &self.wb.open {
             let path = open.path.clone();
-            self.dialog = Some(Dialog::name(NameKind::Rename(path), open.name()));
+            self.wb.dialog = Some(Dialog::name(NameKind::Rename(path), open.name()));
         }
     }
 
     /// Introspects the open request's endpoint with its own headers and auth.
     fn fetch_schema(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.open else {
+        let Some(open) = &self.wb.open else {
             return;
         };
         let (mut req, _) = open.draft.resolved(&self.all_vars());
@@ -5583,16 +5516,16 @@ impl App {
             query: graphql::INTROSPECTION.into(),
             variables: String::new(),
         };
-        self.explorer.url = req.url.clone();
-        self.explorer.loading = true;
+        self.wb.explorer.url = req.url.clone();
+        self.wb.explorer.loading = true;
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             let url = req.url.clone();
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
@@ -5616,19 +5549,19 @@ impl App {
     }
 
     fn reflect(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.open else {
+        let Some(open) = &self.wb.open else {
             return;
         };
         let (req, _) = open.draft.resolved(&self.all_vars());
-        self.status = t("Asking the server for its methods…").into();
+        self.wb.status = t("Asking the server for its methods…").into();
         let (cell, net, tx, ctx) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             ctx.clone(),
         );
         let failed = t("Network settings: {}");
-        self.rt.spawn(async move {
+        self.wb.rt.spawn(async move {
             let result = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -5646,21 +5579,21 @@ impl App {
 
     /// Variables are resolved once up front: every virtual user sends the identical request.
     fn start_load(&mut self, ctx: &egui::Context) {
-        let (Some(open), Some(view)) = (&self.open, &self.load) else {
+        let (Some(open), Some(view)) = (&self.wb.open, &self.wb.load) else {
             return;
         };
         let (req, _) = open.draft.resolved(&self.all_vars());
         let stats = Arc::new(std::sync::Mutex::new(Stats::default()));
         let (vus, secs) = (view.vus, view.secs);
         let (cell, net, tx, s) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
-            self.tx.clone(),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
+            self.wb.tx.clone(),
             stats.clone(),
         );
         let ctx = ctx.clone();
         let failed = t("Network settings: {}");
-        let task = self.rt.spawn(async move {
+        let task = self.wb.rt.spawn(async move {
             match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -5676,7 +5609,7 @@ impl App {
             }
             ctx.request_repaint();
         });
-        let view = self.load.as_mut().unwrap();
+        let view = self.wb.load.as_mut().unwrap();
         view.stats = Some(stats);
         if let Some(old) = view.abort.replace(task.abort_handle()) {
             old.abort();
@@ -5686,37 +5619,37 @@ impl App {
     /// Does what a `Dialog::Confirm` asked about, now that it's confirmed.
     fn confirmed(&mut self, doomed: Doomed) {
         match doomed {
-            Doomed::History => match self.ws.clear_history() {
-                Ok(()) => self.history.clear(),
+            Doomed::History => match self.wb.ws.clear_history() {
+                Ok(()) => self.wb.history.clear(),
                 Err(e) => self.fail(e),
             },
-            Doomed::Env(name) => match self.ws.delete_env(&name) {
+            Doomed::Env(name) => match self.wb.ws.delete_env(&name) {
                 Ok(()) => {
-                    self.env_editor = None;
-                    if self.active_env.as_ref() == Some(&name) {
+                    self.wb.env_editor = None;
+                    if self.wb.active_env.as_ref() == Some(&name) {
                         self.set_env(None);
                     }
                     self.reload();
                 }
-                Err(e) => match &mut self.env_editor {
+                Err(e) => match &mut self.wb.env_editor {
                     Some(ed) => ed.error = e,
                     None => self.fail(e),
                 },
             },
             Doomed::Cookies => {
-                self.cookies.clear();
+                self.wb.cookies.clear();
                 self.save_cookies();
             }
             Doomed::Ca => match self.new_capture_ca() {
                 Ok(ca) => {
-                    if let Some(view) = &mut self.capture {
+                    if let Some(view) = &mut self.wb.capture {
                         *view.controls.decrypt.lock().unwrap() = Some(ca);
                         // The exported file holds the old one: the guide asks for a new
                         // export before naming a file again.
                         view.ca_file = None;
                         view.renewed = true;
                     }
-                    self.status = t("Made a new CA").into();
+                    self.wb.status = t("Made a new CA").into();
                 }
                 Err(e) => self.fail(e),
             },
@@ -5724,33 +5657,35 @@ impl App {
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
-        let history_len = self.history.len();
-        let cookie_count = match &self.dialog {
-            Some(Dialog::Confirm(Doomed::Cookies)) => self.cookies.rows().len(),
+        let history_len = self.wb.history.len();
+        let cookie_count = match &self.wb.dialog {
+            Some(Dialog::Confirm(Doomed::Cookies)) => self.wb.cookies.rows().len(),
             _ => 0,
         };
-        let Some(dialog) = &mut self.dialog else {
+        let Some(dialog) = &mut self.wb.dialog else {
             return;
         };
-        let open_name = self.open.as_ref().map(Open::name).unwrap_or_default();
-        let root = self.ws.root.display().to_string();
-        let collections = self.ws.collections();
-        let names = |p: &Path| (self.names.get(p).cloned()).unwrap_or_else(|| leaf_name(p));
+        let open_name = self.wb.open.as_ref().map(Open::name).unwrap_or_default();
+        let root = self.wb.ws.root.display().to_string();
+        let collections = self.wb.ws.collections();
+        let names = |p: &Path| (self.wb.names.get(p).cloned()).unwrap_or_else(|| leaf_name(p));
         let mut cancel = false;
         let mut then: Option<Then> = None;
         let targets = match dialog {
-            Dialog::Switch { .. } => switch_targets(&self.tree, &self.ws.collections(), &self.envs),
+            Dialog::Switch { .. } => {
+                switch_targets(&self.wb.tree, &self.wb.ws.collections(), &self.wb.envs)
+            }
             _ => Vec::new(),
         };
-        let tabs: Vec<&PathBuf> = self.tabs.iter().map(|t| &t.path).collect();
+        let tabs: Vec<&PathBuf> = self.wb.tabs.iter().map(|t| &t.path).collect();
         let folders: Vec<(String, PathBuf)> = match dialog {
             Dialog::Name {
                 kind: NameKind::SaveAs { .. } | NameKind::NewRequest(_) | NameKind::Captured { .. },
                 ..
             } => {
-                let root = self.ws.collections();
+                let root = self.wb.ws.collections();
                 let mut found = vec![(t("(top level)").to_owned(), root.clone())];
-                let all = switch_targets(&self.tree, &root, &[]).into_iter();
+                let all = switch_targets(&self.wb.tree, &root, &[]).into_iter();
                 found.extend(all.filter_map(|(label, _, go, _)| match go {
                     Go::Folder(dir) => Some((label, dir)),
                     _ => None,
@@ -5894,27 +5829,28 @@ impl App {
                         if ui.add(delete).clicked() || enter_pressed(ui) {
                             let paths = outermost(paths);
                             then = Some(Box::new(move |app, _| {
-                                app.dialog = None;
+                                app.wb.dialog = None;
                                 let mut deleted = Vec::new();
                                 for path in paths {
-                                    match app.ws.delete(&path) {
+                                    match app.wb.ws.delete(&path) {
                                         Ok(()) => deleted.push(path),
                                         Err(e) => app.fail(e),
                                     }
                                 }
                                 // The delete was confirmed; its tabs close without asking.
-                                let active = app.open.as_ref().map(|o| o.path.clone());
+                                let active = app.wb.open.as_ref().map(|o| o.path.clone());
                                 let gone = |p: &Path| deleted.iter().any(|d| p.starts_with(d));
-                                app.tabs
+                                app.wb
+                                    .tabs
                                     .retain(|t| !gone(&t.path) || Some(&t.path) == active.as_ref());
                                 if let Some(i) =
                                     active.filter(|p| gone(p)).and_then(|p| app.tab_index(&p))
                                 {
                                     app.drop_tab(i);
                                 }
-                                app.tree_picked.clear();
-                                if app.tree_folder.as_deref().is_some_and(gone) {
-                                    app.tree_folder = None;
+                                app.wb.tree_picked.clear();
+                                if app.wb.tree_folder.as_deref().is_some_and(gone) {
+                                    app.wb.tree_folder = None;
                                 }
                                 app.save_state();
                                 app.reload();
@@ -5966,7 +5902,7 @@ impl App {
                         if ui.add(go).clicked() || enter_pressed(ui) {
                             let doomed = doomed.clone();
                             then = Some(Box::new(move |app, _| {
-                                app.dialog = None;
+                                app.wb.dialog = None;
                                 app.confirmed(doomed);
                             }));
                         }
@@ -5985,7 +5921,7 @@ impl App {
                                 if save && !app.save() {
                                     return; // keep the dialog; the status bar shows why
                                 }
-                                let Some(Dialog::Unsaved(next)) = app.dialog.take() else {
+                                let Some(Dialog::Unsaved(next)) = app.wb.dialog.take() else {
                                     return;
                                 };
                                 match next {
@@ -6063,12 +5999,13 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui.add(primary(t("Send"))).clicked() || enter {
                             then = Some(Box::new(|app, ctx| {
-                                let Some(Dialog::Prompt { values, download }) = app.dialog.take()
+                                let Some(Dialog::Prompt { values, download }) =
+                                    app.wb.dialog.take()
                                 else {
                                     return;
                                 };
-                                app.prompted.extend(values.iter().cloned());
-                                app.answers = Some(values.into_iter().collect());
+                                app.wb.prompted.extend(values.iter().cloned());
+                                app.wb.answers = Some(values.into_iter().collect());
                                 app.send(ctx, download);
                             }));
                         }
@@ -6151,14 +6088,14 @@ impl App {
                     }
                     if let Some(go) = go {
                         then = Some(Box::new(move |app, _| {
-                            app.dialog = None;
+                            app.wb.dialog = None;
                             match go {
                                 Go::Request(path) => {
-                                    app.reveal = Some(path.clone());
+                                    app.wb.reveal = Some(path.clone());
                                     app.activate(path, true);
                                 }
                                 Go::Folder(dir) => {
-                                    app.reveal = Some(dir.clone());
+                                    app.wb.reveal = Some(dir.clone());
                                     app.open_folder_editor(dir);
                                 }
                                 Go::Env(name) => app.set_env(Some(name)),
@@ -6182,8 +6119,8 @@ impl App {
                         ] {
                             if ui.button(label).clicked() {
                                 then = Some(Box::new(move |app, _| {
-                                    app.dialog = None;
-                                    match app.ws.resolve(use_files) {
+                                    app.wb.dialog = None;
+                                    match app.wb.ws.resolve(use_files) {
                                         Ok(()) => app.refresh_from_disk(),
                                         Err(e) => {
                                             app.fail(tf("Workspace files not in step: {}", &[&e]))
@@ -6200,7 +6137,7 @@ impl App {
                     ui.label(tf(
                         "Since the last sync, these changed both in {} and here. Which should \
                          stay? The other side's changes to them are lost.",
-                        &[&self.remote.path()],
+                        &[&self.wb.remote.path()],
                     ));
                     const SHOWN: usize = 8;
                     for path in paths.iter().take(SHOWN) {
@@ -6218,7 +6155,7 @@ impl App {
                         ] {
                             if ui.button(label).clicked() {
                                 then = Some(Box::new(move |app, ctx| {
-                                    app.dialog = None;
+                                    app.wb.dialog = None;
                                     app.start_sync(ctx, Some(resolution));
                                 }));
                             }
@@ -6302,7 +6239,7 @@ impl App {
             }
         });
         if cancel || modal.should_close() {
-            self.dialog = None;
+            self.wb.dialog = None;
         }
         if let Some(f) = then {
             f(self, ctx);
@@ -6310,7 +6247,7 @@ impl App {
     }
 
     fn env_editor_ui(&mut self, ctx: &egui::Context) {
-        let Some(ed) = &mut self.env_editor else {
+        let Some(ed) = &mut self.wb.env_editor else {
             return;
         };
         let (mut save, mut delete, mut close, mut duplicate) = (false, false, false, false);
@@ -6319,7 +6256,7 @@ impl App {
         // the last frame: egui lets go of the focus on Escape before anything is drawn.
         let typing = egui::Id::new("env-editor-typing");
         let was_typing = ctx.data(|d| d.get_temp(typing)).unwrap_or(false);
-        let asking = self.dialog.is_some() || was_typing;
+        let asking = self.wb.dialog.is_some() || was_typing;
         let file =
             (ed.env.as_ref()).map_or("globals.toml".into(), |n| format!("environments/{n}.toml"));
         // Only explicit buttons close this one: a stray click outside must not drop edits.
@@ -6359,14 +6296,14 @@ impl App {
             scroll.show(ui, |ui| {
                 // What `{{…}}` is in this environment, not in the active one: a value made of
                 // another variable is red only when that one is nowhere.
-                let mut vars = self.globals.clone();
+                let mut vars = self.wb.globals.clone();
                 let own = (ed.shared.iter().chain(&ed.secret)).filter(|v| v.enabled);
                 vars.extend(own.map(|v| (v.key.clone(), v.value.clone())));
                 let vars = &vars;
                 if ed.tab != FolderTab::Vars {
                     let (scope, parent, tab) = (&mut ed.scope, &ed.parent, ed.tab);
-                    let script_tab = &mut self.script_tab;
-                    let timeout = self.network.timeout_secs;
+                    let script_tab = &mut self.wb.script_tab;
+                    let timeout = self.wb.network.timeout_secs;
                     return scope_editor(ui, "env", tab, scope, parent, vars, script_tab, timeout);
                 }
                 ui.label(RichText::new(t("Shared")).strong());
@@ -6411,7 +6348,7 @@ impl App {
                         let name = ed.env.as_deref().unwrap_or_default();
                         let json = crate::postman::environment_json(name, &ed.shared, &ed.secret);
                         ui.ctx().copy_text(json);
-                        self.status = tf("Copied {} as a Postman environment", &[&name]);
+                        self.wb.status = tf("Copied {} as a Postman environment", &[&name]);
                     }
                 }
                 // After the actions, as in every dialog; deleting stays apart at the right.
@@ -6438,32 +6375,32 @@ impl App {
                 && let Some(from) = from
             {
                 let name = format!("{from} copy");
-                self.dialog = Some(Dialog::name(NameKind::DuplicateEnv(from), name));
+                self.wb.dialog = Some(Dialog::name(NameKind::DuplicateEnv(from), name));
             }
         } else if delete && let Some(name) = ed.env.clone() {
-            self.dialog = Some(Dialog::Confirm(Doomed::Env(name)));
+            self.wb.dialog = Some(Dialog::Confirm(Doomed::Env(name)));
         } else if close {
             if ed.dirty() && !ed.confirm_discard {
                 ed.confirm_discard = true;
             } else {
-                self.env_editor = None;
+                self.wb.env_editor = None;
             }
         }
     }
 
     /// Returns false (and shows why in the editor) if writing failed.
     fn save_env_editor(&mut self) -> bool {
-        let Some(ed) = &mut self.env_editor else {
+        let Some(ed) = &mut self.wb.env_editor else {
             return false;
         };
         let env = ed.env.as_deref();
-        let saved = (self.ws.save_env(env, &ed.shared, &ed.secret))
-            .and_then(|()| self.ws.save_scope(env, &ed.scope));
+        let saved = (self.wb.ws.save_env(env, &ed.shared, &ed.secret))
+            .and_then(|()| self.wb.ws.save_scope(env, &ed.scope));
         match saved {
             Ok(()) => {
                 let name = ed.env.clone().unwrap_or_else(|| t("Globals").into());
-                self.status = tf("Saved {}", &[&name]);
-                self.env_editor = None;
+                self.wb.status = tf("Saved {}", &[&name]);
+                self.wb.env_editor = None;
                 self.reload_vars();
                 true
             }
@@ -6476,31 +6413,31 @@ impl App {
 
     /// The folder page in front, or last in front.
     fn folder_editor(&self) -> Option<&FolderEditor> {
-        self.folders.get(self.folder_at)
+        self.wb.folders.get(self.wb.folder_at)
     }
 
     /// Shows the folder's page: its tab if one is open, else a new tab after the one in
     /// front, as Open in new tab puts a request's.
     fn open_folder_editor(&mut self, dir: PathBuf) {
-        (self.runner_shown, self.capture_shown) = (false, false);
-        if let Some(i) = self.folders.iter().position(|ed| ed.dir == dir) {
-            (self.folder_at, self.folder_shown) = (i, true);
+        (self.wb.runner_shown, self.wb.capture_shown) = (false, false);
+        if let Some(i) = self.wb.folders.iter().position(|ed| ed.dir == dir) {
+            (self.wb.folder_at, self.wb.folder_shown) = (i, true);
             return;
         }
         // A folder inherits from its parents exactly like a request in it would.
-        let loaded = self.ws.load_folder(&dir);
-        let env = self.active_env.clone();
-        match loaded.and_then(|f| Ok((f, self.ws.inherited(&dir, env.as_deref())?))) {
+        let loaded = self.wb.ws.load_folder(&dir);
+        let env = self.wb.active_env.clone();
+        match loaded.and_then(|f| Ok((f, self.wb.ws.inherited(&dir, env.as_deref())?))) {
             Ok((folder, parent)) => {
                 let tab = self.folder_editor().map_or(FolderTab::Vars, |ed| ed.tab);
-                let at = match self.folders.is_empty() {
+                let at = match self.wb.folders.is_empty() {
                     true => 0,
-                    false => self.folder_at + 1,
+                    false => self.wb.folder_at + 1,
                 };
-                self.folders.insert(
+                self.wb.folders.insert(
                     at,
                     FolderEditor {
-                        name: store::folder_name(&self.ws.collections(), &dir),
+                        name: store::folder_name(&self.wb.ws.collections(), &dir),
                         dir,
                         saved: folder.clone(),
                         folder,
@@ -6510,7 +6447,7 @@ impl App {
                         confirm_discard: false,
                     },
                 );
-                (self.folder_at, self.folder_shown) = (at, true);
+                (self.wb.folder_at, self.wb.folder_shown) = (at, true);
             }
             Err(e) => self.fail(e),
         }
@@ -6518,13 +6455,13 @@ impl App {
 
     /// The folder page, in the main area: what every request in the folder shares.
     fn folder_page(&mut self, ui: &mut egui::Ui) {
-        let collections = self.ws.collections();
-        let Some(ed) = self.folders.get_mut(self.folder_at) else {
+        let collections = self.wb.ws.collections();
+        let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at) else {
             return;
         };
         let (mut save, mut discard) = (false, false);
-        let mut vars = self.globals.clone();
-        vars.extend(self.vars.clone());
+        let mut vars = self.wb.globals.clone();
+        vars.extend(self.wb.vars.clone());
         vars.extend(ed.parent.vars.clone());
         let own = ed.folder.vars.iter().filter(|v| v.enabled);
         vars.extend(own.map(|v| (v.key.clone(), v.value.clone())));
@@ -6594,34 +6531,34 @@ impl App {
                 FolderTab::Docs => docs_editor(ui, &mut ed.folder.description),
                 tab => {
                     let (scope, parent) = (&mut ed.folder.scope, &ed.parent);
-                    let script_tab = &mut self.script_tab;
-                    let timeout = self.network.timeout_secs;
+                    let script_tab = &mut self.wb.script_tab;
+                    let timeout = self.wb.network.timeout_secs;
                     scope_editor(ui, "folder", tab, scope, parent, &vars, script_tab, timeout)
                 }
             });
         if save {
             self.save_folder_editor();
-        } else if discard && let Some(ed) = self.folders.get_mut(self.folder_at) {
+        } else if discard && let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at) {
             ed.folder = ed.saved.clone();
             ed.confirm_discard = false;
         }
     }
 
     fn save_folder_editor(&mut self) {
-        let Some(ed) = self.folders.get_mut(self.folder_at) else {
+        let Some(ed) = self.wb.folders.get_mut(self.wb.folder_at) else {
             return;
         };
         // The page edits what requests share; the order and sort are the tree's, changed
         // there (a drag, Sort requests, a rename) while the page stayed open: the copy the
         // page loaded would put them back.
-        if let Ok(disk) = self.ws.load_folder(&ed.dir) {
+        if let Ok(disk) = self.wb.ws.load_folder(&ed.dir) {
             for f in [&mut ed.folder, &mut ed.saved] {
                 (f.order, f.sort, f.descending) = (disk.order.clone(), disk.sort, disk.descending);
             }
         }
-        match self.ws.save_folder(&ed.dir, &ed.folder) {
+        match self.wb.ws.save_folder(&ed.dir, &ed.folder) {
             Ok(()) => {
-                self.status = tf("Saved {}", &[&ed.name]);
+                self.wb.status = tf("Saved {}", &[&ed.name]);
                 (ed.saved, ed.error) = (ed.folder.clone(), String::new());
                 // Asked about the edits just saved: later ones are asked about again.
                 ed.confirm_discard = false;
@@ -6634,31 +6571,31 @@ impl App {
     /// Closing a folder page throws its edits away: the first click shows it and asks, by
     /// turning its Discard red. The page beside it comes forward, as with request tabs.
     fn close_folder_page(&mut self, i: usize) {
-        let Some(ed) = self.folders.get_mut(i) else {
+        let Some(ed) = self.wb.folders.get_mut(i) else {
             return;
         };
         if ed.folder != ed.saved && !ed.confirm_discard {
             ed.confirm_discard = true;
-            (self.folder_at, self.folder_shown) = (i, true);
-            self.status = tf(
+            (self.wb.folder_at, self.wb.folder_shown) = (i, true);
+            self.wb.status = tf(
                 "{} has unsaved changes: close again to discard them",
                 &[&ed.name],
             );
             return;
         }
-        self.folders.remove(i);
-        if self.folders.is_empty() {
-            (self.folder_at, self.folder_shown) = (0, false);
-        } else if i < self.folder_at || self.folder_at == self.folders.len() {
-            self.folder_at -= 1;
+        self.wb.folders.remove(i);
+        if self.wb.folders.is_empty() {
+            (self.wb.folder_at, self.wb.folder_shown) = (0, false);
+        } else if i < self.wb.folder_at || self.wb.folder_at == self.wb.folders.len() {
+            self.wb.folder_at -= 1;
         }
     }
 
     fn cookie_manager_ui(&mut self, ctx: &egui::Context) {
-        if !self.cookie_manager {
+        if !self.wb.cookie_manager {
             return;
         }
-        let rows = self.cookies.rows();
+        let rows = self.wb.cookies.rows();
         let (mut close, mut remove, mut clear) = (false, None, false);
         // A centred modal like every other dialog: as a free window it opened over the
         // environment picker, far from the cookie icon at the right.
@@ -6723,14 +6660,14 @@ impl App {
             footer_ends(ui, id, foot);
         });
         if let Some(i) = remove {
-            self.cookies.remove(&rows[i]);
+            self.wb.cookies.remove(&rows[i]);
             self.save_cookies();
         }
         if clear {
-            self.dialog = Some(Dialog::Confirm(Doomed::Cookies));
+            self.wb.dialog = Some(Dialog::Confirm(Doomed::Cookies));
         }
         if close || modal.should_close() {
-            self.cookie_manager = false;
+            self.wb.cookie_manager = false;
         }
     }
 
@@ -6738,9 +6675,9 @@ impl App {
     /// right like Postman's: a value shadowed by a nearer scope is still listed, struck
     /// through, and environment and global values are edited in place.
     fn quick_look_panel(&mut self, ui: &mut egui::Ui) {
-        let env = self.active_env.clone();
+        let env = self.wb.active_env.clone();
         let folder =
-            (self.open.as_ref()).map_or_else(HashMap::new, |o| o.draft.inherited.vars.clone());
+            (self.wb.open.as_ref()).map_or_else(HashMap::new, |o| o.draft.inherited.vars.clone());
         let env_label = env.clone().unwrap_or_default();
         let mut set: Option<(Option<String>, String, String)> = None;
         let mut edit = None;
@@ -6757,7 +6694,7 @@ impl App {
                     close = icon_button(ui, icon::X, t("Close"), None)
                         .on_hover_text(t("Close"))
                         .clicked();
-                    if !self.secrets.is_empty() {
+                    if !self.wb.secrets.is_empty() {
                         secrets_eye(ui, true);
                     }
                 });
@@ -6767,7 +6704,7 @@ impl App {
             ));
             ui.separator();
             let shown = secrets_eye(ui, false);
-            let masked = |k: &str| !shown && self.secrets.contains(k);
+            let masked = |k: &str| !shown && self.wb.secrets.contains(k);
             let sorted = |vars: &HashMap<String, String>| {
                 let mut vars: Vec<(String, String)> =
                     vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -6817,7 +6754,7 @@ impl App {
                                 .num_columns(2)
                                 .striped(true)
                                 .show(ui, |ui| {
-                                    for (k, v) in sorted(&self.vars) {
+                                    for (k, v) in sorted(&self.wb.vars) {
                                         let id = egui::Id::new(("qv-env", &k));
                                         let hide = masked(&k);
                                         let over = folder.contains_key(&k).then_some(t("Folders"));
@@ -6841,10 +6778,10 @@ impl App {
                         .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
-                            for (k, v) in sorted(&self.globals) {
+                            for (k, v) in sorted(&self.wb.globals) {
                                 let over = if folder.contains_key(&k) {
                                     Some(t("Folders"))
-                                } else if self.vars.contains_key(&k) {
+                                } else if self.wb.vars.contains_key(&k) {
                                     Some(env_label.as_str())
                                 } else {
                                     None
@@ -6856,7 +6793,7 @@ impl App {
                                 }
                             }
                         });
-                    if self.vars.is_empty() && folder.is_empty() && self.globals.is_empty() {
+                    if self.wb.vars.is_empty() && folder.is_empty() && self.wb.globals.is_empty() {
                         ui.weak(t(
                             "No variables yet. Add some to an environment or to Globals.",
                         ));
@@ -6870,7 +6807,7 @@ impl App {
                     ));
                 });
         });
-        self.quick_look &= !close;
+        self.wb.quick_look &= !close;
         if let Some((env, name, value)) = set
             && let Err(e) = self.set_var(env.as_deref(), &name, &value, true)
         {
@@ -6941,7 +6878,8 @@ impl App {
     /// The active environment, picked from a list.
     fn env_combo(&mut self, ui: &mut egui::Ui) {
         let mut label = RichText::new(
-            self.active_env
+            self.wb
+                .active_env
                 .clone()
                 .unwrap_or_else(|| t("No environment").into()),
         );
@@ -6953,10 +6891,11 @@ impl App {
             .selected_text(label)
             .width(150.0)
             .show_ui(ui, |ui| {
-                if selectable_label(ui, self.active_env.is_none(), t("No environment")).clicked() {
+                if selectable_label(ui, self.wb.active_env.is_none(), t("No environment")).clicked()
+                {
                     chosen = Some(None);
                 }
-                for name in &self.envs {
+                for name in &self.wb.envs {
                     ui.horizontal(|ui| {
                         // Without switching to it, as in Postman's list: only the active
                         // one had an edit button.
@@ -6967,7 +6906,7 @@ impl App {
                         {
                             edit = Some(name.clone());
                         }
-                        if selectable_label(ui, self.active_env.as_ref() == Some(name), name)
+                        if selectable_label(ui, self.wb.active_env.as_ref() == Some(name), name)
                             .clicked()
                         {
                             chosen = Some(Some(name.clone()));
@@ -6985,36 +6924,41 @@ impl App {
             self.open_env_editor(Some(name), &[]);
         }
         if create {
-            self.dialog = Some(Dialog::name(NameKind::NewEnv, ""));
+            self.wb.dialog = Some(Dialog::name(NameKind::NewEnv, ""));
         }
     }
 
     fn open_runner(&mut self, scope: PathBuf) {
         if self
+            .wb
             .runner
             .as_ref()
             .and_then(|r| r.run.as_ref())
             .is_some_and(RunState::running)
         {
-            self.status = t("The collection runner is already running.").into();
-            (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
+            self.wb.status = t("The collection runner is already running.").into();
+            (
+                self.wb.runner_shown,
+                self.wb.capture_shown,
+                self.wb.folder_shown,
+            ) = (true, false, false);
             return;
         }
-        let title = if scope == self.ws.collections() {
+        let title = if scope == self.wb.ws.collections() {
             t("All collections").to_owned()
         } else {
-            self.ws.display_name(&scope)
+            self.wb.ws.display_name(&scope)
         };
         // Keep the previous settings when re-opening, which is how people iterate on a run.
-        let prev = self.runner.take();
-        let kept: Vec<(PathBuf, bool)> = (self.run_orders.get(&self.ws.key(&scope)))
+        let prev = self.wb.runner.take();
+        let kept: Vec<(PathBuf, bool)> = (self.wb.run_orders.get(&self.wb.ws.key(&scope)))
             .into_iter()
             .flatten()
-            .filter_map(|(key, on)| Some((self.ws.request_path(key).ok()?, *on)))
+            .filter_map(|(key, on)| Some((self.wb.ws.request_path(key).ok()?, *on)))
             .collect();
-        let order = run_order(&tree_requests(&self.tree, &scope), &kept);
-        let options = self.run_options.get(&self.ws.key(&scope)).cloned();
-        self.runner = Some(RunnerView {
+        let order = run_order(&tree_requests(&self.wb.tree, &scope), &kept);
+        let options = self.wb.run_options.get(&self.wb.ws.key(&scope)).cloned();
+        self.wb.runner = Some(RunnerView {
             scope,
             title,
             iterations: prev.as_ref().map_or(1, |p| p.iterations),
@@ -7030,17 +6974,25 @@ impl App {
             error: String::new(),
             run: None,
         });
-        (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
+        (
+            self.wb.runner_shown,
+            self.wb.capture_shown,
+            self.wb.folder_shown,
+        ) = (true, false, false);
     }
 
     /// "Folder/Request" relative to the collections root, without the extension.
     fn start_run(&mut self, ctx: &egui::Context, setup: RunSetup) {
-        let Some(view) = &self.runner else { return };
+        let Some(view) = &self.wb.runner else { return };
         let mut requests = Vec::new();
         let mut error = String::new();
         for path in &setup.paths {
-            match self.ws.load_request_in(path, self.active_env.as_deref()) {
-                Ok(req) => requests.push((self.ws.display_name(path), req)),
+            match self
+                .wb
+                .ws
+                .load_request_in(path, self.wb.active_env.as_deref())
+            {
+                Ok(req) => requests.push((self.wb.ws.display_name(path), req)),
                 Err(e) => error = e,
             }
         }
@@ -7068,13 +7020,13 @@ impl App {
             }
             .into();
         }
-        let view = self.runner.as_mut().expect("runner open");
+        let view = self.wb.runner.as_mut().expect("runner open");
         view.error = error;
         if !view.error.is_empty() {
             return;
         }
-        if self.open.as_ref().is_some_and(Open::dirty) {
-            self.status =
+        if self.wb.open.as_ref().is_some_and(Open::dirty) {
+            self.wb.status =
                 t("Note: the runner uses saved files; unsaved edits are not included.").into();
         }
         let count = if data.is_empty() {
@@ -7092,20 +7044,20 @@ impl App {
         };
         let total = plan.requests.len() * count;
 
-        self.next_run_id += 1;
-        let id = self.next_run_id;
+        self.wb.next_run_id += 1;
+        let id = self.wb.next_run_id;
         let (cell, net) = (
-            self.client.clone(),
-            (self.network.clone(), self.cookies.clone()),
+            self.wb.client.clone(),
+            (self.wb.network.clone(), self.wb.cookies.clone()),
         );
         let vars = Vars {
-            env: self.vars.clone(),
-            globals: self.globals.clone(),
+            env: self.wb.vars.clone(),
+            globals: self.wb.globals.clone(),
             data: HashMap::new(),
         };
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx) = (self.wb.tx.clone(), ctx.clone());
         let failed = t("Network settings: {}");
-        let task = self.rt.spawn(async move {
+        let task = self.wb.rt.spawn(async move {
             let client = match cell
                 .get_or_init(|| net::build_client_with_jar(net.0, net.1))
                 .await
@@ -7148,23 +7100,25 @@ impl App {
 
     /// Stops a run still going: closed, nothing would show its results.
     fn close_runner(&mut self) {
-        if let Some(run) = (self.runner.as_ref())
+        if let Some(run) = (self.wb.runner.as_ref())
             .and_then(|r| r.run.as_ref())
             .filter(|r| r.running())
         {
             run.abort.abort();
         }
-        self.runner = None;
+        self.wb.runner = None;
     }
 
     fn runner_ui(&mut self, ui: &mut egui::Ui) {
         let (mut start, mut close, mut export) = (false, false, None);
         let (mut again, mut toggled) = (false, None);
-        let Some(view) = &mut self.runner else { return };
+        let Some(view) = &mut self.wb.runner else {
+            return;
+        };
         let options = view.options.clone();
         let running = view.run.as_ref().is_some_and(RunState::running);
         // The tree may have changed since the pane opened: new requests join at the end.
-        let tree = tree_requests(&self.tree, &view.scope);
+        let tree = tree_requests(&self.wb.tree, &view.scope);
         view.order = run_order(&tree, &view.order);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -7226,10 +7180,10 @@ impl App {
             });
         });
         if view.options != options {
-            let key = self.ws.key(&view.scope);
+            let key = self.wb.ws.key(&view.scope);
             match view.options == RunOptions::default() {
-                true => self.run_options.remove(&key),
-                false => self.run_options.insert(key, view.options.clone()),
+                true => self.wb.run_options.remove(&key),
+                false => self.wb.run_options.insert(key, view.options.clone()),
             };
         }
         if !view.error.is_empty() {
@@ -7241,7 +7195,7 @@ impl App {
                     let run = view.run.as_mut().expect("running");
                     run.abort.abort();
                     run.finished = Some(run.started.elapsed());
-                    self.status =
+                    self.wb.status =
                         t("Run cancelled; variable changes from it were discarded.").into();
                 }
             } else {
@@ -7290,23 +7244,23 @@ impl App {
             .size_range(180.0..=most);
         let changed = held(ui, "runner-order", panel, |ui| {
             ui.add_enabled_ui(!running, |ui| {
-                run_order_ui(ui, &mut view.order, &tree, &self.ws)
+                run_order_ui(ui, &mut view.order, &tree, &self.wb.ws)
             })
             .inner
         })
         .inner;
         if changed {
-            let key = self.ws.key(&view.scope);
+            let key = self.wb.ws.key(&view.scope);
             let as_tree = view
                 .order
                 .iter()
                 .map(|(p, _)| p)
                 .eq(tree.iter().map(|(p, _)| p));
             match as_tree && view.order.iter().all(|(_, on)| *on) {
-                true => self.run_orders.remove(&key),
+                true => self.wb.run_orders.remove(&key),
                 false => {
-                    let keys = view.order.iter().map(|(p, on)| (self.ws.key(p), *on));
-                    self.run_orders.insert(key, keys.collect())
+                    let keys = view.order.iter().map(|(p, on)| (self.wb.ws.key(p), *on));
+                    self.wb.run_orders.insert(key, keys.collect())
                 }
             };
         }
@@ -7382,7 +7336,7 @@ impl App {
         if close {
             self.close_runner();
         } else if start || again {
-            let view = self.runner.as_ref().expect("runner open");
+            let view = self.wb.runner.as_ref().expect("runner open");
             let setup = match (again, &view.run) {
                 (true, Some(run)) => run.setup.clone(),
                 _ => view.setup(),
@@ -7396,12 +7350,12 @@ impl App {
     /// The runner's results as JUnit XML: the ones it kept, which are every failure and
     /// the latest passes.
     fn export_run(&mut self, path: &Path) {
-        let Some(run) = self.runner.as_ref().and_then(|r| r.run.as_ref()) else {
+        let Some(run) = self.wb.runner.as_ref().and_then(|r| r.run.as_ref()) else {
             return;
         };
         let suites: String = run.items.iter().map(runner::junit_suite).collect();
         let (kept, shown) = (run.items.len(), path.display());
-        self.status = match std::fs::write(path, runner::junit(&suites)) {
+        self.wb.status = match std::fs::write(path, runner::junit(&suites)) {
             Ok(()) if kept < run.done => tf(
                 "Exported {} of {} results (the failures and the latest passes) to {}",
                 &[&kept, &run.done, &shown],
@@ -7414,28 +7368,28 @@ impl App {
     /// Changes show at once; they're kept when the window closes.
     fn settings_ui(&mut self, ctx: &egui::Context) {
         use crate::appearance::{DEFAULT_SIZE, SIZES, Theme};
-        if !self.settings {
+        if !self.wb.settings {
             // Closed some other way than its own close: what was typed under Network is dropped.
-            self.network_editor = None;
+            self.wb.network_editor = None;
             return;
         }
         // Why the system's script was skipped: what Windows is configured with says nothing
         // about whether it worked.
-        let skipped = (self.client.get()).and_then(|c| c.as_ref().ok()?.note.clone());
-        let (net_draft, net_now) = (&mut self.network_editor, &self.network);
+        let skipped = (self.wb.client.get()).and_then(|c| c.as_ref().ok()?.note.clone());
+        let (net_draft, net_now) = (&mut self.wb.network_editor, &self.wb.network);
         let mut apply_net = false;
         let families = self
             .font_families
             .get_or_insert_with(crate::appearance::families);
-        let a = &mut self.appearance;
-        let log_level = &mut self.log_level;
-        let forget_responses = &mut self.forget_responses;
+        let a = &mut self.wb.appearance;
+        let log_level = &mut self.wb.log_level;
+        let forget_responses = &mut self.wb.forget_responses;
         let mut open_logs = false;
-        let (updates, update) = (&mut self.updates, &self.update);
-        let (mcp_window, mcp_client) = (&mut self.mcp_window, &mut self.mcp_client);
-        let (bind_host, bind_port) = (&mut self.mcp_bind_host, &mut self.mcp_bind_port);
+        let (updates, update) = (&mut self.wb.updates, &self.wb.update);
+        let (mcp_window, mcp_client) = (&mut self.wb.mcp_window, &mut self.wb.mcp_client);
+        let (bind_host, bind_port) = (&mut self.wb.mcp_bind_host, &mut self.wb.mcp_bind_port);
         let mut rebind = false;
-        let serving = match &self.mcp {
+        let serving = match &self.wb.mcp {
             Some(Ok(host)) => Some(Ok((host.addr, host.token.clone()))),
             Some(Err(e)) => Some(Err(e.clone())),
             None => None,
@@ -7446,16 +7400,16 @@ impl App {
             "apitool-cli"
         };
         let cli = std::env::current_exe().map(|exe| exe.with_file_name(cli_name));
-        let root = self.ws.root.clone();
+        let root = self.wb.ws.root.clone();
         let mut copied = None;
-        let (remote, remote_token) = (&mut self.remote, &mut self.remote_token);
-        let (token_saved, syncing) = (self.remote_token_saved, self.syncing);
-        let remote_passphrase = &mut self.remote_passphrase;
-        let passphrase_saved = self.remote_passphrase_saved;
+        let (remote, remote_token) = (&mut self.wb.remote, &mut self.wb.remote_token);
+        let (token_saved, syncing) = (self.wb.remote_token_saved, self.wb.syncing);
+        let remote_passphrase = &mut self.wb.remote_passphrase;
+        let passphrase_saved = self.wb.remote_passphrase_saved;
         let mut sync_now = false;
         let mut close = false;
         let (mut check, mut install, mut restart) = (false, None, false);
-        let tab = &mut self.settings_tab;
+        let tab = &mut self.wb.settings_tab;
         let id = egui::Id::new("settings");
         let modal = egui::Modal::new(id).show(ctx, |ui| {
             // As wide as Network needs, on every tab: a width per tab moved the tabs.
@@ -7880,7 +7834,7 @@ impl App {
             footer_ends(ui, id, foot);
         });
         if let Some(copied) = copied {
-            self.status = copied;
+            self.wb.status = copied;
         }
         if open_logs
             && let Some(dir) = crate::logfile::path().and_then(|p| p.parent())
@@ -7890,27 +7844,31 @@ impl App {
         }
         // Not per keystroke: half a port number would bind somewhere else first.
         if rebind || close || modal.should_close() {
-            self.mcp_rebind = true;
+            self.wb.mcp_rebind = true;
         }
         if sync_now || close || modal.should_close() {
             let typed = [
                 (
                     crate::store::SYNC_TOKEN,
-                    &mut self.remote_token,
-                    &mut self.remote_token_saved,
+                    &mut self.wb.remote_token,
+                    &mut self.wb.remote_token_saved,
                 ),
                 (
                     crate::store::SYNC_PASSPHRASE,
-                    &mut self.remote_passphrase,
-                    &mut self.remote_passphrase_saved,
+                    &mut self.wb.remote_passphrase,
+                    &mut self.wb.remote_passphrase_saved,
                 ),
             ];
             for (name, value, saved) in typed.into_iter().filter(|(_, v, _)| !v.is_empty()) {
-                match self.ws.set_sync_secret(name, std::mem::take(value).trim()) {
+                match self
+                    .wb
+                    .ws
+                    .set_sync_secret(name, std::mem::take(value).trim())
+                {
                     Ok(()) => *saved = true,
                     Err(e) => {
                         let e = tf("Sync: {}", &[&e]);
-                        (self.status, self.failed) = (e.clone(), e);
+                        (self.wb.status, self.wb.failed) = (e.clone(), e);
                     }
                 }
             }
@@ -7920,24 +7878,26 @@ impl App {
             self.start_sync(ctx, None);
         }
         if close || modal.should_close() {
-            self.settings = false;
+            self.wb.settings = false;
             // Only Apply applies: a click outside closes too, and took a proxy picked on
             // the way to typing its URL.
-            if !apply_net && (self.network_editor.as_ref()).is_some_and(|n| *n != self.network) {
-                self.status = t("Network settings not applied: closed without Apply").into();
+            if !apply_net
+                && (self.wb.network_editor.as_ref()).is_some_and(|n| *n != self.wb.network)
+            {
+                self.wb.status = t("Network settings not applied: closed without Apply").into();
             }
         }
         if apply_net
-            && let Some(net) = &self.network_editor
-            && *net != self.network
+            && let Some(net) = &self.wb.network_editor
+            && *net != self.wb.network
         {
             // Saves the state too.
             self.apply_network(net.clone(), ctx);
         } else if close || modal.should_close() {
             self.save_state();
         }
-        if !self.settings {
-            self.network_editor = None;
+        if !self.wb.settings {
+            self.wb.network_editor = None;
         }
         if check {
             self.check_updates(ctx);
@@ -8366,77 +8326,83 @@ impl App {
     /// Asks for its name, in the folder last clicked in the tree, else beside the open
     /// request: where the user is working. The dialog can still pick another.
     fn new_request(&mut self) {
-        let beside = self.open.as_ref().and_then(|o| o.path.parent());
-        let dir = (self.tree_folder.clone())
+        let beside = self.wb.open.as_ref().and_then(|o| o.path.parent());
+        let dir = (self.wb.tree_folder.clone())
             .or_else(|| beside.map(Path::to_path_buf))
-            .unwrap_or_else(|| self.ws.collections());
-        self.dialog = Some(Dialog::name(NameKind::NewRequest(dir), ""));
+            .unwrap_or_else(|| self.wb.ws.collections());
+        self.wb.dialog = Some(Dialog::name(NameKind::NewRequest(dir), ""));
     }
 
     /// The last click was in the tree, and it's still in view.
     fn tree_focused(&self) -> bool {
-        self.tree_focus && self.sidebar_shown() && !self.show_history
+        self.wb.tree_focus && self.sidebar_shown() && !self.wb.show_history
     }
 
     /// Whether the sidebar is laid out: not when hidden, nor while `crowded`.
     fn sidebar_shown(&self) -> bool {
-        !self.hide_sidebar && !self.crowded
+        !self.wb.hide_sidebar && !self.crowded
     }
 
     /// Whether the code panel is laid out this frame: asked for, and a request is what
     /// the main area shows (`main_area`'s own order of what it shows).
     fn code_beside(&self) -> bool {
-        let page = self.capture_shown
-            || self.runner.is_some() && self.runner_shown
-            || self.folder_shown && self.folder_editor().is_some();
-        self.code && !page && self.open.is_some()
+        let page = self.wb.capture_shown
+            || self.wb.runner.is_some() && self.wb.runner_shown
+            || self.wb.folder_shown && self.folder_editor().is_some();
+        self.wb.code && !page && self.wb.open.is_some()
     }
 
     /// What F2 and Delete are for: the folder last clicked, while the tree has the focus,
     /// else the open request.
     fn tree_target(&self) -> Option<PathBuf> {
-        let folder = self.tree_folder.clone().filter(|_| self.tree_focused());
+        let folder = self.wb.tree_folder.clone().filter(|_| self.tree_focused());
         // Else what's in front: the folder page shown, not the request behind it.
-        let page = self.folder_editor().filter(|_| self.folder_shown);
+        let page = self.folder_editor().filter(|_| self.wb.folder_shown);
         folder
             .or_else(|| page.map(|ed| ed.dir.clone()))
-            .or_else(|| self.open.as_ref().map(|o| o.path.clone()))
+            .or_else(|| self.wb.open.as_ref().map(|o| o.path.clone()))
     }
 
     fn act(&mut self, action: Action) {
         log::debug!("action {action:?}");
-        let root = self.ws.collections();
+        let root = self.wb.ws.collections();
         match action {
             Action::NewRequest => self.new_request(),
-            Action::NewFolder => self.dialog = Some(Dialog::name(NameKind::NewFolder(root), "")),
-            Action::NewEnv => self.dialog = Some(Dialog::name(NameKind::NewEnv, "")),
+            Action::NewFolder => self.wb.dialog = Some(Dialog::name(NameKind::NewFolder(root), "")),
+            Action::NewEnv => self.wb.dialog = Some(Dialog::name(NameKind::NewEnv, "")),
             Action::Globals => self.open_env_editor(None, &[]),
             Action::RunCollection => self.open_runner(root),
             Action::Capture => {
-                (self.capture_shown, self.runner_shown, self.folder_shown) = (true, false, false)
+                (
+                    self.wb.capture_shown,
+                    self.wb.runner_shown,
+                    self.wb.folder_shown,
+                ) = (true, false, false)
             }
             Action::ImportAny => {
-                self.dialog = Some(Dialog::Paste {
+                self.wb.dialog = Some(Dialog::Paste {
                     text: String::new(),
                     note: String::new(),
                 });
             }
-            Action::Network => (self.settings, self.settings_tab) = (true, SettingsTab::Network),
-            Action::Cookies => self.cookie_manager = true,
+            Action::Network => {
+                (self.wb.settings, self.wb.settings_tab) = (true, SettingsTab::Network)
+            }
+            Action::Cookies => self.wb.cookie_manager = true,
             Action::Sidebar => {
-                self.hide_sidebar = !self.hide_sidebar;
+                self.wb.hide_sidebar = !self.wb.hide_sidebar;
                 self.save_state();
             }
             Action::SideBySide => {
-                self.side_by_side = !self.side_by_side;
+                self.wb.side_by_side = !self.wb.side_by_side;
                 self.save_state();
             }
             Action::Response => {
-                self.hide_response = !self.hide_response;
+                self.wb.hide_response = !self.wb.hide_response;
                 self.save_state();
             }
-            Action::Settings => self.settings = true,
-            Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
+            Action::Settings => self.wb.settings = true,
+            Action::Shortcuts => self.wb.dialog = Some(Dialog::Shortcuts),
         }
     }
 }
@@ -15326,7 +15292,7 @@ mod ui_tests {
         ws.save_env(Some("prod"), &[shared], &[secret]).unwrap();
         let mut h = harness(ws);
         h.state_mut().set_env(Some("prod".into()));
-        h.state_mut().quick_look = true;
+        h.state_mut().wb.quick_look = true;
         h.run();
         let seen = |h: &Harness<'_, App>, v: &str| {
             (h.get_all_by_role(Role::TextInput))
@@ -15370,9 +15336,9 @@ mod ui_tests {
         h.run();
         h.get_by_label("Edit prod").click();
         h.run();
-        let editing = h.state().env_editor.as_ref().map(|e| e.env.clone());
+        let editing = h.state().wb.env_editor.as_ref().map(|e| e.env.clone());
         assert_eq!(editing, Some(Some("prod".into())));
-        assert_eq!(h.state().active_env, None);
+        assert_eq!(h.state().wb.active_env, None);
     }
 
     #[test]
@@ -15385,9 +15351,9 @@ mod ui_tests {
         type_into(&mut h, 0, "dev");
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         assert!(
-            h.state().env_editor.is_some(),
+            h.state().wb.env_editor.is_some(),
             "the same Enter must not also save and close the new editor"
         );
         shot(&mut h, "02-env-editor");
@@ -15398,14 +15364,14 @@ mod ui_tests {
         shot(&mut h, "03-env-typed");
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().env_editor.is_none());
-        assert_eq!(h.state().vars.get("host"), Some(&host));
+        assert!(h.state().wb.env_editor.is_none());
+        assert_eq!(h.state().wb.vars.get("host"), Some(&host));
 
         button(&h, "New collection").click();
         h.run();
         h.key_press(Key::Escape);
         h.run();
-        assert!(h.state().dialog.is_none() && h.state().tree.is_empty());
+        assert!(h.state().wb.dialog.is_none() && h.state().wb.tree.is_empty());
 
         // The toolbar's, not the one in the empty tree.
         h.get_all_by_label("New request").next().unwrap().click();
@@ -15415,14 +15381,14 @@ mod ui_tests {
         h.run();
         // The URL bar is the first text field of the request editor.
         type_into(&mut h, 0, "{{host}}/x");
-        assert_eq!(h.state().open.as_ref().unwrap().draft.url, "{{host}}/x");
+        assert_eq!(h.state().wb.open.as_ref().unwrap().draft.url, "{{host}}/x");
         assert!(h.query_by_label_contains("Undefined").is_none());
         h.get_by_label("Send").click();
         wait(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
         shot(&mut h, "04-sent");
-        let shown = h.state().response.as_ref().unwrap();
+        let shown = h.state().wb.response.as_ref().unwrap();
         let view = shown.result.as_ref().expect("request should succeed");
         assert!(
             view.text.to_lowercase().starts_with("get /x http/1.1"),
@@ -15471,8 +15437,11 @@ mod ui_tests {
         // Ctrl+S saves the environment, not the request behind the editor.
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
-        assert!(h.state().env_editor.is_none());
-        assert_eq!(h.state().vars.get("host").map(String::as_str), Some("abc"));
+        assert!(h.state().wb.env_editor.is_none());
+        assert_eq!(
+            h.state().wb.vars.get("host").map(String::as_str),
+            Some("abc")
+        );
 
         // Close never silently throws typed variables away.
         h.get_by_label("Edit").click();
@@ -15480,11 +15449,11 @@ mod ui_tests {
         typed(&mut h, "tmp");
         h.get_by_label("Close").click();
         h.run();
-        assert!(h.state().env_editor.is_some(), "first Close only warns");
+        assert!(h.state().wb.env_editor.is_some(), "first Close only warns");
         h.get_by_label("Discard changes").click();
         h.run();
-        assert!(h.state().env_editor.is_none());
-        assert!(!h.state().vars.contains_key("tmp"));
+        assert!(h.state().wb.env_editor.is_none());
+        assert!(!h.state().wb.vars.contains_key("tmp"));
     }
 
     /// The VDI case: WPAD found an intranet page, so requests go out directly. Network
@@ -15501,8 +15470,8 @@ mod ui_tests {
                    out directly (as in a browser).\nPAC script: not JavaScript";
         clients.note = Some(why.into());
         let client = tokio::sync::OnceCell::new_with(Some(Ok(clients)));
-        h.state_mut().client = std::sync::Arc::new(client);
-        (h.state_mut().settings, h.state_mut().settings_tab) = (true, SettingsTab::Network);
+        h.state_mut().wb.client = std::sync::Arc::new(client);
+        (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, SettingsTab::Network);
         h.run();
         assert!(h.query_by_label(why).is_some());
         // Another mode picked in the dialog: its own hint, as the note is about System.
@@ -15524,12 +15493,12 @@ mod ui_tests {
         h.run();
         h.get_by_label("System proxy").click();
         h.run();
-        assert!(h.state().settings && h.state().settings_tab == SettingsTab::Network);
+        assert!(h.state().wb.settings && h.state().wb.settings_tab == SettingsTab::Network);
         shot(&mut h, "settings-network");
         h.get_by_label("None").click();
         h.run();
         assert_eq!(
-            h.state().network.proxy,
+            h.state().wb.network.proxy,
             ProxyMode::System,
             "not before Apply"
         );
@@ -15538,22 +15507,26 @@ mod ui_tests {
         assert_eq!(row("Apply"), row("Close"));
         h.get_by_label("Apply").click();
         h.run();
-        assert_eq!(h.state().network.proxy, ProxyMode::None);
+        assert_eq!(h.state().wb.network.proxy, ProxyMode::None);
         // Applying builds the clients off the UI thread and says so when done: wait, or its
         // word lands after Close's below (CI on Linux saw "Network settings applied").
-        wait_live(&mut h, |app| app.status.contains("applied"));
+        wait_live(&mut h, |app| app.wb.status.contains("applied"));
         h.get_by_label("Manual").click();
         h.run();
         h.get_by_label("Close").click();
         h.run();
-        assert!(!h.state().settings);
-        assert_eq!(h.state().network.proxy, ProxyMode::None, "Close drops it");
-        assert!(
-            h.state().status.contains("not applied"),
-            "{}",
-            h.state().status
+        assert!(!h.state().wb.settings);
+        assert_eq!(
+            h.state().wb.network.proxy,
+            ProxyMode::None,
+            "Close drops it"
         );
-        h.state_mut().settings = true;
+        assert!(
+            h.state().wb.status.contains("not applied"),
+            "{}",
+            h.state().wb.status
+        );
+        h.state_mut().wb.settings = true;
         h.run();
         assert!(
             h.get_by_label("None").accesskit_node().toggled()
@@ -15567,12 +15540,12 @@ mod ui_tests {
     #[test]
     fn settings_combos_say_what_they_set() {
         let mut h = harness(workspace("settings-labels"));
-        h.state_mut().settings = true;
+        h.state_mut().wb.settings = true;
         for (tab, label) in [
             (SettingsTab::Updates, "Check for updates"),
             (SettingsTab::Mcp, "Client"),
         ] {
-            h.state_mut().settings_tab = tab;
+            h.state_mut().wb.settings_tab = tab;
             h.run();
             // The environment picker behind the dialog is a combo too.
             let label = h.get_by_label(label).rect();
@@ -15596,12 +15569,12 @@ mod ui_tests {
             .unwrap();
         let mut h = harness(ws);
         let rect = |h: &Harness<'_, App>, l: &str| h.get_by_label(l).rect();
-        (h.state_mut().settings, h.state_mut().settings_tab) = (true, SettingsTab::Network);
+        (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, SettingsTab::Network);
         h.run();
         let (apply, close, first_tab) = (rect(&h, "Apply"), rect(&h, "Close"), rect(&h, "General"));
         // The first tab sits 2 px inside its segmented control, whose edge is the content's.
         assert!((apply.left() - first_tab.left()).abs() <= 2.0 && apply.right() < close.left());
-        h.state_mut().settings = false;
+        h.state_mut().wb.settings = false;
 
         h.state_mut().open_env_editor(Some("dev".into()), &[]);
         h.run();
@@ -15609,11 +15582,11 @@ mod ui_tests {
         let lefts: Vec<_> = order.iter().map(|l| rect(&h, l).left()).collect();
         assert!(lefts.is_sorted(), "{lefts:?}");
         assert!(rect(&h, "Delete environment").left() > rect(&h, "Close").right() + 40.0);
-        h.state_mut().env_editor = None;
+        h.state_mut().wb.env_editor = None;
 
         let url = reqwest::Url::parse("http://a.test/").unwrap();
-        h.state().cookies.set(&url, "sid", "1").unwrap();
-        h.state_mut().cookie_manager = true;
+        h.state().wb.cookies.set(&url, "sid", "1").unwrap();
+        h.state_mut().wb.cookie_manager = true;
         h.run();
         assert!(rect(&h, "Clear all").left() > rect(&h, "Close").right() + 40.0);
     }
@@ -15636,15 +15609,15 @@ mod ui_tests {
         // Escape is the question's: the editor under it stays.
         h.key_press(Key::Escape);
         h.run();
-        assert!(h.state().dialog.is_none() && h.state().env_editor.is_some());
-        assert!(h.state().envs.contains(&"dev".to_owned()));
+        assert!(h.state().wb.dialog.is_none() && h.state().wb.env_editor.is_some());
+        assert!(h.state().wb.envs.contains(&"dev".to_owned()));
         h.get_by_label("Delete environment").click();
         h.run();
         button(&h, "Delete dev").click();
         h.run();
-        assert!(h.state().env_editor.is_none());
-        assert!(!h.state().envs.contains(&"dev".to_owned()));
-        assert_eq!(h.state().active_env, None, "no longer active");
+        assert!(h.state().wb.env_editor.is_none());
+        assert!(!h.state().wb.envs.contains(&"dev".to_owned()));
+        assert_eq!(h.state().wb.active_env, None, "no longer active");
     }
 
     #[test]
@@ -15692,9 +15665,9 @@ mod ui_tests {
             ("dev", vec![host, port], vec![token])
         );
         h.run();
-        assert_eq!(h.state().status, "Copied dev as a Postman environment");
+        assert_eq!(h.state().wb.status, "Copied dev as a Postman environment");
         assert!(
-            h.state().env_editor.is_some(),
+            h.state().wb.env_editor.is_some(),
             "copying doesn't close the editor"
         );
     }
@@ -15719,12 +15692,13 @@ mod ui_tests {
         // The environment's value only stands in until the collection sets its own: set
         // where the request lives, that one is meant for it.
         let env = [KeyValue::new("base", "http://127.0.0.1:1")];
-        h.state().ws.save_env(Some("dev"), &env, &[]).unwrap();
+        h.state().wb.ws.save_env(Some("dev"), &env, &[]).unwrap();
         h.state_mut().set_env(Some("dev".into()));
         h.run();
         assert!(h.query_by_label_contains("Undefined").is_none());
         let draft = KeyValue::new("X-Draft", "1");
         h.state_mut()
+            .wb
             .open
             .as_mut()
             .unwrap()
@@ -15759,14 +15733,15 @@ mod ui_tests {
         h.get_by_label("Close the folder settings").click();
         h.run();
         assert!(h.query_by_label_contains("Undefined").is_none());
-        let open = h.state().open.as_ref().unwrap();
+        let open = h.state().wb.open.as_ref().unwrap();
         assert!(open.draft.headers.contains(&draft), "unsaved edits kept");
         let base = h.state().all_vars()["base"].clone();
         assert!(!base.ends_with(":1"), "the collection's base wins: {base}");
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
+        wait(&mut h, |app| app.wb.response.is_some());
         let shown = h
             .state()
+            .wb
             .response
             .as_ref()
             .unwrap()
@@ -15791,7 +15766,7 @@ mod ui_tests {
         h.run();
         let tabs = |h: &Harness<'_, App>| -> Vec<String> {
             let name = |t: &Tab| h.state().name_of(&t.path);
-            h.state().tabs.iter().map(name).collect()
+            h.state().wb.tabs.iter().map(name).collect()
         };
         h.get_by_label("a").click();
         h.run();
@@ -15804,7 +15779,7 @@ mod ui_tests {
         h.get_all_by_label("c").next().unwrap().click();
         h.run();
         assert_eq!(tabs(&h), ["b", "c"]);
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         // Its tab keeps the unsaved dot while c is in front.
         assert_eq!(painted_dots(&h, ORANGE).len(), 1);
         h.get_all_by_label("b").last().unwrap().click();
@@ -15828,14 +15803,14 @@ mod ui_tests {
         h.run();
         assert_eq!(tabs(&h), ["c"]);
         assert_eq!(
-            h.state().ws.load_request(&b).unwrap().url,
+            h.state().wb.ws.load_request(&b).unwrap().url,
             "",
             "file untouched"
         );
         // A clean tab closes without asking.
         h.key_press_modifiers(Modifiers::COMMAND, Key::W);
         h.run();
-        assert!(h.state().tabs.is_empty() && h.state().open.is_none());
+        assert!(h.state().wb.tabs.is_empty() && h.state().wb.open.is_none());
     }
 
     /// Quitting doesn't ask about unsaved edits: they are kept, a background tab's too,
@@ -15866,27 +15841,27 @@ mod ui_tests {
         ];
         // The while after the edit, nearly over: written now, rather than frame after
         // frame drawn until the moment comes.
-        h.state_mut().drafts_due = Some(Instant::now() + Duration::from_millis(200));
+        h.state_mut().wb.drafts_due = Some(Instant::now() + Duration::from_millis(200));
         h.run();
-        assert_eq!(urls(h.state().ws.load_drafts()), both);
+        assert_eq!(urls(h.state().wb.ws.load_drafts()), both);
 
         type_into(&mut h, 0, "/more");
         let close = &mut h.input_mut().viewports;
         let root_view = close.entry(egui::ViewportId::ROOT).or_default();
         root_view.events.push(egui::ViewportEvent::Close);
         h.run();
-        assert!(h.state().dialog.is_none(), "quitting asks nothing");
+        assert!(h.state().wb.dialog.is_none(), "quitting asks nothing");
         let more = "http://b-edited/more".to_owned();
         let kept = [both[0].clone(), (b.clone(), more.clone())];
-        assert_eq!(urls(h.state().ws.load_drafts()), kept);
+        assert_eq!(urls(h.state().wb.ws.load_drafts()), kept);
         drop(h);
 
         let mut h = harness(Workspace::open(root.clone()).unwrap());
         h.run();
         assert_eq!(draft(&h).url, more);
-        assert!(h.state().open.as_ref().unwrap().dirty());
+        assert!(h.state().wb.open.as_ref().unwrap().dirty());
         assert_eq!(
-            h.state().ws.load_request(&b).unwrap().url,
+            h.state().wb.ws.load_request(&b).unwrap().url,
             "",
             "file untouched"
         );
@@ -15897,7 +15872,7 @@ mod ui_tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
         h.state_mut().keep_drafts();
-        assert_eq!(urls(h.state().ws.load_drafts()), [(b, more)]);
+        assert_eq!(urls(h.state().wb.ws.load_drafts()), [(b, more)]);
     }
 
     /// A preview tab in use is kept as a normal one: the next request clicked took the
@@ -15929,12 +15904,12 @@ mod ui_tests {
         h.run();
         h.state_mut().activate(socket.clone(), false);
         h.run();
-        assert!(h.state().tabs[0].preview, "a plain click previews");
+        assert!(h.state().wb.tabs[0].preview, "a plain click previews");
         h.get_by_label("Connect").click();
-        wait_live(&mut h, |app| app.stream.as_ref().is_some_and(|s| s.live));
+        wait_live(&mut h, |app| app.wb.stream.as_ref().is_some_and(|s| s.live));
         h.state_mut().activate(other.clone(), false);
         h.run();
-        let tabs: Vec<_> = h.state().tabs.iter().map(|t| t.path.clone()).collect();
+        let tabs: Vec<_> = h.state().wb.tabs.iter().map(|t| t.path.clone()).collect();
         assert_eq!(tabs, [socket, other]);
     }
 
@@ -16034,7 +16009,7 @@ mod ui_tests {
         for _ in 0..60 {
             h.step();
         }
-        assert_eq!(h.state().open.as_ref().unwrap().path, paths[5]);
+        assert_eq!(h.state().wb.open.as_ref().unwrap().path, paths[5]);
         assert!(shown(&h, 5), "picked from the list: {:?}", tab(&h, 5));
         assert!(h.query_by_label("Open tabs").is_some());
     }
@@ -16052,11 +16027,11 @@ mod ui_tests {
             h.state_mut().activate(paths[name].clone(), true);
             h.run();
         }
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://edited".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://edited".into();
         h.run();
         let tabs = |h: &Harness<'_, App>| -> Vec<String> {
             let name = |t: &Tab| h.state().name_of(&t.path);
-            h.state().tabs.iter().map(name).collect()
+            h.state().wb.tabs.iter().map(name).collect()
         };
         // The tree's label comes first, then the tab's (the active one's title is a third).
         let menu = |h: &mut Harness<'_, App>, tab: &str, item: &str| {
@@ -16073,8 +16048,8 @@ mod ui_tests {
         // Bulk closing never asks, so the edited tab stays and the status bar says why.
         menu(&mut h, "c", "Close other tabs");
         assert_eq!(tabs(&h), ["b", "c"]);
-        assert!(h.state().dialog.is_none());
-        assert_eq!(h.state().status, "1 tab with unsaved edits left open");
+        assert!(h.state().wb.dialog.is_none());
+        assert_eq!(h.state().wb.status, "1 tab with unsaved edits left open");
         menu(&mut h, "c", "Duplicate request");
         assert!(tabs(&h).contains(&"c copy".to_owned()), "{:?}", tabs(&h));
         menu(&mut h, "c copy", "Close all tabs");
@@ -16092,13 +16067,13 @@ mod ui_tests {
         assert_eq!(tabs(&h), ["b", "c copy", "c"]);
         reopen(&mut h);
         assert_eq!(tabs(&h), ["a", "b", "c copy", "c"]);
-        assert_eq!(h.state().open.as_ref().unwrap().path, paths["a"]);
+        assert_eq!(h.state().wb.open.as_ref().unwrap().path, paths["a"]);
         // A request deleted since is passed over for the tab closed before it.
         h.state_mut().activate(paths["c"].clone(), false);
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::W);
         h.run();
-        h.state().ws.delete(&paths["c"]).unwrap();
+        h.state().wb.ws.delete(&paths["c"]).unwrap();
         reopen(&mut h);
         assert_eq!(tabs(&h), ["a", "b", "c copy", "d"]);
     }
@@ -16158,7 +16133,10 @@ mod ui_tests {
             r.top() > p.bottom(),
             "stacked: the response is under the request"
         );
-        assert!(h.state().ws.load_state().stacked, "kept for the next start");
+        assert!(
+            h.state().wb.ws.load_state().stacked,
+            "kept for the next start"
+        );
         assert!(!lit(&h, "Side by side") && lit(&h, "Response below"));
         button(&h, "Response below").click();
         h.run();
@@ -16171,7 +16149,7 @@ mod ui_tests {
         h.run();
         h.run();
         let (p, r) = rects(&h);
-        assert!(h.state().side_by_side);
+        assert!(h.state().wb.side_by_side);
         assert!(r.top() > p.bottom(), "narrow: stacked {p:?} {r:?}");
         let greyed =
             |h: &Harness<'_, App>| button(h, "Side by side").accesskit_node().is_disabled();
@@ -16206,7 +16184,7 @@ mod ui_tests {
     }
 
     fn draft<'h>(h: &'h Harness<'_, App>) -> &'h Request {
-        &h.state().open.as_ref().unwrap().draft
+        &h.state().wb.open.as_ref().unwrap().draft
     }
 
     /// 11-02: in a script, VS Code's keys act on the script, ahead of the app's own that
@@ -16216,8 +16194,9 @@ mod ui_tests {
     #[test]
     fn script_editor_keys_come_before_the_apps() {
         let mut h = with_request("editor-keys");
-        (h.state_mut().req_tab, h.state_mut().script_tab) = (ReqTab::Scripts, ScriptTab::Post);
-        h.state_mut().open.as_mut().unwrap().draft.tests = "a\nb".into();
+        (h.state_mut().wb.req_tab, h.state_mut().wb.script_tab) =
+            (ReqTab::Scripts, ScriptTab::Post);
+        h.state_mut().wb.open.as_mut().unwrap().draft.tests = "a\nb".into();
         h.run();
         let id = egui::Id::new("tests-script");
         h.ctx.memory_mut(|m| m.request_focus(id));
@@ -16225,11 +16204,17 @@ mod ui_tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
         h.run();
         assert_eq!(draft(&h).tests, "a\n// b");
-        assert!(h.state().dialog.is_none(), "⌘/ in a script isn't Shortcuts");
+        assert!(
+            h.state().wb.dialog.is_none(),
+            "⌘/ in a script isn't Shortcuts"
+        );
         h.key_press_modifiers(SHIFT_COMMAND, Key::K);
         h.run();
         assert_eq!(draft(&h).tests, "a");
-        assert!(h.state().dialog.is_none(), "⇧⌘K in a script isn't Switch");
+        assert!(
+            h.state().wb.dialog.is_none(),
+            "⇧⌘K in a script isn't Switch"
+        );
         h.key_press_modifiers(Modifiers::ALT.plus(Modifiers::SHIFT), Key::ArrowUp);
         h.run();
         assert_eq!(draft(&h).tests, "a\na");
@@ -16248,7 +16233,7 @@ mod ui_tests {
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
         h.run();
-        assert!(matches!(h.state().dialog, Some(Dialog::Shortcuts)));
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::Shortcuts)));
     }
 
     /// A newer release is pointed at from the status bar and offered in Settings; the
@@ -16264,13 +16249,14 @@ mod ui_tests {
             archive: None,
         };
         h.state()
+            .wb
             .tx
             .send(Msg::Latest(Ok(release("999.0.0"))))
             .unwrap();
         h.run();
         h.get_by_label("Update").click();
         h.run();
-        assert!(h.state().settings);
+        assert!(h.state().wb.settings);
         h.get_by_label("999.0.0 is available");
         shot(&mut h, "update-available");
         assert!(
@@ -16279,6 +16265,7 @@ mod ui_tests {
         );
 
         h.state()
+            .wb
             .tx
             .send(Msg::Latest(Ok(release(CURRENT))))
             .unwrap();
@@ -16303,8 +16290,8 @@ mod ui_tests {
         type_into(&mut h, 0, "Shop");
         h.key_press(Key::Enter);
         h.run();
-        let shop = h.state().ws.collections().join("Shop");
-        let tree = &h.state().tree;
+        let shop = h.state().wb.ws.collections().join("Shop");
+        let tree = &h.state().wb.tree;
         assert!(matches!(&tree[..], [Node::Folder { path, .. }] if *path == shop));
         shot(&mut h, "collection");
     }
@@ -16316,10 +16303,10 @@ mod ui_tests {
     fn the_workspace_files_follow_the_window_in_and_out() {
         // Not "sync": that folder is the GitHub sync test's, wiped here if both run at once.
         let mut h = with_request("files-sync");
-        let root = h.state().ws.root.clone();
+        let root = h.state().wb.ws.root.clone();
         // The request's file is named by its id, as its path is.
         let (file, env) = (
-            h.state().open.as_ref().unwrap().path.clone(),
+            h.state().wb.open.as_ref().unwrap().path.clone(),
             root.join("environments/dev.toml"),
         );
         let read = || std::fs::read_to_string(&file).unwrap();
@@ -16338,7 +16325,7 @@ mod ui_tests {
         std::fs::remove_file(&env).unwrap();
         focus(&mut h, true);
         assert_eq!(draft(&h).url, "http://pulled.test");
-        assert!(h.state().envs.is_empty(), "deleted by the pull");
+        assert!(h.state().wb.envs.is_empty(), "deleted by the pull");
 
         std::fs::write(&file, "url = 'http://theirs.test'\n").unwrap();
         type_into(&mut h, 0, "/ours");
@@ -16351,7 +16338,7 @@ mod ui_tests {
         h.get_by_label("Use the files").click();
         h.run();
         assert_eq!(draft(&h).url, "http://theirs.test");
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
     }
 
     #[derive(Debug)]
@@ -16374,9 +16361,9 @@ mod ui_tests {
         let mut h = with_request("postman");
         // The multipart editor behind the dialog takes dropped files too, but not this one.
         let parts = Body::Multipart { parts: Vec::new() };
-        h.state_mut().open.as_mut().unwrap().draft.body = parts.clone();
-        h.state_mut().req_tab = ReqTab::Body;
-        let file = h.state().ws.root.join("shop.postman_collection.json");
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = parts.clone();
+        h.state_mut().wb.req_tab = ReqTab::Body;
+        let file = h.state().wb.ws.root.join("shop.postman_collection.json");
         let shop = r#"{ "info": { "name": "Shop" }, "item": [
             { "name": "list", "request": { "method": "GET", "url": "{{base}}/items" } },
             { "name": "signed", "request": { "method": "GET", "url": "{{base}}/s",
@@ -16390,9 +16377,9 @@ mod ui_tests {
             .push(std::sync::Arc::new(Dropped(file)));
         h.run();
         let app = h.state();
-        let shop = app.ws.collections().join("Shop");
-        assert_eq!(app.ws.load_requests_in(&shop, None).unwrap().len(), 2);
-        let Some(Dialog::Paste { note, .. }) = &app.dialog else {
+        let shop = app.wb.ws.collections().join("Shop");
+        assert_eq!(app.wb.ws.load_requests_in(&shop, None).unwrap().len(), 2);
+        let Some(Dialog::Paste { note, .. }) = &app.wb.dialog else {
             panic!("the dialog stays to say what didn't come over");
         };
         assert!(note.contains("signed: asap auth"), "{note}");
@@ -16402,7 +16389,7 @@ mod ui_tests {
         // hold this machine's secrets by now.
         let env = r#"{ "name": "Prod", "values": [{ "key": "host", "value": "h" }] }"#;
         for _ in 0..2 {
-            h.state_mut().dialog = Some(Dialog::Paste {
+            h.state_mut().wb.dialog = Some(Dialog::Paste {
                 text: env.into(),
                 note: String::new(),
             });
@@ -16411,30 +16398,33 @@ mod ui_tests {
             h.run_steps(2);
             h.get_by_label("Import").click();
             h.run();
-            let note = match &h.state().dialog {
+            let note = match &h.state().wb.dialog {
                 Some(Dialog::Paste { note, .. }) => Some(note.as_str()),
                 _ => None,
             };
             assert_eq!(note, None, "nothing to report closes it");
         }
-        assert_eq!(h.state().envs, ["dev", "Prod", "Prod copy"]);
+        assert_eq!(h.state().wb.envs, ["dev", "Prod", "Prod copy"]);
 
         // Insomnia keeps its environments in the collection's export; they arrive with it,
         // under the same never-replace rule.
         let insomnia = "type: collection.insomnia.rest/5.0\nname: Ins\ncollection: []\n\
                         environments:\n  subEnvironments:\n    - name: Prod\n      data: {a: b}\n";
-        h.state_mut().dialog = Some(Dialog::Paste {
+        h.state_mut().wb.dialog = Some(Dialog::Paste {
             text: insomnia.into(),
             note: String::new(),
         });
         h.run_steps(2);
         h.get_by_label("Import").click();
         h.run();
-        assert_eq!(h.state().envs, ["dev", "Prod", "Prod copy", "Prod copy 2"]);
+        assert_eq!(
+            h.state().wb.envs,
+            ["dev", "Prod", "Prod copy", "Prod copy 2"]
+        );
         assert!(
-            h.state().status.ends_with("and 1 environment"),
+            h.state().wb.status.ends_with("and 1 environment"),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
     }
 
@@ -16443,7 +16433,7 @@ mod ui_tests {
     #[test]
     fn a_postman_v3_folder_dropped_on_the_dialog_is_imported() {
         let mut h = with_request("postman-v3");
-        let dir = h.state().ws.root.with_extension("native-git");
+        let dir = h.state().wb.ws.root.with_extension("native-git");
         let files = [
             (
                 "postman/collections/Orders/List.request.yaml",
@@ -16472,18 +16462,22 @@ mod ui_tests {
             .push(std::sync::Arc::new(Dropped(dir.clone())));
         h.run();
         let app = h.state();
-        assert!(app.dialog.is_none(), "everything came over");
-        let orders = app.ws.collections().join("Orders");
-        assert_eq!(app.ws.load_requests_in(&orders, None).unwrap().len(), 1);
-        assert!(app.envs.contains(&"Stage".to_owned()), "{:?}", app.envs);
-        let (globals, _) = app.ws.load_env(None).unwrap();
+        assert!(app.wb.dialog.is_none(), "everything came over");
+        let orders = app.wb.ws.collections().join("Orders");
+        assert_eq!(app.wb.ws.load_requests_in(&orders, None).unwrap().len(), 1);
+        assert!(
+            app.wb.envs.contains(&"Stage".to_owned()),
+            "{:?}",
+            app.wb.envs
+        );
+        let (globals, _) = app.wb.ws.load_env(None).unwrap();
         assert!(
             globals
                 .iter()
                 .any(|kv| kv.key == "team" && kv.value == "red")
         );
         assert_eq!(
-            app.status,
+            app.wb.status,
             "Imported 1 requests into \"Orders\" and 1 environment and 1 globals"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -16492,26 +16486,29 @@ mod ui_tests {
     #[test]
     fn duplicate_opens_a_copy_of_what_is_saved() {
         let mut h = with_request("duplicate");
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://unsaved.test".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://unsaved.test".into();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::D);
         h.run();
         let app = h.state();
-        let open = app.open.as_ref().unwrap();
-        assert_eq!(app.ws.display_name(&open.path), "r copy");
+        let open = app.wb.open.as_ref().unwrap();
+        assert_eq!(app.wb.ws.display_name(&open.path), "r copy");
         assert_eq!(open.draft.url, "", "unsaved edits stay with the original");
-        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.wb.tabs.len(), 2);
         assert!(
-            app.tabs[0].parked.as_ref().is_some_and(|p| p.open.dirty()),
+            app.wb.tabs[0]
+                .parked
+                .as_ref()
+                .is_some_and(|p| p.open.dirty()),
             "the original keeps its edits"
         );
-        assert!(app.status.contains("r copy"), "{}", app.status);
+        assert!(app.wb.status.contains("r copy"), "{}", app.wb.status);
     }
 
     #[test]
     fn code_panel_shows_what_send_sends_and_keeps_the_language() {
         let mut h = with_request("code");
-        h.state_mut().open.as_mut().unwrap().draft.url = "{{host}}/items".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "{{host}}/items".into();
         button(&h, "Code").click();
         h.run();
         let snippet = |h: &Harness<'_, App>| {
@@ -16542,15 +16539,20 @@ mod ui_tests {
         );
         shot(&mut h, "code-panel");
         // A long line runs on, to be scrolled to, rather than breaking mid-URL at the edge.
-        h.state_mut().open.as_mut().unwrap().draft.url = "{{host}}/".to_owned() + &"x".repeat(400);
+        h.state_mut().wb.open.as_mut().unwrap().draft.url =
+            "{{host}}/".to_owned() + &"x".repeat(400);
         h.run();
         let widest = (h.get_all_by_role(Role::MultilineTextInput))
             .map(|n| n.rect().width())
             .fold(0.0, f32::max);
         assert!(widest > 1200.0, "wider than the window: {widest}");
-        let mut h = harness(h.state().ws.clone());
+        let mut h = harness(h.state().wb.ws.clone());
         h.run();
-        assert_eq!(h.state().code_lang, "Go (net/http)", "kept for next time");
+        assert_eq!(
+            h.state().wb.code_lang,
+            "Go (net/http)",
+            "kept for next time"
+        );
     }
 
     #[test]
@@ -16576,20 +16578,20 @@ mod ui_tests {
             h.event(egui::Event::Text(c.into()));
             h.run();
         }
-        assert_eq!(h.state().tree_filter, "LIST");
+        assert_eq!(h.state().wb.tree_filter, "LIST");
         h.get_by_label("list users");
         assert!(h.query_by_label("health").is_none());
         // Escape clears it, as in a search field.
         h.key_press(Key::Escape);
         h.run();
-        assert_eq!(h.state().tree_filter, "");
+        assert_eq!(h.state().wb.tree_filter, "");
         h.get_by_label("health");
     }
 
     #[test]
     fn bulk_edit_takes_pasted_lines_and_keeps_descriptions() {
         let mut h = with_request("bulk");
-        h.state_mut().open.as_mut().unwrap().draft.headers = vec![KeyValue {
+        h.state_mut().wb.open.as_mut().unwrap().draft.headers = vec![KeyValue {
             description: "who is asking".into(),
             ..KeyValue::new("x-user", "bob")
         }];
@@ -16634,22 +16636,22 @@ mod ui_tests {
         let mut h = harness(ws);
         h.state_mut().activate(r.clone(), true);
         h.run();
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://edited.test".into();
-        h.state_mut().dialog = Some(Dialog::name(NameKind::Rename(r.clone()), "old"));
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://edited.test".into();
+        h.state_mut().wb.dialog = Some(Dialog::name(NameKind::Rename(r.clone()), "old"));
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
         h.event(egui::Event::Text("new".into()));
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none(), "renamed");
+        assert!(h.state().wb.dialog.is_none(), "renamed");
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
-        let saved = h.state().ws.load_request(&r).unwrap();
+        let saved = h.state().wb.ws.load_request(&r).unwrap();
         assert_eq!(
             (saved.name.as_str(), saved.url.as_str()),
             ("new", "http://edited.test")
         );
-        assert_eq!(h.state().open.as_ref().unwrap().name(), "new");
+        assert_eq!(h.state().wb.open.as_ref().unwrap().name(), "new");
     }
 
     /// A folder's variable may be made of its collection's, and an environment's of a
@@ -16707,11 +16709,11 @@ mod ui_tests {
         let users = ws.create_folder(&api, "users").unwrap();
         let mut h = harness(ws);
         h.state_mut().open_folder_editor(api.clone());
-        (h.state_mut().folders[0].folder.vars).push(KeyValue::new("edited", "1"));
+        (h.state_mut().wb.folders[0].folder.vars).push(KeyValue::new("edited", "1"));
         h.state_mut().open_folder_editor(users.clone());
         h.run();
         let dirs = |h: &Harness<'_, App>| {
-            let folders = h.state().folders.iter();
+            let folders = h.state().wb.folders.iter();
             folders.map(|f| f.dir.clone()).collect::<Vec<_>>()
         };
         assert_eq!(dirs(&h), [api.clone(), users.clone()]);
@@ -16729,7 +16731,7 @@ mod ui_tests {
             .click();
         h.run();
         assert_eq!(dirs(&h), std::slice::from_ref(&api));
-        assert!(h.state().folder_shown);
+        assert!(h.state().wb.folder_shown);
         assert_eq!(h.state().folder_editor().unwrap().dir, api);
     }
 
@@ -16744,42 +16746,42 @@ mod ui_tests {
         h.state_mut().open_folder_editor(api.clone());
         h.run();
         // Sort requests, from the tree's menu, while the page is open.
-        let mut sorted = h.state().ws.load_folder(&api).unwrap();
+        let mut sorted = h.state().wb.ws.load_folder(&api).unwrap();
         (sorted.sort, sorted.descending) = (model::SortBy::Name, true);
-        h.state().ws.save_folder(&api, &sorted).unwrap();
+        h.state().wb.ws.save_folder(&api, &sorted).unwrap();
         let edit = |h: &mut Harness<'_, App>, key: &str| {
             let app = h.state_mut();
-            (app.folders[0].folder.vars).push(KeyValue::new(key, "1"));
+            (app.wb.folders[0].folder.vars).push(KeyValue::new(key, "1"));
             h.run();
         };
         edit(&mut h, "a");
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
-        let saved = h.state().ws.load_folder(&api).unwrap();
+        let saved = h.state().wb.ws.load_folder(&api).unwrap();
         assert_eq!(saved.vars, [KeyValue::new("a", "1")]);
         assert_eq!((saved.sort, saved.descending), (model::SortBy::Name, true));
 
         edit(&mut h, "b");
         h.get_by_label("Close the folder settings").click();
         h.run();
-        assert!(h.state().folders[0].confirm_discard, "asked");
+        assert!(h.state().wb.folders[0].confirm_discard, "asked");
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
         edit(&mut h, "c");
         h.get_by_label("Close the folder settings").click();
         h.run();
-        assert_eq!(h.state().folders.len(), 1, "asked again, not closed");
+        assert_eq!(h.state().wb.folders.len(), 1, "asked again, not closed");
 
         // Quitting asks the same, with the page brought to the front.
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
         edit(&mut h, "d");
-        h.state_mut().folder_shown = false;
+        h.state_mut().wb.folder_shown = false;
         let views = &mut h.input_mut().viewports;
         let root_view = views.entry(egui::ViewportId::ROOT).or_default();
         root_view.events.push(egui::ViewportEvent::Close);
         h.run();
-        assert!(h.state().folder_shown && h.state().folders[0].confirm_discard);
+        assert!(h.state().wb.folder_shown && h.state().wb.folders[0].confirm_discard);
     }
 
     /// While a folder page is in front, the keys act on it, not on the request hidden
@@ -16796,7 +16798,7 @@ mod ui_tests {
         h.run();
         h.key_press(Key::F2);
         h.run();
-        let renaming = match &h.state().dialog {
+        let renaming = match &h.state().wb.dialog {
             Some(Dialog::Name {
                 kind: NameKind::Rename(p),
                 ..
@@ -16804,19 +16806,19 @@ mod ui_tests {
             _ => panic!("no Rename dialog"),
         };
         assert_eq!(renaming, api);
-        h.state_mut().dialog = None;
+        h.state_mut().wb.dialog = None;
         h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
         h.run();
-        assert!(h.state().pending.is_empty(), "nothing sent");
+        assert!(h.state().wb.pending.is_empty(), "nothing sent");
         h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
         h.run();
-        assert!(!h.state().folder_shown, "at the request's tab");
+        assert!(!h.state().wb.folder_shown, "at the request's tab");
         h.state_mut().open_folder_editor(api.clone());
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::W);
         h.run();
-        assert!(h.state().folders.is_empty(), "the page closed");
-        assert_eq!(h.state().tabs.len(), 1, "the request's tab stays");
+        assert!(h.state().wb.folders.is_empty(), "the page closed");
+        assert_eq!(h.state().wb.tabs.len(), 1, "the request's tab stays");
     }
 
     /// The environment editor sits over a request: typing into its script goes into the
@@ -16825,10 +16827,10 @@ mod ui_tests {
     #[test]
     fn the_environment_editor_keeps_its_fields_and_escape_to_itself() {
         let mut h = with_request("env-over-request");
-        (h.state_mut().req_tab, h.state_mut().script_tab) = (ReqTab::Scripts, ScriptTab::Pre);
+        (h.state_mut().wb.req_tab, h.state_mut().wb.script_tab) = (ReqTab::Scripts, ScriptTab::Pre);
         h.state_mut().open_env_editor(Some("dev".into()), &[]);
         // Not the Variables tab's blank row: it isn't drawn on this one.
-        h.state_mut().env_editor.as_mut().unwrap().tab = FolderTab::Scripts;
+        h.state_mut().wb.env_editor.as_mut().unwrap().tab = FolderTab::Scripts;
         h.state_mut().focus_request = None;
         h.run();
         let id = egui::Id::new(("env", "pre-request-script"));
@@ -16837,25 +16839,25 @@ mod ui_tests {
         h.event(egui::Event::Text("x".into()));
         h.key_press(Key::Enter);
         h.run();
-        let ed = h.state().env_editor.as_ref().unwrap();
+        let ed = h.state().wb.env_editor.as_ref().unwrap();
         assert_eq!(ed.scope.pre_request, "x\n");
         assert_eq!(draft(&h).pre_request, "", "the request's untouched");
         h.key_press(Key::Escape);
         h.run();
         assert!(
-            h.state().env_editor.is_some(),
+            h.state().wb.env_editor.is_some(),
             "Escape left the script only"
         );
         h.key_press(Key::Escape);
         h.run();
-        let ed = h.state().env_editor.as_ref().unwrap();
+        let ed = h.state().wb.env_editor.as_ref().unwrap();
         assert!(ed.confirm_discard, "then asks before dropping the edit");
     }
 
     #[test]
     fn keyboard_reaches_new_request_and_the_url() {
         let mut h = with_request("keys");
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://old.test/x".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://old.test/x".into();
         h.run();
         // Like a browser's address bar: focused and selected, so typing replaces it.
         h.key_press_modifiers(Modifiers::COMMAND, Key::L);
@@ -16866,7 +16868,7 @@ mod ui_tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::N);
         h.run();
         assert!(matches!(
-            h.state().dialog,
+            h.state().wb.dialog,
             Some(Dialog::Name {
                 kind: NameKind::NewRequest(_),
                 ..
@@ -16880,16 +16882,20 @@ mod ui_tests {
         let sent = crate::http::tests::echo_server();
         type_into(&mut h, 0, &sent);
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
-        let entry = &h.state().history[0];
+        wait(&mut h, |app| app.wb.response.is_some());
+        let entry = &h.state().wb.history[0];
         assert_eq!((entry.display().as_str(), entry.status), ("r", 200));
-        let r = h.state().open.as_ref().unwrap().path.clone();
+        let r = h.state().wb.open.as_ref().unwrap().path.clone();
         assert_eq!(
             entry.path,
-            h.state().ws.key(&r),
+            h.state().wb.ws.key(&r),
             "kept by id, not by its name"
         );
-        assert_eq!(h.state().ws.load_history(), h.state().history, "persisted");
+        assert_eq!(
+            h.state().wb.ws.load_history(),
+            h.state().wb.history,
+            "persisted"
+        );
 
         // Edit after sending, then go back to what was sent.
         type_into(&mut h, 0, "/later");
@@ -16906,19 +16912,19 @@ mod ui_tests {
         h.get_by_label("Clear").click();
         h.run();
         assert!(matches!(
-            h.state().dialog,
+            h.state().wb.dialog,
             Some(Dialog::Confirm(Doomed::History))
         ));
         assert!(h.query_by_label_contains("Delete all 1 requests").is_some());
         h.get_by_label("Cancel").click();
         h.run();
-        assert_eq!(h.state().history.len(), 1, "Cancel clears nothing");
+        assert_eq!(h.state().wb.history.len(), 1, "Cancel clears nothing");
         h.get_by_label("Clear").click();
         h.run();
         button(&h, "Clear history").click();
         h.run();
-        assert!(h.state().dialog.is_none());
-        assert!(h.state().history.is_empty() && h.state().ws.load_history().is_empty());
+        assert!(h.state().wb.dialog.is_none());
+        assert!(h.state().wb.history.is_empty() && h.state().wb.ws.load_history().is_empty());
         assert!(
             h.query_by_label("Click to load what was sent.").is_none(),
             "no rows to click"
@@ -16939,11 +16945,11 @@ mod ui_tests {
             e.at -= secs_ago;
             e
         };
-        h.state_mut().history = vec![
+        h.state_mut().wb.history = vec![
             entry("users/list", "http://a/u", 7200),
             entry("orders/get", "http://b/orders/1", 0),
         ];
-        h.state_mut().show_history = true;
+        h.state_mut().wb.show_history = true;
         h.run();
         assert!(h.query_by_label("2 h ago").is_some() && h.query_by_label("just now").is_some());
         for step in 0..2 {
@@ -16960,10 +16966,10 @@ mod ui_tests {
             ["users/list", "orders/get"].map(|l| h.query_by_label(l).is_some())
         };
         assert_eq!(rows(&h), [false, true], "by URL, in any case");
-        h.state_mut().history_filter = "list".into();
+        h.state_mut().wb.history_filter = "list".into();
         h.run();
         assert_eq!(rows(&h), [true, false], "by name");
-        h.state_mut().history_filter = "nope".into();
+        h.state_mut().wb.history_filter = "nope".into();
         h.run();
         assert!(h.query_by_label("Nothing matches.").is_some());
     }
@@ -16980,11 +16986,11 @@ mod ui_tests {
         assert!(h.query_by_label("Keyboard shortcuts").is_some());
         assert!(h.query_by_label("Next tab").is_none());
         let send = |h: &mut Harness<'_, App>| {
-            h.state_mut().response = None;
+            h.state_mut().wb.response = None;
             h.get_by_label("Send").click();
-            wait(h, |app| app.response.is_some());
+            wait(h, |app| app.wb.response.is_some());
         };
-        h.state_mut().open.as_mut().unwrap().draft.url = format!("http://{addr}/");
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = format!("http://{addr}/");
         send(&mut h);
         h.get_by_label_contains("Headers (").click();
         h.run();
@@ -16993,14 +16999,14 @@ mod ui_tests {
         assert!(right <= 1200.0, "the header value runs off to {right}");
         send(&mut h);
         assert!(
-            h.state().resp_tab == RespTab::Headers,
+            h.state().wb.resp_tab == RespTab::Headers,
             "still reading the headers"
         );
 
         h.get_by_label("Cookies (1)").click();
         h.run();
         show_response(&mut h, "application/json", "{}".into());
-        assert!(h.state().resp_tab == RespTab::Body);
+        assert!(h.state().wb.resp_tab == RespTab::Body);
         // The response's Body comes after the request's.
         let body = h.get_all_by_label("Body").last().unwrap();
         let lit = body.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
@@ -17020,11 +17026,12 @@ mod ui_tests {
             )
         });
         let mut h = with_request("resend-filter");
-        h.state_mut().open.as_mut().unwrap().draft.url = format!("http://{addr}/");
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = format!("http://{addr}/");
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
+        wait(&mut h, |app| app.wb.response.is_some());
         fn view<'a>(h: &'a mut Harness<'_, App>) -> &'a mut ResponseView {
             h.state_mut()
+                .wb
                 .response
                 .as_mut()
                 .unwrap()
@@ -17038,7 +17045,7 @@ mod ui_tests {
         (v.find.open, v.find.query) = (true, "2".into());
         h.run();
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.history.len() == 2);
+        wait(&mut h, |app| app.wb.history.len() == 2);
         let v = view(&mut h);
         assert_eq!((v.text.as_str(), v.raw()), ("[\n  1,\n  2\n]", body));
         assert_eq!((v.find.open, v.find.query.as_str()), (true, "2"));
@@ -17051,7 +17058,7 @@ mod ui_tests {
         let mut h = with_request("fail-why");
         let chain = "error sending request for url (http://127.0.0.1:1/)\n  caused by: \
                      client error (Connect)\n  caused by: Connection refused (os error 61)";
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Err(chain.into()),
             tests: Vec::new(),
             logs: Vec::new(),
@@ -17063,10 +17070,10 @@ mod ui_tests {
 
         button(&h, "Load test").click();
         h.run();
-        assert!(h.state().load.is_some());
+        assert!(h.state().wb.load.is_some());
         h.get_by_label("Close").click();
         h.run();
-        assert!(h.state().load.is_none(), "back to the response");
+        assert!(h.state().wb.load.is_none(), "back to the response");
     }
 
     /// A send's failure is in the status bar too, red: the response pane shows only the
@@ -17076,10 +17083,10 @@ mod ui_tests {
     fn a_send_failure_is_in_the_status_bar_until_the_next_send() {
         let addr = crate::http::tests::serve(|_| ("200 OK".into(), "ok".into()));
         let mut h = with_request("send-fail-status");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         (d.url, d.pre_request) = (format!("http://{addr}/"), "\n\npm.nope();".into());
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
+        wait(&mut h, |app| app.wb.response.is_some());
         let why =
             "Pre-request script failed, request not sent: TypeError: not a function (line 3:4)";
         assert!(h.query_by_label(why).is_some());
@@ -17087,6 +17094,7 @@ mod ui_tests {
         assert_eq!(painted_color(&h, &status), Some(RED));
 
         h.state_mut()
+            .wb
             .open
             .as_mut()
             .unwrap()
@@ -17095,7 +17103,7 @@ mod ui_tests {
             .clear();
         h.get_by_label("Send").click();
         wait(&mut h, |app| {
-            app.response.as_ref().is_some_and(|s| s.result.is_ok())
+            app.wb.response.as_ref().is_some_and(|s| s.result.is_ok())
         });
         assert!(h.query_by_label(&status).is_none());
     }
@@ -17108,9 +17116,9 @@ mod ui_tests {
         let json = Body::Json {
             text: r#"{"a": 1}"#.into(),
         };
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         (d.method, d.body) = ("POST".into(), json.clone());
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         let pick = |h: &mut Harness<'_, App>, label: &str| {
             h.get_by_label(label).click();
@@ -17123,13 +17131,13 @@ mod ui_tests {
         let form = Body::Form {
             fields: vec![KeyValue::new("q", "1")],
         };
-        h.state_mut().open.as_mut().unwrap().draft.body = form.clone();
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = form.clone();
         pick(&mut h, "Multipart");
         pick(&mut h, "Form");
         assert_eq!(draft(&h).body, form);
         // JSON <-> Text still carries the text across: that's a content-type fix.
         pick(&mut h, "JSON");
-        if let Body::Json { text } = &mut h.state_mut().open.as_mut().unwrap().draft.body {
+        if let Body::Json { text } = &mut h.state_mut().wb.open.as_mut().unwrap().draft.body {
             *text = "plain".into();
         }
         pick(&mut h, "Text");
@@ -17148,15 +17156,15 @@ mod ui_tests {
     fn each_kind_shows_the_tabs_it_uses_and_drops_what_it_cannot_send() {
         let mut h = with_request("kind-tabs");
         let set = |h: &mut Harness<'_, App>, method: &str| {
-            h.state_mut().open.as_mut().unwrap().draft.method = method.into();
+            h.state_mut().wb.open.as_mut().unwrap().draft.method = method.into();
             h.run();
         };
         let shows = |h: &Harness<'_, App>, label: &str| h.query_by_label(label).is_some();
-        h.state_mut().req_tab = ReqTab::Scripts;
+        h.state_mut().wb.req_tab = ReqTab::Scripts;
         set(&mut h, "WS");
         assert!(!shows(&h, "Body") && !shows(&h, "Scripts") && !shows(&h, "Asserts"));
         assert!(
-            h.state().req_tab == ReqTab::Params,
+            h.state().wb.req_tab == ReqTab::Params,
             "off a tab it doesn't have"
         );
         set(&mut h, "MQTT");
@@ -17168,7 +17176,7 @@ mod ui_tests {
         assert!(!shows(&h, "Params"));
         // Nothing to call yet: Send waits for a method rather than failing on "".
         assert!(button(&h, "Send").accesskit_node().is_disabled());
-        h.state_mut().open.as_mut().unwrap().draft.rpc = "pkg.Svc/Get".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.rpc = "pkg.Svc/Get".into();
         h.run();
         assert!(!button(&h, "Send").accesskit_node().is_disabled());
         set(&mut h, "GRAPHQL");
@@ -17187,7 +17195,7 @@ mod ui_tests {
         // MQTT signs in with Basic only; Digest and NTLM need an HTTP challenge.
         let offered = |h: &mut Harness<'_, App>, method: &str| {
             set(h, method);
-            h.state_mut().req_tab = ReqTab::Auth;
+            h.state_mut().wb.req_tab = ReqTab::Auth;
             h.run();
             let combo = egui_kittest::kittest::By::new().role(Role::ComboBox);
             h.get(combo.value("Inherit from parent")).click();
@@ -17211,13 +17219,13 @@ mod ui_tests {
     #[test]
     fn mqtt_properties_wait_for_5_and_reset_keeps_the_topics() {
         let mut h = with_request("mqtt-props");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "MQTT".into();
         d.mqtt.topics = vec![model::Topic {
             filter: "a/#".into(),
             ..Default::default()
         }];
-        h.state_mut().req_tab = ReqTab::Properties;
+        h.state_mut().wb.req_tab = ReqTab::Properties;
         h.run();
         fn field<'h>(h: &'h Harness<'_, App>) -> egui_kittest::Node<'h> {
             let mut all = h.get_all_by_role(Role::TextInput);
@@ -17231,7 +17239,7 @@ mod ui_tests {
         // As wide as asked: the grid once squeezed it to 40 px.
         assert!(field(&h).rect().width() >= 240.0, "{:?}", field(&h).rect());
 
-        h.state_mut().req_tab = ReqTab::Settings;
+        h.state_mut().wb.req_tab = ReqTab::Settings;
         h.run();
         // Hints wrap: the Last will row's QoS and Retain pushed them past the edge.
         let hint = "Off: the broker keeps subscriptions and queued messages for this client ID";
@@ -17277,15 +17285,16 @@ mod ui_tests {
         });
         let mut h = with_request("cookies");
         let send = |h: &mut Harness<'_, App>, path: &str| {
-            h.state_mut().open.as_mut().unwrap().draft.url = format!("http://{addr}{path}");
-            h.state_mut().response = None;
+            h.state_mut().wb.open.as_mut().unwrap().draft.url = format!("http://{addr}{path}");
+            h.state_mut().wb.response = None;
             h.get_by_label("Send").click();
-            wait(h, |app| app.response.is_some());
+            wait(h, |app| app.wb.response.is_some());
         };
         send(&mut h, "/login");
         send(&mut h, "/me");
         let shown = h
             .state()
+            .wb
             .response
             .as_ref()
             .unwrap()
@@ -17298,7 +17307,7 @@ mod ui_tests {
             shown.text
         );
         // Survives a restart.
-        let saved = h.state().ws.load_cookies();
+        let saved = h.state().wb.ws.load_cookies();
         assert!(saved.contains("sid"), "{saved}");
 
         h.get_by_label("Cookies").click();
@@ -17306,13 +17315,13 @@ mod ui_tests {
         h.get_by_label("sid=abc");
         h.get_by_label("Delete").click();
         h.run();
-        assert!(h.state().cookies.rows().is_empty());
-        assert!(!h.state().ws.load_cookies().contains("sid"));
+        assert!(h.state().wb.cookies.rows().is_empty());
+        assert!(!h.state().wb.ws.load_cookies().contains("sid"));
 
         // A dialog like the others: Esc closes it.
         h.key_press(Key::Escape);
         h.run();
-        assert!(!h.state().cookie_manager);
+        assert!(!h.state().wb.cookie_manager);
         send(&mut h, "/login");
         h.get_by_label("Cookies").click();
         h.run();
@@ -17322,22 +17331,22 @@ mod ui_tests {
         assert!(h.query_by_label_contains("Delete all 1 cookies").is_some());
         h.get_by_label("Cancel").click();
         h.run();
-        assert_eq!(h.state().cookies.rows().len(), 1);
-        assert!(h.state().cookie_manager, "the jar stays open");
+        assert_eq!(h.state().wb.cookies.rows().len(), 1);
+        assert!(h.state().wb.cookie_manager, "the jar stays open");
         h.get_by_label("Clear all").click();
         h.run();
         button(&h, "Delete all cookies").click();
         h.run();
-        assert!(h.state().cookies.rows().is_empty());
-        assert!(h.state().dialog.is_none() && h.state().cookie_manager);
+        assert!(h.state().wb.cookies.rows().is_empty());
+        assert!(h.state().wb.dialog.is_none() && h.state().wb.cookie_manager);
         h.get_by_label("Close").click();
         h.run();
-        assert!(!h.state().cookie_manager);
+        assert!(!h.state().wb.cookie_manager);
     }
 
     /// As if the open request had just been sent and answered 200 with this body.
     fn show_response(h: &mut Harness<'_, App>, content_type: &str, body: String) {
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -17365,7 +17374,7 @@ mod ui_tests {
         let mut h = harness(ws);
         h.run();
         h.state_mut().activate(path.clone(), true);
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://unsaved".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://unsaved".into();
         h.run();
         let drag = |h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2| {
             h.drag_at(from);
@@ -17385,18 +17394,18 @@ mod ui_tests {
         // Moved, it keeps its id: the file's name is the same in the new folder.
         let moved = api.join(path.file_name().unwrap());
         assert!(
-            h.state().ws.load_request(&moved).is_ok(),
+            h.state().wb.ws.load_request(&moved).is_ok(),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
         // The tab follows the file, unsaved edits and all.
-        assert_eq!(h.state().tabs[0].path, moved);
+        assert_eq!(h.state().wb.tabs[0].path, moved);
         assert_eq!(draft(&h).url, "http://unsaved");
         // And back out: the space under the tree is the top level.
         let r = h.get_all_by_label("r").next().unwrap().rect().center();
         drag(&mut h, r, egui::pos2(r.x, 600.0));
-        assert!(h.state().ws.load_request(&path).is_ok());
-        assert_eq!(h.state().open.as_ref().unwrap().path, path);
+        assert!(h.state().wb.ws.load_request(&path).is_ok());
+        assert_eq!(h.state().wb.open.as_ref().unwrap().path, path);
     }
 
     #[test]
@@ -17419,7 +17428,7 @@ mod ui_tests {
             h.run();
         };
         let order = |h: &Harness<'_, App>| -> Vec<String> {
-            (h.state().ws.tree().iter())
+            (h.state().wb.ws.tree().iter())
                 .map(|n| h.state().name_of(n.path()))
                 .collect()
         };
@@ -17428,7 +17437,7 @@ mod ui_tests {
         // b onto a's upper half: before a.
         let (b, a) = (row(&h, "b"), row(&h, "a"));
         drag(&mut h, b.center(), egui::pos2(a.center().x, a.top() + 2.0));
-        assert_eq!(order(&h), ["api", "b", "a"], "{}", h.state().status);
+        assert_eq!(order(&h), ["api", "b", "a"], "{}", h.state().wb.status);
         // a onto the folder header's top edge: before the folder, not into it.
         let (a, folder) = (row(&h, "a"), h.get_by_label("api").rect());
         drag(
@@ -17437,8 +17446,8 @@ mod ui_tests {
             egui::pos2(folder.center().x, folder.top() + 1.0),
         );
         assert_eq!(order(&h), ["a", "api", "b"]);
-        let a = h.state().ws.request_path("a").unwrap();
-        assert!(a.starts_with(&top) && h.state().ws.exists(&a));
+        let a = h.state().wb.ws.request_path("a").unwrap();
+        assert!(a.starts_with(&top) && h.state().wb.ws.exists(&a));
     }
 
     /// Every height over the tree lands somewhere: the spacing between rows belongs to the
@@ -17488,7 +17497,7 @@ mod ui_tests {
             h.run();
         };
         let names = |h: &Harness<'_, App>| -> Vec<String> {
-            (h.state().tree_picked.iter())
+            (h.state().wb.tree_picked.iter())
                 .map(|p| h.state().name_of(p))
                 .collect()
         };
@@ -17514,16 +17523,16 @@ mod ui_tests {
         h.drop_at(to);
         h.run();
         let order = |h: &Harness<'_, App>, dir: &Path| -> Vec<String> {
-            let tree = h.state().ws.tree();
+            let tree = h.state().wb.ws.tree();
             let nodes = match dir == top {
                 true => &tree[..],
                 false => apitool_core::docs::find(&tree, dir).unwrap(),
             };
             nodes.iter().map(|n| h.state().name_of(n.path())).collect()
         };
-        assert_eq!(order(&h, &api), ["b", "c"], "{}", h.state().status);
+        assert_eq!(order(&h, &api), ["b", "c"], "{}", h.state().wb.status);
         assert_eq!(order(&h, &top), ["api", "a", "d"]);
-        assert!(h.state().tree_picked.is_empty());
+        assert!(h.state().wb.tree_picked.is_empty());
         // Both again, then their menu deletes the two.
         click(&mut h, "b", Modifiers::NONE);
         click(&mut h, "c", Modifiers::COMMAND);
@@ -17535,11 +17544,12 @@ mod ui_tests {
         // The heading, then the button.
         h.get_all_by_label("Delete").last().unwrap().click();
         h.run();
-        assert!(order(&h, &api).is_empty(), "{}", h.state().status);
+        assert!(order(&h, &api).is_empty(), "{}", h.state().wb.status);
         assert_eq!(order(&h, &top), ["api", "a", "d"]);
         // Their tabs went with them.
         assert!(
             h.state()
+                .wb
                 .tabs
                 .iter()
                 .all(|t| t.path.starts_with(&top) && !t.path.starts_with(&api))
@@ -17568,22 +17578,22 @@ mod ui_tests {
         h.key_press(Key::Delete);
         h.run();
         assert!(
-            h.state().dialog.is_none(),
+            h.state().wb.dialog.is_none(),
             "typing in the URL, not deleting"
         );
         h.key_press(Key::Escape);
         h.run();
         h.key_press(Key::Delete);
         h.run();
-        assert!(matches!(&h.state().dialog, Some(Dialog::Delete(p)) if p.len() == 2));
+        assert!(matches!(&h.state().wb.dialog, Some(Dialog::Delete(p)) if p.len() == 2));
         h.get_all_by_label("Delete").last().unwrap().click();
         h.run();
-        let ws = &h.state().ws;
+        let ws = &h.state().wb.ws;
         assert!(!ws.exists(&paths[0]) && !ws.exists(&paths[1]) && ws.exists(&paths[2]));
         click(&mut h, "c", Modifiers::COMMAND);
         h.key_press_modifiers(Modifiers::COMMAND, Key::Backspace);
         h.run();
-        assert!(matches!(&h.state().dialog, Some(Dialog::Delete(p)) if p == &paths[2..]));
+        assert!(matches!(&h.state().wb.dialog, Some(Dialog::Delete(p)) if p == &paths[2..]));
     }
 
     /// A message built on a runtime thread, which reads English, still comes in the user's
@@ -17591,7 +17601,7 @@ mod ui_tests {
     #[test]
     fn a_message_from_a_background_task_follows_the_language() {
         let mut h = harness(workspace("zh-network"));
-        h.state_mut().appearance.language = crate::i18n::Lang::ZhTw;
+        h.state_mut().wb.appearance.language = crate::i18n::Lang::ZhTw;
         h.run();
         let network = Network {
             proxy: ProxyMode::Manual,
@@ -17600,8 +17610,8 @@ mod ui_tests {
         };
         let ctx = h.ctx.clone();
         h.state_mut().apply_network(network, &ctx);
-        wait(&mut h, |app| !app.status.is_empty());
-        let status = &h.state().status;
+        wait(&mut h, |app| !app.wb.status.is_empty());
+        let status = &h.state().wb.status;
         assert!(status.starts_with("網路設定："), "{status}");
     }
 
@@ -17658,9 +17668,9 @@ mod ui_tests {
         h.drop_at(folder.center());
         h.run();
         assert!(
-            h.state().ws.exists(&api.join("r59.toml")),
+            h.state().wb.ws.exists(&api.join("r59.toml")),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
     }
 
@@ -17700,9 +17710,9 @@ mod ui_tests {
         button(&h, "Rename").click();
         h.run();
         assert!(matches!(
-            &h.state().dialog,
+            &h.state().wb.dialog,
             Some(Dialog::Name { kind: NameKind::Rename(p), .. })
-                if *p == h.state().ws.request_path("r").unwrap() && p.starts_with(&top)
+                if *p == h.state().wb.ws.request_path("r").unwrap() && p.starts_with(&top)
         ));
     }
 
@@ -17733,17 +17743,17 @@ mod ui_tests {
         assert!(top_of(&h, "Open in new tab") < top_of(&h, "Rename"));
         button(&h, "Open in new tab").click();
         h.run();
-        let tabs: Vec<_> = (h.state().tabs.iter())
+        let tabs: Vec<_> = (h.state().wb.tabs.iter())
             .map(|t| (t.path.clone(), t.preview))
             .collect();
         assert_eq!(tabs, [(a, true), (b.clone(), false)]);
-        assert_eq!(h.state().open.as_ref().map(|o| &o.path), Some(&b));
+        assert_eq!(h.state().wb.open.as_ref().map(|o| &o.path), Some(&b));
     }
 
     #[test]
     fn header_names_and_content_types_complete_while_typing() {
         let mut h = with_request("hdr-complete");
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         h.run();
         // URL is 0; then the blank row's key and value.
         type_into(&mut h, 1, "content-t");
@@ -17756,7 +17766,7 @@ mod ui_tests {
         h.run();
         assert_eq!(draft(&h).headers[0].value, "application/json");
         // Query parameters aren't headers.
-        h.state_mut().req_tab = ReqTab::Params;
+        h.state_mut().wb.req_tab = ReqTab::Params;
         h.run();
         type_into(&mut h, 1, "acc");
         assert!(h.query_by_label("Accept").is_none());
@@ -17819,7 +17829,7 @@ mod ui_tests {
         h.run();
         assert!(h.query_by_label("Copy as ⏵").is_none(), "the menu closed");
         assert_eq!(
-            h.state().status,
+            h.state().wb.status,
             "Copied as OpenAPI; left out 1 it can't describe: streams, gRPC, or a second request to the same method and path"
         );
 
@@ -17828,9 +17838,9 @@ mod ui_tests {
         h.state_mut()
             .export(&api, Format::OpenApi, &dir.join("api.yaml"));
         assert!(
-            h.state().status.contains("left out 1"),
+            h.state().wb.status.contains("left out 1"),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
         let yaml = std::fs::read_to_string(dir.join("api.yaml")).unwrap();
         assert!(yaml.starts_with("openapi: 3.1.0\n") && yaml.contains("/users/{id}:"));
@@ -17844,9 +17854,9 @@ mod ui_tests {
         let md = std::fs::read_to_string(dir.join("api.md")).unwrap();
         assert!(md.starts_with("# api\n"), "{md}");
         assert!(
-            h.state().status.starts_with("Saved "),
+            h.state().wb.status.starts_with("Saved "),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
         let to = dir.join("api.postman_collection.json");
         h.state_mut().export(&api, Format::Postman, &to);
@@ -17856,6 +17866,7 @@ mod ui_tests {
         assert_eq!(doc["item"].as_array().map(Vec::len), Some(1), "{doc}");
         assert!(
             h.state()
+                .wb
                 .status
                 .ends_with("left out 1 WebSocket/SSE/gRPC, which collections can't hold")
         );
@@ -17865,11 +17876,11 @@ mod ui_tests {
     #[test]
     fn a_file_dropped_on_a_binary_body_becomes_the_body() {
         let mut h = with_request("binary-body");
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         h.get_by_label("Binary").click();
         h.run();
-        let file = h.state().ws.root.join("photo.png");
+        let file = h.state().wb.ws.root.join("photo.png");
         std::fs::write(&file, [0u8; 2048]).unwrap();
         h.input_mut()
             .dropped_files
@@ -17889,17 +17900,17 @@ mod ui_tests {
     #[test]
     fn every_multipart_part_can_pick_a_file() {
         let mut h = with_request("multipart-browse");
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         let parts = vec![
             KeyValue::new("note", "hi"),
             KeyValue::new("photo", "@a.png"),
         ];
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Multipart {
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Multipart {
             parts: parts.clone(),
         };
         h.run();
         assert_eq!(h.query_all_by_label("Choose a file").count(), 2);
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Form { fields: parts };
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Form { fields: parts };
         h.run();
         assert_eq!(h.query_all_by_label("Choose a file").count(), 0);
     }
@@ -17909,10 +17920,10 @@ mod ui_tests {
     #[test]
     fn typed_bytes_switch_between_base64_and_hex_as_the_same_bytes() {
         let mut h = with_request("typed-bytes");
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Base64 {
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Base64 {
             text: "SGVsbG8=".into(),
         };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         assert!(h.query_by_label_contains("5 B as sent").is_some());
         h.get_by_label("Hex").click();
@@ -17924,7 +17935,7 @@ mod ui_tests {
         h.run();
         let text = "SGVsbG8=".to_owned();
         assert_eq!(draft(&h).body, Body::Base64 { text });
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Hex { text: "4".into() };
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Hex { text: "4".into() };
         h.run();
         assert!(h.query_by_label_contains("odd number").is_some());
     }
@@ -17932,12 +17943,12 @@ mod ui_tests {
     #[test]
     fn the_headers_tab_lists_what_send_adds() {
         let mut h = with_request("auto-headers");
-        let draft = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let draft = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         draft.url = "http://api.test/a".into();
         draft.auth = Auth::Bearer {
             token: "t0k".into(),
         };
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         h.run();
         // Folded away until asked for: host, authorization, accept, accept-encoding.
         assert!(h.query_by_label("from Auth").is_none());
@@ -17978,7 +17989,7 @@ mod ui_tests {
         assert_eq!(by_value(&h, "host"), by_hint(&h, "Key"));
         assert_eq!(by_value(&h, "api.test"), by_hint(&h, "Value"));
         // What only says what will go there isn't masked.
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::Digest {
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::Digest {
             username: "u".into(),
             password: "p".into(),
         };
@@ -17994,13 +18005,13 @@ mod ui_tests {
     #[test]
     fn a_filled_table_keeps_its_column_titles() {
         let mut h = with_request("titles");
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         h.run();
         assert!(
             h.query_by_label("Key").is_none(),
             "an empty table has its hints"
         );
-        h.state_mut().open.as_mut().unwrap().draft.headers = vec![KeyValue::new("X-A", "1")];
+        h.state_mut().wb.open.as_mut().unwrap().draft.headers = vec![KeyValue::new("X-A", "1")];
         h.run();
         // Each title starts where its column's text does, inside the field's margin.
         let text_left = |h: &Harness<'_, App>, value: &str| {
@@ -18045,7 +18056,7 @@ mod ui_tests {
         // The tree's "api", drawn before the breadcrumb's.
         h.get_all_by_label("api").next().unwrap().click();
         h.run();
-        assert!(h.state().folder_shown);
+        assert!(h.state().wb.folder_shown);
         assert!(
             h.query_by_label("Send request").is_none(),
             "in place of the request"
@@ -18057,7 +18068,7 @@ mod ui_tests {
         shot(&mut h, "80-folder-page");
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run();
-        let saved = h.state().ws.load_folder(&api).unwrap();
+        let saved = h.state().wb.ws.load_folder(&api).unwrap();
         assert_eq!(saved.scope.headers, [KeyValue::new("X-Team", "red")]);
         h.get_by_label("Settings").click();
         h.run();
@@ -18065,7 +18076,7 @@ mod ui_tests {
 
         h.get_by_label("Close the folder settings").click();
         h.run();
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         h.run();
         let from = "from collection \"api\"";
         assert!(h.query_by_label(from).is_some());
@@ -18075,7 +18086,7 @@ mod ui_tests {
         assert_eq!(draft(&h).headers, [KeyValue::new("X-Team", "red")]);
         assert!(h.query_by_label(from).is_none(), "its own now");
 
-        h.state_mut().req_tab = ReqTab::Settings;
+        h.state_mut().wb.req_tab = ReqTab::Settings;
         h.run();
         shot(&mut h, "82-inherited-settings");
         assert!(h.query_by_label("from environment \"dev\"").is_some());
@@ -18084,15 +18095,15 @@ mod ui_tests {
         // Saved in the environment's editor, its params reach the open request.
         let app = h.state_mut();
         app.open_env_editor(Some("dev".into()), &[]);
-        let ed = app.env_editor.as_mut().unwrap();
+        let ed = app.wb.env_editor.as_mut().unwrap();
         ed.scope.params.push(KeyValue::new("region", "eu"));
         // Not the Variables tab's blank row: it isn't drawn on this one.
         (ed.tab, app.focus_request) = (FolderTab::Params, None);
         h.run();
         shot(&mut h, "83-env-editor-params");
         modal_save(&mut h);
-        assert!(h.state().env_editor.is_none());
-        h.state_mut().req_tab = ReqTab::Params;
+        assert!(h.state().wb.env_editor.is_none());
+        h.state_mut().wb.req_tab = ReqTab::Params;
         h.run();
         assert!(h.query_by_label("from environment \"dev\"").is_some());
         let all = h.state().all_vars();
@@ -18116,7 +18127,7 @@ mod ui_tests {
         let mut h = harness(ws);
         h.run();
         h.state_mut().activate(r, true);
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         h.run();
         assert!(
             h.query_by_label_contains("from collection \"api\"")
@@ -18130,9 +18141,9 @@ mod ui_tests {
         // Not from a folder's own page, with edits of its own. (The request behind it off
         // its Auth tab, so only the page says it.)
         let app = h.state_mut();
-        app.req_tab = ReqTab::Params;
+        app.wb.req_tab = ReqTab::Params;
         app.open_folder_editor(users);
-        (app.folders[app.folder_at].tab, app.focus_request) = (FolderTab::Auth, None);
+        (app.wb.folders[app.wb.folder_at].tab, app.focus_request) = (FolderTab::Auth, None);
         h.run();
         assert!(
             h.query_by_label_contains("from collection \"api\"")
@@ -18148,19 +18159,19 @@ mod ui_tests {
         let mut h = with_request("dl");
         let addr = crate::http::tests::serve(|_| ("200 OK".into(), "a,b\n1,2\n".into()));
         let url = format!("http://{addr}/files/report.csv?v=2");
-        h.state_mut().open.as_mut().unwrap().draft.url = url;
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = url;
         h.run();
         h.get_by_label("More send options").click();
         h.run();
         button(&h, "Send and download…").click();
         h.run();
         shot(&mut h, "60-send-and-download");
-        let file = h.state().ws.root.join("saved.csv");
+        let file = h.state().wb.ws.root.join("saved.csv");
         let Some(Dialog::SaveBody {
             path,
             download: true,
             ..
-        }) = &mut h.state_mut().dialog
+        }) = &mut h.state_mut().wb.dialog
         else {
             panic!("the download dialog should be open");
         };
@@ -18168,11 +18179,12 @@ mod ui_tests {
         *path = file.display().to_string();
         h.key_press(Key::Enter);
         wait(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a,b\n1,2\n");
         let view = h
             .state()
+            .wb
             .response
             .as_ref()
             .unwrap()
@@ -18197,7 +18209,7 @@ mod ui_tests {
             )
         });
         {
-            let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+            let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
             d.url = crate::http::tests::echo_server();
             d.auth = Auth::OAuth2(crate::model::OAuth2 {
                 grant: crate::model::Grant::ClientCredentials,
@@ -18208,19 +18220,19 @@ mod ui_tests {
         }
         h.get_by_label("Send").click();
         wait(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
-        let kept = h.state().ws.load_tokens();
+        let kept = h.state().wb.ws.load_tokens();
         assert!(kept.contains("gui-1"), "{kept}");
 
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         h.run();
         // 3600 s less the 30 s refetch margin, rounded up.
         assert!(h.query_by_label("Token gui-1, expires in 60 min").is_some());
         button(&h, "Forget").click();
         h.run();
         assert!(h.query_by_label_contains("Token gui-1").is_none());
-        let kept = h.state().ws.load_tokens();
+        let kept = h.state().wb.ws.load_tokens();
         assert!(!kept.contains("gui-1"), "{kept}");
         // Picked under the secret, for providers that take the client only that way.
         h.get_by_label("Basic Auth header").click();
@@ -18231,9 +18243,9 @@ mod ui_tests {
     #[test]
     fn repeat_sends_again_on_its_interval_until_stopped() {
         let mut h = with_request("repeat");
-        h.state_mut().open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
         h.run();
-        let before = h.state().history.len();
+        let before = h.state().wb.history.len();
         let send = h.get_by_label("Send").rect();
         // Beside Send, on its row.
         let more = h.get_by_label("More send options");
@@ -18242,17 +18254,18 @@ mod ui_tests {
         h.run();
         h.get_by_label("Repeat every").click();
         // Steps, not `run`: a repeat keeps asking to be woken, and `run` waits for quiet.
-        let back = |n: usize| move |app: &App| app.pending.is_empty() && app.history.len() == n;
+        let back =
+            |n: usize| move |app: &App| app.wb.pending.is_empty() && app.wb.history.len() == n;
         wait_live(&mut h, back(before + 1));
         assert!(h.query_by_label("Stop repeat").is_some());
         // Nothing more until the interval is up; then the same request again.
         h.step();
-        assert_eq!(h.state().history.len(), before + 1);
-        h.state_mut().repeat.as_mut().unwrap().next = Instant::now();
+        assert_eq!(h.state().wb.history.len(), before + 1);
+        h.state_mut().wb.repeat.as_mut().unwrap().next = Instant::now();
         wait_live(&mut h, back(before + 2));
         h.get_by_label("Stop repeat").click();
         h.run();
-        assert!(h.state().repeat.is_none());
+        assert!(h.state().wb.repeat.is_none());
         h.get_by_label("Send");
     }
 
@@ -18261,21 +18274,21 @@ mod ui_tests {
     #[test]
     fn save_as_forks_the_edits_and_leaves_the_original_as_saved() {
         let mut h = with_request("save-as");
-        let ws = h.state().ws.clone();
+        let ws = h.state().wb.ws.clone();
         let team = ws.collections().join("team");
         let folder = crate::model::Folder {
             vars: vec![KeyValue::new("tenant", "t1")],
             ..Default::default()
         };
         ws.save_folder(&team, &folder).unwrap();
-        let original = h.state().open.as_ref().unwrap().path.clone();
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://api.test/v2".into();
+        let original = h.state().wb.open.as_ref().unwrap().path.clone();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://api.test/v2".into();
         h.run();
         h.get_by_label("More save options").click();
         h.run();
         button(&h, "Save as…").click();
         h.run();
-        let Some(Dialog::Name { name, kind, .. }) = &mut h.state_mut().dialog else {
+        let Some(Dialog::Name { name, kind, .. }) = &mut h.state_mut().wb.dialog else {
             panic!("the save-as dialog should be open");
         };
         assert_eq!(name, "r copy", "free by default, next to the original");
@@ -18289,16 +18302,16 @@ mod ui_tests {
         h.run();
         shot(&mut h, "61-saved-as");
 
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         let copy = ws.request_path("team/r v2").unwrap();
         assert_eq!(copy.parent(), Some(team.as_path()));
         assert_eq!(ws.load_request(&copy).unwrap().url, "http://api.test/v2");
         assert_eq!(ws.load_request(&original).unwrap().url, "", "kept as saved");
-        let open = h.state().open.as_ref().unwrap();
+        let open = h.state().wb.open.as_ref().unwrap();
         assert_eq!(open.path, copy, "the tab follows the copy");
         assert!(!open.dirty());
         assert_eq!(open.draft.inherited.vars.get("tenant").unwrap(), "t1");
-        assert_eq!(h.state().tabs.len(), 1);
+        assert_eq!(h.state().wb.tabs.len(), 1);
 
         // A name taken in that folder is no obstacle: names aren't keys, so it's a second
         // request of that name, and the first one stays as it was.
@@ -18306,7 +18319,7 @@ mod ui_tests {
         h.run();
         button(&h, "Save as…").click();
         h.run();
-        if let Some(Dialog::Name { name, kind, .. }) = &mut h.state_mut().dialog
+        if let Some(Dialog::Name { name, kind, .. }) = &mut h.state_mut().wb.dialog
             && let NameKind::SaveAs { folder, .. } = kind
         {
             *folder = ws.collections();
@@ -18314,8 +18327,8 @@ mod ui_tests {
         }
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none());
-        let second = h.state().open.as_ref().unwrap().path.clone();
+        assert!(h.state().wb.dialog.is_none());
+        let second = h.state().wb.open.as_ref().unwrap().path.clone();
         assert!(second != original && second.parent() == original.parent());
         assert_eq!(h.state().name_of(&second), "r");
         assert_eq!(ws.load_request(&second).unwrap().url, "http://api.test/v2");
@@ -18327,8 +18340,8 @@ mod ui_tests {
     #[test]
     fn a_body_too_big_to_edit_gets_a_note_and_a_big_paste_still_lands() {
         let mut h = with_request("big-body");
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Json { text: "ab".into() };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Json { text: "ab".into() };
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         let id = egui::Id::new("body");
         h.ctx.memory_mut(|m| m.request_focus(id));
@@ -18400,7 +18413,12 @@ mod ui_tests {
         h.get_by_label("Connect").click();
         let received = |n: usize| {
             move |app: &App| {
-                let events = app.stream.as_ref().map(|s| s.events()).unwrap_or_default();
+                let events = app
+                    .wb
+                    .stream
+                    .as_ref()
+                    .map(|s| s.events())
+                    .unwrap_or_default();
                 events
                     .iter()
                     .filter(|(_, e)| matches!(e, Event::In(_)))
@@ -18409,13 +18427,13 @@ mod ui_tests {
             }
         };
         let say = |h: &mut Harness<'_, App>, text: &str, n: usize| {
-            h.state_mut().compose.text = text.into();
+            h.state_mut().wb.compose.text = text.into();
             h.run();
             button(h, "Send").click();
             wait_live(h, received(n));
         };
         wait_live(&mut h, |app| {
-            app.stream.as_ref().is_some_and(|s| s.outgoing.is_some())
+            app.wb.stream.as_ref().is_some_and(|s| s.outgoing.is_some())
         });
         say(&mut h, "hello alpha", 1);
         h.get_by_label("Save this message in the request").click();
@@ -18446,22 +18464,22 @@ mod ui_tests {
         say(&mut h, "de ad", 3);
         let bytes = "<binary, 2 bytes> de ad";
         assert_eq!(h.get_all_by_label(bytes).count(), 2, "sent and echoed");
-        h.state_mut().compose.text = "de a".into();
+        h.state_mut().wb.compose.text = "de a".into();
         button(&h, "Send").click();
         h.run_steps(2);
         assert!(
-            h.state().compose.error.contains("Not hex"),
+            h.state().wb.compose.error.contains("Not hex"),
             "{}",
-            h.state().compose.error
+            h.state().wb.compose.error
         );
         // A message opened whole has its own Close: finding the row again to click it
         // twice is the only other way.
         h.get_all_by_label("beta").last().unwrap().click();
         h.run();
-        assert!(h.state().stream.as_ref().unwrap().selected.is_some());
+        assert!(h.state().wb.stream.as_ref().unwrap().selected.is_some());
         h.get_by_label("Close").click();
         h.run();
-        assert!(h.state().stream.as_ref().unwrap().selected.is_none());
+        assert!(h.state().wb.stream.as_ref().unwrap().selected.is_none());
 
         h.get_by_label("Received only").click();
         h.run();
@@ -18481,14 +18499,14 @@ mod ui_tests {
         assert_eq!(h.get_all_by_label("hello alpha").count(), 1);
         assert_eq!(h.query_all_by_label("beta").count(), 0);
 
-        h.state_mut().compose.text.clear();
+        h.state_mut().wb.compose.text.clear();
         h.get_by_label("Saved messages (1)").click();
         h.run();
         shot(&mut h, "94-saved-messages");
         let by = egui_kittest::kittest::By::new().role(Role::Button);
         h.get(by.label("hello alpha")).click();
         h.run();
-        assert_eq!(h.state().compose.text, "hello alpha");
+        assert_eq!(h.state().wb.compose.text, "hello alpha");
     }
 
     /// A row in the Vars tab, sent as the user would, lands in the selected environment.
@@ -18496,7 +18514,7 @@ mod ui_tests {
     fn the_vars_tab_sets_an_environment_variable_from_the_response() {
         let mut h = with_request("vars");
         let url = format!("{}/x", crate::http::tests::echo_server());
-        h.state_mut().open.as_mut().unwrap().draft.url = url;
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = url;
         h.get_by_label("Vars").click();
         h.run();
         type_into(&mut h, 1, "path");
@@ -18509,13 +18527,13 @@ mod ui_tests {
         );
         h.get_by_label("Send").click();
         wait(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
         assert_eq!(
-            h.state().vars.get("path").map(String::as_str),
+            h.state().wb.vars.get("path").map(String::as_str),
             Some("/users/x")
         );
-        let saved = h.state().ws.env_vars(Some("dev")).unwrap();
+        let saved = h.state().wb.ws.env_vars(Some("dev")).unwrap();
         assert_eq!(
             saved.get("path").map(String::as_str),
             Some("/users/x"),
@@ -18590,23 +18608,23 @@ mod ui_tests {
 
         menu(&mut h, &["Set as variable in Globals", "New variable…"]);
         assert!(matches!(
-            &h.state().dialog,
+            &h.state().wb.dialog,
             Some(Dialog::Name { kind: NameKind::NewVar { env: None, value, secret: true }, .. }) if value == "a b"
         ));
         h.event(egui::Event::Text("q".into()));
         h.run();
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none(), "{}", h.state().status);
-        let ws = &h.state().ws;
+        assert!(h.state().wb.dialog.is_none(), "{}", h.state().wb.status);
+        let ws = &h.state().wb.ws;
         let (shared, secret) = ws.load_env(None).unwrap();
         assert!(shared.is_empty(), "a new value stays on this machine");
         assert_eq!(secret, [KeyValue::new("q", "a b")]);
 
         select(&mut h, 7, 6);
         menu(&mut h, &["Set as variable in dev", "host"]);
-        assert_eq!(h.state().vars["host"], "h.test");
-        let (shared, secret) = h.state().ws.load_env(Some("dev")).unwrap();
+        assert_eq!(h.state().wb.vars["host"], "h.test");
+        let (shared, secret) = h.state().wb.ws.load_env(Some("dev")).unwrap();
         assert_eq!(shared, [KeyValue::new("host", "h.test")], "still shared");
         assert!(secret.is_empty());
         assert_eq!(url(&h), "http://h.test/?q=a b", "the URL is left as it was");
@@ -18718,8 +18736,8 @@ mod ui_tests {
         h.state_mut().open_runner(top.clone());
         h.run();
         let order = |h: &Harness<'_, App>| -> Vec<(String, bool)> {
-            let view = h.state().runner.as_ref().unwrap();
-            let named = |(p, on): &(PathBuf, bool)| (h.state().ws.display_name(p), *on);
+            let view = h.state().wb.runner.as_ref().unwrap();
+            let named = |(p, on): &(PathBuf, bool)| (h.state().wb.ws.display_name(p), *on);
             view.order.iter().map(named).collect()
         };
         let row = |name: &str, on: bool| (name.to_owned(), on);
@@ -18753,7 +18771,7 @@ mod ui_tests {
             h.get(by.label("Run")).click();
             for _ in 0..500 {
                 h.step();
-                let view = h.state().runner.as_ref().unwrap();
+                let view = h.state().wb.runner.as_ref().unwrap();
                 if let Some(run) = view.run.as_ref().filter(|r| !r.running()) {
                     return run.items.iter().map(|i| i.name.clone()).collect();
                 }
@@ -18782,12 +18800,12 @@ mod ui_tests {
 
         let kept = [row("c", true), row("b", false), row("a", true)];
         // Kept by key (the id), which a rename leaves alone.
-        let ws = &h.state().ws;
+        let ws = &h.state().wb.ws;
         let named =
             |(key, on): &(String, bool)| (ws.display_name(&ws.request_path(key).unwrap()), *on);
-        let saved: Vec<_> = h.state().run_orders[""].iter().map(named).collect();
+        let saved: Vec<_> = h.state().wb.run_orders[""].iter().map(named).collect();
         assert_eq!(saved, kept);
-        h.state_mut().runner = None;
+        h.state_mut().wb.runner = None;
         h.state_mut().open_runner(top);
         h.run();
         assert_eq!(order(&h), kept, "kept for next time");
@@ -18796,7 +18814,7 @@ mod ui_tests {
         h.run();
         assert_eq!(order(&h), [row("a", true), row("b", true), row("c", true)]);
         assert!(
-            h.state().run_orders.is_empty(),
+            h.state().wb.run_orders.is_empty(),
             "the tree's order needs no entry"
         );
     }
@@ -18831,13 +18849,13 @@ mod ui_tests {
         // The run this click starts, not the one already shown; 15 s, as other builds may
         // be loading the machine (5 s once ran out).
         let run = |h: &mut Harness<'_, App>, label: &str| -> Vec<String> {
-            let before = h.state().next_run_id;
+            let before = h.state().wb.next_run_id;
             // Exactly: the toolbar's "Run all collections" contains "Run".
             let by = egui_kittest::kittest::By::new().role(Role::Button);
             h.get(by.label(label)).click();
             for _ in 0..1500 {
                 h.step();
-                let view = h.state().runner.as_ref().unwrap();
+                let view = h.state().wb.runner.as_ref().unwrap();
                 let ended = |r: &&RunState| r.id > before && !r.running();
                 if let Some(run) = view.run.as_ref().filter(ended) {
                     return run.items.iter().map(|i| i.name.clone()).collect();
@@ -18847,7 +18865,7 @@ mod ui_tests {
             panic!("the run didn't finish");
         };
         let last = |h: &Harness<'_, App>| {
-            let dev = h.state().ws.env_vars(Some("dev")).unwrap();
+            let dev = h.state().wb.ws.env_vars(Some("dev")).unwrap();
             dev.get("last").cloned()
         };
 
@@ -18857,7 +18875,7 @@ mod ui_tests {
         assert_eq!(run(&mut h, "Run"), ["first", "second"]);
         h.run();
         assert_eq!(last(&h), None, "not kept");
-        assert_eq!(h.state().vars.get("last"), None);
+        assert_eq!(h.state().wb.vars.get("last"), None);
 
         // The result's name opens what the server answered (the echo server's request line).
         // The last: the sidebar's row comes first.
@@ -18888,11 +18906,11 @@ mod ui_tests {
             ..Default::default()
         };
         h.state().save_state();
-        assert_eq!(h.state().ws.load_state().run_options[""], want);
-        h.state_mut().runner = None;
+        assert_eq!(h.state().wb.ws.load_state().run_options[""], want);
+        h.state_mut().wb.runner = None;
         h.state_mut().open_runner(top);
         h.run();
-        assert_eq!(h.state().runner.as_ref().unwrap().options, want);
+        assert_eq!(h.state().wb.runner.as_ref().unwrap().options, want);
 
         h.get_by_label("Keep variable values").click();
         h.run();
@@ -18915,13 +18933,13 @@ mod ui_tests {
         ws.save_request(&call, &grpc).unwrap();
         let mut h = harness(ws);
         h.state_mut().activate(a, true);
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         h.state_mut().activate(b.clone(), true);
-        assert!(h.state().req_tab == ReqTab::Headers, "HTTP to HTTP");
+        assert!(h.state().wb.req_tab == ReqTab::Headers, "HTTP to HTTP");
         h.state_mut().activate(call, true);
-        assert!(h.state().req_tab == ReqTab::Body, "gRPC's Message");
+        assert!(h.state().wb.req_tab == ReqTab::Body, "gRPC's Message");
         h.state_mut().activate(b, true);
-        assert!(h.state().req_tab == ReqTab::Params);
+        assert!(h.state().wb.req_tab == ReqTab::Params);
     }
 
     /// The folder editor keeps one size across its tabs: centred, a shorter tab moved the
@@ -18969,7 +18987,10 @@ mod ui_tests {
         );
         h.key_press(Key::Enter);
         h.run();
-        assert_eq!(h.state().open.as_ref().map(|o| o.path.clone()), Some(zeta));
+        assert_eq!(
+            h.state().wb.open.as_ref().map(|o| o.path.clone()),
+            Some(zeta)
+        );
     }
 
     #[test]
@@ -19012,41 +19033,41 @@ mod ui_tests {
             h.run();
             by_url
         };
-        let open = |h: &Harness<'_, App>| h.state().open.as_ref().map(|o| o.path.clone());
+        let open = |h: &Harness<'_, App>| h.state().wb.open.as_ref().map(|o| o.path.clone());
         // Scattered letters across the folder and the name.
         switch(&mut h, "adm get", 0);
         assert_eq!(open(&h).as_ref(), Some(&gets[0]));
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         // Same name in two folders: the second one is a ↓ away.
         switch(&mut h, "get user", 1);
         assert_eq!(open(&h).as_ref(), Some(&gets[1]));
         switch(&mut h, "prod", 0);
-        assert_eq!(h.state().active_env.as_deref(), Some("prod"));
+        assert_eq!(h.state().wb.active_env.as_deref(), Some("prod"));
         // Actions do what their buttons do, saved state included.
         switch(&mut h, "network", 0);
-        assert!(h.state().settings && h.state().settings_tab == SettingsTab::Network);
-        h.state_mut().settings = false;
+        assert!(h.state().wb.settings && h.state().wb.settings_tab == SettingsTab::Network);
+        h.state_mut().wb.settings = false;
         switch(&mut h, "side by", 0);
-        assert!(!h.state().side_by_side && h.state().ws.load_state().stacked);
+        assert!(!h.state().wb.side_by_side && h.state().wb.ws.load_state().stacked);
         switch(&mut h, "new req", 0);
         assert!(matches!(
-            h.state().dialog,
+            h.state().wb.dialog,
             Some(Dialog::Name {
                 kind: NameKind::NewRequest(_),
                 ..
             })
         ));
-        h.state_mut().dialog = None;
+        h.state_mut().wb.dialog = None;
         // A folder opens its settings; it ranks above the longer "users/get user".
         switch(&mut h, "users", 0);
         let editing = h.state().folder_editor().map(|f| f.dir.clone());
         assert_eq!(editing, Some(top.join("users")));
-        h.state_mut().folders.clear();
+        h.state_mut().wb.folders.clear();
         assert!(!switch(&mut h, "", 0), "nothing typed lists no URLs");
         // Scattered letters would find most URLs.
         assert!(!switch(&mut h, "rdr:i", 0));
         assert!(h.query_by_label("Nothing matches.").is_some());
-        h.state_mut().dialog = None;
+        h.state_mut().wb.dialog = None;
         // Nothing in its name says "orders".
         assert!(switch(&mut h, "url}}/Orders", 0), "in any case");
         assert_eq!(open(&h), Some(order));
@@ -19056,13 +19077,13 @@ mod ui_tests {
     fn raw_sticks_to_the_content_type_it_was_chosen_for() {
         let mut h = with_request("raw-pref");
         let url = crate::http::tests::json_server(r#"{"a":1}"#.into());
-        h.state_mut().open.as_mut().unwrap().draft.url = url;
-        let pretty = |app: &App| match app.response.as_ref().map(|s| &s.result) {
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = url;
+        let pretty = |app: &App| match app.wb.response.as_ref().map(|s| &s.result) {
             Some(Ok(view)) => Some(view.pretty),
             _ => None,
         };
         let send = |h: &mut Harness<'_, App>| {
-            h.state_mut().response = None;
+            h.state_mut().wb.response = None;
             h.get_by_label("Send").click();
             wait(h, |app| pretty(app).is_some());
         };
@@ -19071,7 +19092,7 @@ mod ui_tests {
         h.get_by_label("Raw").click();
         h.run();
         let kept = vec!["application/json".to_owned()];
-        assert_eq!(h.state().ws.load_state().raw_types, kept);
+        assert_eq!(h.state().wb.ws.load_state().raw_types, kept);
         send(&mut h);
         assert_eq!(
             pretty(h.state()),
@@ -19082,7 +19103,7 @@ mod ui_tests {
         h.run();
         send(&mut h);
         assert_eq!(pretty(h.state()), Some(true));
-        assert!(h.state().ws.load_state().raw_types.is_empty());
+        assert!(h.state().wb.ws.load_state().raw_types.is_empty());
         // A past response picked from History opens the same way as a new one.
         h.get_by_label("Raw").click();
         h.run();
@@ -19091,7 +19112,7 @@ mod ui_tests {
         let by = egui_kittest::kittest::By::new().label_contains("200  ·");
         h.query_all(by).next().unwrap().click();
         h.run();
-        let shown = h.state().response.as_ref().unwrap();
+        let shown = h.state().wb.response.as_ref().unwrap();
         assert!(shown.past.is_some(), "a past response is shown");
         assert_eq!(pretty(h.state()), Some(false));
         // The type, not its parameters: a charset doesn't make another kind of body.
@@ -19120,7 +19141,7 @@ mod ui_tests {
         let body = r#"{"code":0,"message":"success","data":{"items":[
             {"market":{"id":"019f69d0-2d23-7645-bfd2-b589ef44a2f5","createdAt":1784186678563374639}},
             {"market":{"id":"b","createdAt":2}}]}}"#;
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -19142,10 +19163,10 @@ mod ui_tests {
         assert!(plus.len() >= 8, "{}", plus.len());
         plus[7].click();
         h.run();
-        let view = (h.state().response.as_ref().unwrap().result.as_ref()).unwrap();
+        let view = (h.state().wb.response.as_ref().unwrap().result.as_ref()).unwrap();
         assert_eq!(view.applied, "$.data.items[*].market.createdAt");
         assert_eq!(view.text, "[\n  1784186678563374639,\n  2\n]");
-        assert_eq!(h.state().recent_filters[0], view.applied);
+        assert_eq!(h.state().wb.recent_filters[0], view.applied);
         // Filtered, the lines aren't the body's: no `+` until it's whole again.
         let by = egui_kittest::kittest::By::new().label("Filter to this value");
         assert_eq!(h.query_all(by).count(), 0);
@@ -19155,7 +19176,7 @@ mod ui_tests {
     fn a_json_filter_narrows_the_body_but_save_keeps_it_whole() {
         let mut h = with_request("json-filter");
         let body = r#"{"items":[{"id":1},{"id":2}]}"#;
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -19173,7 +19194,7 @@ mod ui_tests {
         });
         h.run();
         let view = |h: &Harness<'_, App>| {
-            let shown = h.state().response.as_ref().unwrap();
+            let shown = h.state().wb.response.as_ref().unwrap();
             let view = shown.result.as_ref().unwrap();
             (view.text.clone(), view.raw().to_owned())
         };
@@ -19212,7 +19233,7 @@ mod ui_tests {
         assert!(view(&h).0.starts_with("{\n  \"items\""), "{}", view(&h).0);
         // Kept once typing was done (clicking Raw took the focus), not every prefix of it.
         let kept = vec!["$.items[*].id".to_owned()];
-        assert_eq!(h.state().ws.load_state().recent_filters, kept);
+        assert_eq!(h.state().wb.ws.load_state().recent_filters, kept);
         h.get_by_label("Recent").click();
         h.run();
         shot(&mut h, "67-recent-filters");
@@ -19227,14 +19248,14 @@ mod ui_tests {
     fn prompt_variables_are_asked_for_on_send() {
         let mut h = with_request("prompt");
         let addr = crate::http::tests::echo_server();
-        let draft = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let draft = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         draft.url = format!("{addr}/{{{{?id}}}}");
         draft.headers = vec![KeyValue::new("X-Key", "{{ ?api key }}")];
         h.run();
         assert!(h.query_by_label_contains("Undefined").is_none());
         h.get_by_label("Send").click();
         h.run();
-        let Some(Dialog::Prompt { values, .. }) = &mut h.state_mut().dialog else {
+        let Some(Dialog::Prompt { values, .. }) = &mut h.state_mut().wb.dialog else {
             panic!("Send asks first");
         };
         let names: Vec<_> = values.iter().map(|(n, _)| n.clone()).collect();
@@ -19245,19 +19266,19 @@ mod ui_tests {
         // The dialog's Send, drawn after the request's.
         h.get_all_by_label("Send").last().unwrap().click();
         wait(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
-        let shown = h.state().response.as_ref().unwrap();
+        let shown = h.state().wb.response.as_ref().unwrap();
         let text = shown.result.as_ref().unwrap().text.to_lowercase();
         assert!(
             text.contains("/7 http/1.1") && text.contains("x-key: k"),
             "{text}"
         );
-        assert!(!h.state().vars.contains_key("?id"));
+        assert!(!h.state().wb.vars.contains_key("?id"));
 
         h.get_by_label("Send").click();
         h.run();
-        let Some(Dialog::Prompt { values, .. }) = &h.state().dialog else {
+        let Some(Dialog::Prompt { values, .. }) = &h.state().wb.dialog else {
             panic!("asked again: a new value may be wanted");
         };
         assert_eq!(values[0].1, "7", "the last answer is offered");
@@ -19270,7 +19291,7 @@ mod ui_tests {
         let mut h = with_request("schema-test");
         let body = r#"{"items":[{"id":1},{"id":2}],"next":null}"#;
         let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -19286,8 +19307,9 @@ mod ui_tests {
             logs: Vec::new(),
             past: None,
         });
-        h.state_mut().open.as_mut().unwrap().draft.tests = "// mine".into();
-        (h.state_mut().req_tab, h.state_mut().script_tab) = (ReqTab::Scripts, ScriptTab::Post);
+        h.state_mut().wb.open.as_mut().unwrap().draft.tests = "// mine".into();
+        (h.state_mut().wb.req_tab, h.state_mut().wb.script_tab) =
+            (ReqTab::Scripts, ScriptTab::Post);
         h.run();
         h.get_by_label("Snippets").click();
         h.run();
@@ -19340,8 +19362,8 @@ mod ui_tests {
     #[test]
     fn the_authorization_code_grant_asks_for_where_to_sign_in() {
         let mut h = with_request("oauth-code");
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::OAuth2(Default::default());
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::OAuth2(Default::default());
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         h.run();
         assert!(h.query_by_label("Auth URL").is_none());
         h.get_by_label("Authorization code").click();
@@ -19361,12 +19383,12 @@ mod ui_tests {
     #[test]
     fn the_response_folds_to_a_bar_that_keeps_the_status() {
         let mut h = with_request("fold-response");
-        h.state_mut().side_by_side = false;
-        h.state_mut().open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
+        h.state_mut().wb.side_by_side = false;
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
         h.run();
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| {
-            app.pending.is_empty() && app.response.is_some()
+            app.wb.pending.is_empty() && app.wb.response.is_some()
         });
         h.run();
         let tabs = h.get_by_label("Timeline").rect();
@@ -19384,11 +19406,14 @@ mod ui_tests {
             h.query_by_label_contains("200 OK").is_some(),
             "the status still shows"
         );
-        assert!(h.state().ws.load_state().hide_response, "and stays folded");
+        assert!(
+            h.state().wb.ws.load_state().hide_response,
+            "and stays folded"
+        );
         let key = KEYED_ACTIONS[5].0;
         h.key_press_modifiers(key.modifiers, key.logical_key);
         h.run();
-        assert!(!h.state().hide_response);
+        assert!(!h.state().wb.hide_response);
         assert!(h.query_by_label("Timeline").is_some());
     }
 
@@ -19397,29 +19422,30 @@ mod ui_tests {
     #[test]
     fn graphql_is_a_request_type_and_switching_keeps_the_query() {
         let mut h = with_request("gql-switch");
-        h.state_mut().req_tab = ReqTab::Body;
-        h.state_mut().open.as_mut().unwrap().draft.method = "POST".into();
+        h.state_mut().wb.req_tab = ReqTab::Body;
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "POST".into();
         h.run();
         assert!(h.query_by_label("Binary").is_some());
         assert!(
             h.query_by_label("GraphQL").is_none(),
             "no GraphQL body type"
         );
-        h.state_mut().open.as_mut().unwrap().draft.method = "GRAPHQL".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GRAPHQL".into();
         h.run();
         let query = "{ me { id } }".to_owned();
-        if let Body::GraphQL { query: q, .. } = &mut h.state_mut().open.as_mut().unwrap().draft.body
+        if let Body::GraphQL { query: q, .. } =
+            &mut h.state_mut().wb.open.as_mut().unwrap().draft.body
         {
             *q = query.clone();
         }
-        h.state_mut().open.as_mut().unwrap().draft.method = "POST".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "POST".into();
         h.run();
         assert!(
             matches!(&draft(&h).body, Body::Json { text } if text.contains(r#""query": "{ me { id } }""#)),
             "{:?}",
             draft(&h).body
         );
-        h.state_mut().open.as_mut().unwrap().draft.method = "GRAPHQL".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GRAPHQL".into();
         h.run();
         assert!(matches!(&draft(&h).body, Body::GraphQL { query: q, .. } if *q == query));
     }
@@ -19438,7 +19464,7 @@ mod ui_tests {
             h.query_by_label("New request").is_none(),
             "the tree is gone"
         );
-        assert!(h.state().ws.load_state().hide_sidebar, "and stays gone");
+        assert!(h.state().wb.ws.load_state().hide_sidebar, "and stays gone");
         button(&h, "Sidebar").click();
         h.run();
         h.get_by_label("Environment colour").click();
@@ -19447,7 +19473,7 @@ mod ui_tests {
         h.run();
         shot(&mut h, "58-env-color");
         assert_eq!(h.state().env_color(), Some(RED));
-        let kept = h.state().ws.load_state().env_colors;
+        let kept = h.state().wb.ws.load_state().env_colors;
         assert_eq!(kept.get("prod"), Some(&[RED.r(), RED.g(), RED.b()]));
         // Other environments aren't painted.
         h.state_mut().set_env(None);
@@ -19465,8 +19491,8 @@ mod ui_tests {
     fn a_raw_body_says_its_type_and_xml_comes_out_indented() {
         let mut h = with_request("raw-xml");
         let text = "<a><b>1</b></a>".to_owned();
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Text { text };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Text { text };
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         // Named for what it changes.
         h.get_by_label("Content-Type");
@@ -19527,7 +19553,7 @@ mod ui_tests {
             passed,
             error: (!passed).then(|| "expected 1 to equal 2".into()),
         };
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Err("x".into()),
             tests: vec![
                 test("status ok", true),
@@ -19537,7 +19563,7 @@ mod ui_tests {
             logs: Vec::new(),
             past: None,
         });
-        h.state_mut().resp_tab = RespTab::Tests;
+        h.state_mut().wb.resp_tab = RespTab::Tests;
         h.run();
         assert!(h.query_by_label("status ok").is_some());
         h.get_by_label("Failed (1)").click();
@@ -19597,7 +19623,7 @@ mod ui_tests {
             // Another site's: the jar turns it down, so it isn't listed as set.
             cookie("evil=1; Domain=other.org"),
         ];
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(head(headers))),
             tests: Vec::new(),
             logs: Vec::new(),
@@ -19623,7 +19649,7 @@ mod ui_tests {
         }
         assert_eq!(h.query_all_by_label_contains(" UTC").count(), 2);
         // No Set-Cookie, no tab: it doesn't stay stuck on an empty one.
-        h.state_mut().response.as_mut().unwrap().result = Ok(into_view(head(Vec::new())));
+        h.state_mut().wb.response.as_mut().unwrap().result = Ok(into_view(head(Vec::new())));
         h.run();
         assert!(h.query_by_label_contains("Cookies (").is_none());
         assert!(h.query_by_label("sid").is_none());
@@ -19638,34 +19664,34 @@ mod ui_tests {
     #[test]
     fn with_response_history_off_a_send_keeps_no_response() {
         let mut h = with_request("forget");
-        h.state_mut().settings = true;
-        h.state_mut().settings_tab = SettingsTab::General;
+        h.state_mut().wb.settings = true;
+        h.state_mut().wb.settings_tab = SettingsTab::General;
         h.run();
         h.get_by_label("Keep each request's last 10 responses")
             .click();
         h.run();
         h.state().save_state();
-        assert!(h.state().ws.load_state().forget_responses);
-        h.state_mut().settings = false;
-        h.state_mut().open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
+        assert!(h.state().wb.ws.load_state().forget_responses);
+        h.state_mut().wb.settings = false;
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = crate::http::tests::echo_server();
         h.run();
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
-        let path = h.state().open.as_ref().unwrap().path.clone();
-        assert_eq!(h.state().statuses.get(&path), Some(&200));
-        assert!(h.state().ws.responses(&path).is_empty(), "nothing kept");
+        wait(&mut h, |app| app.wb.response.is_some());
+        let path = h.state().wb.open.as_ref().unwrap().path.clone();
+        assert_eq!(h.state().wb.statuses.get(&path), Some(&200));
+        assert!(h.state().wb.ws.responses(&path).is_empty(), "nothing kept");
     }
 
     #[test]
     fn an_earlier_response_can_be_looked_back_at() {
         let mut h = with_request("past");
         let url = crate::http::tests::echo_server();
-        let body = |app: &App| match app.response.as_ref().map(|s| &s.result) {
+        let body = |app: &App| match app.wb.response.as_ref().map(|s| &s.result) {
             Some(Ok(view)) => view.text.to_lowercase(),
             _ => String::new(),
         };
         for path in ["first", "second"] {
-            h.state_mut().open.as_mut().unwrap().draft.url = format!("{url}/{path}");
+            h.state_mut().wb.open.as_mut().unwrap().draft.url = format!("{url}/{path}");
             h.get_by_label("Send").click();
             wait(&mut h, |app| {
                 body(app).starts_with(&format!("get /users/{path} "))
@@ -19688,11 +19714,11 @@ mod ui_tests {
             body(h.state())
         );
         // Kept on disk, so a restart still has them; Clear empties this request's list.
-        let path = h.state().open.as_ref().unwrap().path.clone();
-        assert_eq!(h.state().ws.responses(&path).len(), 2);
+        let path = h.state().wb.open.as_ref().unwrap().path.clone();
+        assert_eq!(h.state().wb.ws.responses(&path).len(), 2);
         // The tree row carries the last status, also after a restart.
         assert!(h.query_by_label("200").is_some());
-        assert_eq!(h.state().ws.last_statuses().get(&path), Some(&200));
+        assert_eq!(h.state().wb.ws.last_statuses().get(&path), Some(&200));
         // × deletes one: the first send, the one on screen, which stays shown but is no
         // longer one History can bring back.
         h.get_by_label("History: just now").click();
@@ -19703,16 +19729,16 @@ mod ui_tests {
             .unwrap()
             .click();
         h.run();
-        let left = h.state().ws.responses(&path);
+        let left = h.state().wb.ws.responses(&path);
         assert_eq!(left.len(), 1);
         assert!(body(h.state()).starts_with("get /users/first "));
-        assert_eq!(h.state().response.as_ref().unwrap().past, None);
+        assert_eq!(h.state().wb.response.as_ref().unwrap().past, None);
         // Now plain "History", after the sidebar tab of that name.
         h.get_all_by_label("History").last().unwrap().click();
         h.run();
         h.get_by_label("Clear response history").click();
         h.run();
-        assert!(h.state().ws.responses(&path).is_empty());
+        assert!(h.state().wb.ws.responses(&path).is_empty());
         assert!(h.query_by_label_contains("History: ").is_none());
         assert!(h.query_by_label("200").is_none(), "no status left to show");
     }
@@ -19724,8 +19750,8 @@ mod ui_tests {
         show_response(&mut h, "application/json", r#"{"id":1}"#.into());
         h.get_by_label("Save as example").click();
         h.run();
-        let path = h.state().open.as_ref().unwrap().path.clone();
-        let on_disk = h.state().ws.load_request(&path).unwrap();
+        let path = h.state().wb.open.as_ref().unwrap().path.clone();
+        let on_disk = h.state().wb.ws.load_request(&path).unwrap();
         assert_eq!(on_disk.url, "", "the unsaved URL edit stays a draft");
         assert_eq!(
             on_disk.examples,
@@ -19736,10 +19762,10 @@ mod ui_tests {
                 body: "{\n  \"id\": 1\n}".into(),
             }]
         );
-        let open = h.state().open.as_ref().unwrap();
+        let open = h.state().wb.open.as_ref().unwrap();
         assert!(open.dirty() && open.draft.examples.len() == 1);
         h.get_by_label("Examples (1)").click();
-        (h.state_mut().open.as_mut().unwrap().draft.examples).push(Example {
+        (h.state_mut().wb.open.as_mut().unwrap().draft.examples).push(Example {
             name: "missing".into(),
             status: 404,
             ..Default::default()
@@ -19803,7 +19829,7 @@ mod ui_tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::F);
         h.run();
         let find = |h: &mut Harness<'_, App>, query: &str| {
-            let shown = h.state_mut().response.as_mut().unwrap();
+            let shown = h.state_mut().wb.response.as_mut().unwrap();
             shown.result.as_mut().unwrap().find.query = query.into();
             h.run();
         };
@@ -19838,7 +19864,7 @@ mod ui_tests {
         h.key_press(Key::Escape);
         h.run();
         assert!(h.query_by_label("0/0").is_none() && h.query_by_label("Aa").is_none());
-        let shown = h.state().response.as_ref().unwrap();
+        let shown = h.state().wb.response.as_ref().unwrap();
         let find = &shown.result.as_ref().unwrap().find;
         assert!(
             find.query.is_empty() && find.hits.is_empty(),
@@ -19956,7 +19982,7 @@ mod ui_tests {
         h.run();
         assert_eq!(draft(&h).url, "{{host}}");
         // Enter picked the suggestion; it must not also have sent the request.
-        assert!(h.state().pending.is_empty());
+        assert!(h.state().wb.pending.is_empty());
         type_into(&mut h, 0, "/x");
         assert_eq!(draft(&h).url, "{{host}}/x", "cursor lands after the braces");
         shot(&mut h, "12-highlight");
@@ -20015,10 +20041,11 @@ mod ui_tests {
         assert!(warning.top() < before.bottom() && warning.bottom() > before.top());
         // A pre-request script may set it: only warned of when nothing could.
         let script = "pm.variables.set('base', 'http://x')";
-        h.state_mut().open.as_mut().unwrap().draft.pre_request = script.into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.pre_request = script.into();
         h.run();
         assert!(h.query_by_label_contains("Undefined").is_none());
         h.state_mut()
+            .wb
             .open
             .as_mut()
             .unwrap()
@@ -20038,9 +20065,9 @@ mod ui_tests {
         h.run();
         modal_save(&mut h);
         h.run();
-        assert_eq!(h.state().vars["base"], "http://example.test");
+        assert_eq!(h.state().wb.vars["base"], "http://example.test");
         assert_eq!(
-            h.state().active_env.as_deref(),
+            h.state().wb.active_env.as_deref(),
             Some("dev"),
             "editing keeps the env"
         );
@@ -20063,8 +20090,8 @@ mod ui_tests {
         type_into(&mut h, key + 1, "k-123");
         modal_save(&mut h);
         h.run();
-        assert_eq!(h.state().globals["apiKey"], "k-123");
-        let reopened = Workspace::open(h.state().ws.root.clone()).unwrap();
+        assert_eq!(h.state().wb.globals["apiKey"], "k-123");
+        let reopened = Workspace::open(h.state().wb.ws.root.clone()).unwrap();
         assert_eq!(reopened.env_vars(None).unwrap()["apiKey"], "k-123");
         h.get_by_label("Quick look").click();
         h.run();
@@ -20089,6 +20116,7 @@ mod ui_tests {
     fn a_variable_is_edited_where_it_lives_in_the_variables_panel() {
         let mut h = with_request("vars-panel");
         h.state()
+            .wb
             .ws
             .set_var(None, "host", "global-host", false)
             .unwrap();
@@ -20105,8 +20133,8 @@ mod ui_tests {
         h.key_press(Key::Enter);
         h.run();
         shot(&mut h, "21b-variables-panel");
-        assert_eq!(h.state().vars["host"], "10.0.0.2:80");
-        let (shared, secret) = h.state().ws.load_env(Some("dev")).unwrap();
+        assert_eq!(h.state().wb.vars["host"], "10.0.0.2:80");
+        let (shared, secret) = h.state().wb.ws.load_env(Some("dev")).unwrap();
         let host = |kv: &[KeyValue]| kv.iter().any(|v| v.key == "host");
         assert!(host(&shared) && !host(&secret), "{shared:?} {secret:?}");
         assert_eq!(
@@ -20120,7 +20148,7 @@ mod ui_tests {
         h.run();
         h.key_press(Key::Escape);
         h.run();
-        assert_eq!(h.state().globals["host"], "global-host");
+        assert_eq!(h.state().wb.globals["host"], "global-host");
         assert!(var_field(&h, "global-host").is_some(), "shown as it was");
     }
 
@@ -20128,7 +20156,7 @@ mod ui_tests {
     /// variable.
     fn mqtt_request(name: &str, port: u16) -> Harness<'static, App> {
         let mut h = with_request(name);
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "MQTT".into();
         d.url = format!("mqtt://127.0.0.1:{port}");
         d.auth = Auth::Basic {
@@ -20143,12 +20171,15 @@ mod ui_tests {
             ..Default::default()
         };
         d.mqtt.topics = vec![topic("a/#"), topic("denied")];
-        h.state_mut().vars.insert("device".into(), "tester".into());
+        h.state_mut()
+            .wb
+            .vars
+            .insert("device".into(), "tester".into());
         h
     }
 
     fn got(app: &App, text: &str) -> bool {
-        let events = app.stream.as_ref().unwrap().events();
+        let events = app.wb.stream.as_ref().unwrap().events();
         (events.iter()).any(|(_, e)| matches!(e, Event::In(t) if t == text))
     }
 
@@ -20159,7 +20190,7 @@ mod ui_tests {
     fn socketio_settings_reach_a_v2_server_mounted_elsewhere() {
         let (addr, server) = crate::stream::tests::socketio_v2_server("/chat");
         let mut h = with_request("sio-v2");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         (d.method, d.url) = ("SOCKETIO".into(), format!("http://{addr}/chat"));
         h.run();
         h.get_by_label("Settings").click();
@@ -20194,18 +20225,18 @@ mod ui_tests {
         h.get_by_label("Connect").click();
         wait_live(&mut h, |app| got(app, r#"welcome {"n":1}"#));
         // Not an event: refused beside the box, and the connection goes on.
-        h.state_mut().compose.text = "[1, 2]".into();
+        h.state_mut().wb.compose.text = "[1, 2]".into();
         h.get_by_label("Send").click();
         h.run_steps(2);
         assert!(
-            h.state().compose.error.contains("event name"),
+            h.state().wb.compose.error.contains("event name"),
             "{}",
-            h.state().compose.error
+            h.state().wb.compose.error
         );
         // Under the box, where the eye is: the status bar is far away.
         assert!(h.query_by_label_contains("event name").is_some());
-        assert!(!h.state().status.contains("event name"));
-        assert!(h.state().stream.as_ref().unwrap().live);
+        assert!(!h.state().wb.status.contains("event name"));
+        assert!(h.state().wb.stream.as_ref().unwrap().live);
         // The event named in its own field, its argument in the box; Ack asks for an answer.
         let hint = Some("chat; empty: the message names it");
         for step in 0..2 {
@@ -20219,11 +20250,11 @@ mod ui_tests {
             h.run();
         }
         h.get_by_label("Ack").click();
-        h.state_mut().compose.text = r#"{"text": "hi"}"#.into();
+        h.state_mut().wb.compose.text = r#"{"text": "hi"}"#.into();
         h.run();
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             (events.iter()).any(|(_, e)| matches!(e, Event::Out(_)))
         });
         h.get_by_label("Disconnect").click();
@@ -20339,7 +20370,7 @@ mod ui_tests {
                 ],
             ),
         ] {
-            h.state_mut().open.as_mut().unwrap().draft.method = method.into();
+            h.state_mut().wb.open.as_mut().unwrap().draft.method = method.into();
             h.run();
             h.get_by_label("Settings").click();
             h.run();
@@ -20349,7 +20380,7 @@ mod ui_tests {
                 .collect();
             assert_eq!(shown, want, "{method}");
         }
-        h.state_mut().open.as_mut().unwrap().draft.method = "GRPC".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GRPC".into();
         h.run();
         // Import paths are typed a folder a line: Enter starts the next one.
         h.get_by_role(Role::MultilineTextInput).click();
@@ -20372,7 +20403,7 @@ mod ui_tests {
         // Only the will is set, and the tab says so.
         h.get_by_label("Settings").click();
         h.run();
-        h.state_mut().open.as_mut().unwrap().draft.mqtt.client_id = "tester".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.mqtt.client_id = "tester".into();
         h.run();
         shot(&mut h, "65-mqtt-settings");
         h.get_by_label("Topics (2)").click();
@@ -20386,43 +20417,50 @@ mod ui_tests {
         // told less than 500 ms (what was asked, less the harness's 250 ms step). A
         // runner slow to connect got there: 308 ms on macOS CI, 369 ms here after a
         // sleep of 750 ms.
-        h.state_mut().drafts_due = None;
+        h.state_mut().wb.drafts_due = None;
         h.step();
         let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(delay >= Duration::from_millis(500), "{delay:?}");
 
-        h.state_mut().compose.text = "ping".into();
+        h.state_mut().wb.compose.text = "ping".into();
         for (topic, why) in [("", "needs a topic"), ("cmd/#", "subscribing")] {
-            h.state_mut().open.as_mut().unwrap().draft.mqtt.topic = topic.into();
+            h.state_mut().wb.open.as_mut().unwrap().draft.mqtt.topic = topic.into();
             h.get_by_label("Send").click();
             h.run_steps(2);
             assert!(
-                h.state().compose.error.contains(why),
+                h.state().wb.compose.error.contains(why),
                 "{}",
-                h.state().compose.error
+                h.state().wb.compose.error
             );
         }
         // 3.1.1 has nowhere to put them; dropping them silently would mislead.
-        let m = &mut h.state_mut().open.as_mut().unwrap().draft.mqtt;
+        let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
         (m.topic, m.user_properties) = ("cmd".into(), vec![KeyValue::new("unit", "C")]);
         h.get_by_label("Send").click();
         h.run_steps(2);
         assert!(
-            h.state().compose.error.contains("MQTT 5"),
+            h.state().wb.compose.error.contains("MQTT 5"),
             "{}",
-            h.state().compose.error
+            h.state().wb.compose.error
         );
-        let m = &mut h.state_mut().open.as_mut().unwrap().draft.mqtt;
+        let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
         (m.user_properties[0].enabled, m.expiry_secs) = (false, 60);
-        h.state_mut().compose.error.clear();
+        h.state_mut().wb.compose.error.clear();
         h.get_by_label("Send").click();
         h.run_steps(2);
         assert!(
-            h.state().compose.error.contains("MQTT 5"),
+            h.state().wb.compose.error.contains("MQTT 5"),
             "{}",
-            h.state().compose.error
+            h.state().wb.compose.error
         );
-        h.state_mut().open.as_mut().unwrap().draft.mqtt.expiry_secs = 0;
+        h.state_mut()
+            .wb
+            .open
+            .as_mut()
+            .unwrap()
+            .draft
+            .mqtt
+            .expiry_secs = 0;
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| got(app, "[a/echo] echo cmd ping"));
         shot(&mut h, "33-mqtt");
@@ -20435,7 +20473,7 @@ mod ui_tests {
         );
         ticks[1].click();
         wait_live(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             (events.iter()).any(|(_, e)| *e == Event::Info("unsubscribed: denied".into()))
         });
 
@@ -20443,10 +20481,10 @@ mod ui_tests {
         // Not `!live`: that flips on the click, before the session has said how it ended,
         // and a slow runner (CI's macOS) then sees the events without the close.
         wait(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             matches!(events.last(), Some((_, Event::Closed(_))))
         });
-        let events = h.state().stream.as_ref().unwrap().events();
+        let events = h.state().wb.stream.as_ref().unwrap().events();
         let (_, last) = events.last().unwrap();
         assert_eq!(*last, Event::Closed("disconnected".into()), "{events:?}");
     }
@@ -20457,16 +20495,16 @@ mod ui_tests {
     #[test]
     fn a_menu_bar_pick_acts_as_its_shortcut() {
         let mut h = with_request("menu-bar");
-        assert!(!h.state().hide_sidebar);
+        assert!(!h.state().wb.hide_sidebar);
         for hidden in [true, false] {
             h.event(crate::menu::pressed(&KEYED_ACTIONS[2].0));
             h.run();
-            assert_eq!(h.state().hide_sidebar, hidden);
+            assert_eq!(h.state().wb.hide_sidebar, hidden);
         }
-        let tabs = h.state().tabs.len();
+        let tabs = h.state().wb.tabs.len();
         h.event(crate::menu::pressed(&NEW_REQUEST));
         h.run();
-        assert!(h.state().tabs.len() > tabs || h.state().dialog.is_some());
+        assert!(h.state().wb.tabs.len() > tabs || h.state().wb.dialog.is_some());
     }
 
     /// On a Mac the content runs under the title bar: the sidebar starts below the
@@ -20482,7 +20520,7 @@ mod ui_tests {
         h.run();
         assert!(top(&h) >= TITLE_BAR, "{}", top(&h));
         shot(&mut h, "69-title-bar");
-        h.state_mut().hide_sidebar = true;
+        h.state_mut().wb.hide_sidebar = true;
         h.run();
         // The topmost "r" is the tab; the request's name below it is another.
         let tab = (h.get_all_by_label("r").map(|n| n.rect()))
@@ -20499,7 +20537,7 @@ mod ui_tests {
     #[test]
     fn nats_subscribes_publishes_asks_and_disconnects() {
         let mut h = with_request("nats");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "NATS".into();
         d.url = format!("nats://127.0.0.1:{}", crate::nats::tests::server());
         let subject = |subject: &str| model::NatsSubject {
@@ -20518,22 +20556,22 @@ mod ui_tests {
         h.run();
         h.get_by_label("Connect").click();
         wait_live(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             (events.iter()).any(|(_, e)| *e == Event::Info("subscribed: audit".into()))
         });
 
-        h.state_mut().compose.text = "ping".into();
+        h.state_mut().wb.compose.text = "ping".into();
         for (subject, why) in [("", "needs a subject"), ("orders.*", "subscribing")] {
-            h.state_mut().open.as_mut().unwrap().draft.nats.subject = subject.into();
+            h.state_mut().wb.open.as_mut().unwrap().draft.nats.subject = subject.into();
             h.get_by_label("Send").click();
             h.run_steps(2);
             assert!(
-                h.state().compose.error.contains(why),
+                h.state().wb.compose.error.contains(why),
                 "{}",
-                h.state().compose.error
+                h.state().wb.compose.error
             );
         }
-        h.state_mut().open.as_mut().unwrap().draft.nats.subject = "orders.new".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.nats.subject = "orders.new".into();
         h.get_by_label("Send").click();
         // The header's variable is filled in; it comes back on orders.>.
         wait_live(&mut h, |app| {
@@ -20541,7 +20579,7 @@ mod ui_tests {
         });
         shot(&mut h, "66-nats");
 
-        let n = &mut h.state_mut().open.as_mut().unwrap().draft.nats;
+        let n = &mut h.state_mut().wb.open.as_mut().unwrap().draft.nats;
         (n.subject, n.send) = ("svc.echo".into(), model::NatsSend::Request);
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| {
@@ -20552,16 +20590,16 @@ mod ui_tests {
         let ticks: Vec<_> = h.get_all_by_role(Role::CheckBox).collect();
         ticks[1].click();
         wait_live(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             (events.iter()).any(|(_, e)| *e == Event::Info("unsubscribed: audit".into()))
         });
 
         h.get_by_label("Disconnect").click();
         wait(&mut h, |app| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             matches!(events.last(), Some((_, Event::Closed(_))))
         });
-        let events = h.state().stream.as_ref().unwrap().events();
+        let events = h.state().wb.stream.as_ref().unwrap().events();
         let (_, last) = events.last().unwrap();
         assert_eq!(*last, Event::Closed("disconnected".into()), "{events:?}");
     }
@@ -20573,7 +20611,7 @@ mod ui_tests {
     fn nats_reads_a_stream_and_a_bucket() {
         let server = crate::nats::tests::real(&[("ORDERS", "orders.>")], &["config"]);
         let mut h = with_request("nats-js");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "NATS".into();
         d.url = format!("nats://127.0.0.1:{}", server.port);
         d.nats.subjects = vec![model::NatsSubject {
@@ -20593,13 +20631,13 @@ mod ui_tests {
         );
         h.get_by_label("Connect").click();
         let said = |app: &App, start: &str| {
-            let events = app.stream.as_ref().unwrap().events();
+            let events = app.wb.stream.as_ref().unwrap().events();
             (events.iter()).any(|(_, e)| matches!(e, Event::Info(s) if s.starts_with(start)))
         };
         wait_live(&mut h, |app| {
             said(app, "subscribed: orders.> in ORDERS (new)")
         });
-        h.state_mut().compose.text = "ping".into();
+        h.state_mut().wb.compose.text = "ping".into();
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| got(app, "[orders.new · ORDERS #1] ping"));
         assert!(said(h.state(), "orders.new: stored in ORDERS as #1"));
@@ -20611,7 +20649,7 @@ mod ui_tests {
         h.run();
         // No bucket named yet.
         assert!(h.get_by_label("Keys").accesskit_node().is_disabled());
-        let n = &mut h.state_mut().open.as_mut().unwrap().draft.nats;
+        let n = &mut h.state_mut().wb.open.as_mut().unwrap().draft.nats;
         (n.bucket, n.key, n.value) = ("config".into(), "mode".into(), "{{host}}".into());
         h.run();
         h.get_by_label("Put").click();
@@ -20629,7 +20667,7 @@ mod ui_tests {
     #[test]
     fn mqtt_5_publishes_user_properties() {
         let mut h = mqtt_request("mqtt5", crate::mqtt::tests::broker_v5());
-        let m = &mut h.state_mut().open.as_mut().unwrap().draft.mqtt;
+        let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
         (m.client_id, m.v5, m.topic) = ("tester".into(), true, "cmd".into());
         let mut off = KeyValue::new("off", "x");
         off.enabled = false;
@@ -20643,7 +20681,7 @@ mod ui_tests {
         h.run();
         h.get_by_label("Connect").click();
         wait_live(&mut h, |app| got(app, "[a/1] hello"));
-        h.state_mut().compose.text = "ping".into();
+        h.state_mut().wb.compose.text = "ping".into();
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| {
             let tags = "content-type=text/plain · response-topic=reply/tester · expiry=60s";
@@ -20654,14 +20692,14 @@ mod ui_tests {
         });
         shot(&mut h, "67-mqtt-properties");
         h.get_by_label("Disconnect").click();
-        wait(&mut h, |app| !app.stream.as_ref().unwrap().live);
+        wait(&mut h, |app| !app.wb.stream.as_ref().unwrap().live);
     }
 
     #[test]
     fn grpc_streams_connect_take_messages_and_end() {
         let mut h = with_request("grpc-stream");
         let (proto, url) = crate::grpc::tests::greeter();
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         (d.method, d.url, d.proto) = ("GRPC".into(), url, proto);
         d.rpc = "greet.v1.Greeter/Hello".into();
         d.body = Body::Json {
@@ -20672,11 +20710,11 @@ mod ui_tests {
             h.query_by_label("Connect").is_none(),
             "a unary method sends"
         );
-        h.state_mut().open.as_mut().unwrap().draft.rpc = "greet.v1.Greeter/Chat".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.rpc = "greet.v1.Greeter/Chat".into();
         h.run();
         h.get_by_label("Connect").click();
         let replies = |app: &App| {
-            let s = app.stream.as_ref().unwrap();
+            let s = app.wb.stream.as_ref().unwrap();
             s.events()
                 .iter()
                 .filter(|(_, e)| matches!(e, Event::In(_)))
@@ -20685,24 +20723,25 @@ mod ui_tests {
         wait_live(&mut h, |app| replies(app) == 1);
 
         // A typo is refused before it reaches the wire; the call goes on.
-        h.state_mut().compose.text = r#"{"nmae": "bob"}"#.into();
+        h.state_mut().wb.compose.text = r#"{"nmae": "bob"}"#.into();
         h.get_by_label("Send").click();
         h.run_steps(2);
         assert!(
-            h.state().compose.error.contains("nmae"),
+            h.state().wb.compose.error.contains("nmae"),
             "{}",
-            h.state().compose.error
+            h.state().wb.compose.error
         );
-        h.state_mut().compose.text = r#"{"name": "bob"}"#.into();
+        h.state_mut().wb.compose.text = r#"{"name": "bob"}"#.into();
         h.get_by_label("Send").click();
         wait_live(&mut h, |app| replies(app) == 2);
         shot(&mut h, "32-grpc-stream");
 
         // Half-close: the server finishes its side and the call ends cleanly.
         h.get_by_label("End stream").click();
-        wait(&mut h, |app| !app.stream.as_ref().unwrap().live);
+        wait(&mut h, |app| !app.wb.stream.as_ref().unwrap().live);
         let events: Vec<_> = h
             .state()
+            .wb
             .stream
             .as_ref()
             .unwrap()
@@ -20734,7 +20773,7 @@ mod ui_tests {
         h.get_by_label("GraphQL").click();
         h.run();
         let schema = crate::graphql::parse(&crate::graphql::tests::sample());
-        h.state_mut().explorer.schema = Some(schema);
+        h.state_mut().wb.explorer.schema = Some(schema);
         h.run();
         let query = |h: &Harness<'_, App>| match &draft(h).body {
             Body::GraphQL { query, .. } => query.clone(),
@@ -20781,7 +20820,7 @@ mod ui_tests {
         h.run();
         fn set(h: &mut Harness<'_, App>, text: &str) {
             if let Body::GraphQL { query, .. } =
-                &mut h.state_mut().open.as_mut().unwrap().draft.body
+                &mut h.state_mut().wb.open.as_mut().unwrap().draft.body
             {
                 *query = text.into();
             }
@@ -20793,7 +20832,7 @@ mod ui_tests {
             "one operation needs no picker"
         );
         set(&mut h, "query A { a }\nmutation B { b }");
-        let o = h.state_mut().open.as_mut().unwrap();
+        let o = h.state_mut().wb.open.as_mut().unwrap();
         o.saved = o.draft.clone();
         h.get(combo("A")).click();
         h.run();
@@ -20802,7 +20841,7 @@ mod ui_tests {
         assert_eq!(draft(&h).operation, "B");
         assert!(h.query(combo("B")).is_some());
         // An edit like any other, saved with the request.
-        assert!(h.state().open.as_ref().unwrap().dirty());
+        assert!(h.state().wb.open.as_ref().unwrap().dirty());
     }
 
     /// A one-line query (pasted from devtools) is laid out on a click, and the editor
@@ -20810,13 +20849,13 @@ mod ui_tests {
     #[test]
     fn a_graphql_query_is_beautified_and_reaches_the_divider() {
         let mut h = with_request("gql-beautify");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "GRAPHQL".into();
         d.body = Body::GraphQL {
             query: "{ a { b } }".into(),
             variables: String::new(),
         };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         h.get_by_label("Beautify").click();
         h.run();
@@ -20835,7 +20874,7 @@ mod ui_tests {
     #[test]
     fn the_proto_path_has_room() {
         let mut h = with_request("proto-room");
-        h.state_mut().open.as_mut().unwrap().draft.method = "GRPC".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GRPC".into();
         h.run();
         let field = (h.get_all_by_role(Role::TextInput))
             .find(|n| n.accesskit_node().placeholder() == Some("protos/service.proto"))
@@ -20868,7 +20907,7 @@ mod ui_tests {
                 ]}
             ]
         }}});
-        h.state_mut().explorer.schema = Some(crate::graphql::parse(&json.to_string()));
+        h.state_mut().wb.explorer.schema = Some(crate::graphql::parse(&json.to_string()));
         h.run();
         h.get_by_label("ticks: Int").click_accesskit();
         h.run();
@@ -20890,9 +20929,10 @@ mod ui_tests {
         h.run();
         h.get_by_label("GraphQL").click();
         h.run();
-        h.state_mut().explorer.schema =
+        h.state_mut().wb.explorer.schema =
             Some(crate::graphql::parse(&crate::graphql::tests::sample()));
-        if let Body::GraphQL { query, .. } = &mut h.state_mut().open.as_mut().unwrap().draft.body {
+        if let Body::GraphQL { query, .. } = &mut h.state_mut().wb.open.as_mut().unwrap().draft.body
+        {
             *query = "query Q($id: ID!, $first: Int = 10, $role: Role, $input: UserInput, \
                 $on: Boolean) { user(id: $id) { id } }"
                 .into();
@@ -21001,7 +21041,7 @@ mod ui_tests {
             .click_accesskit();
         h.run();
         assert_eq!(input(&h)["email"], "");
-        assert!(h.state().ws.load_state().gql_blank);
+        assert!(h.state().wb.ws.load_state().gql_blank);
         // Emptied, a variable is left out.
         on_row(&h, "$id ID!", Role::TextInput).click();
         h.run();
@@ -21011,7 +21051,7 @@ mod ui_tests {
         assert!(!variables(&h).contains("\"id\""), "{}", variables(&h));
         // One the query doesn't declare can be removed.
         if let Body::GraphQL { variables, .. } =
-            &mut h.state_mut().open.as_mut().unwrap().draft.body
+            &mut h.state_mut().wb.open.as_mut().unwrap().draft.body
         {
             *variables = "{\"old\": 1, \"first\": 2}".into();
         }
@@ -21023,7 +21063,7 @@ mod ui_tests {
         // The JSON stays a click away.
         h.get_by_label("JSON").click();
         h.run();
-        assert!(h.state().explorer.vars_json);
+        assert!(h.state().wb.explorer.vars_json);
         h.get_all_by_role(Role::MultilineTextInput).nth(1).unwrap();
     }
 
@@ -21040,7 +21080,8 @@ mod ui_tests {
         h.get_by_label("GraphQL").click();
         h.run();
         let fields: Vec<String> = (0..300).map(|i| format!("  field{i}")).collect();
-        if let Body::GraphQL { query, .. } = &mut h.state_mut().open.as_mut().unwrap().draft.body {
+        if let Body::GraphQL { query, .. } = &mut h.state_mut().wb.open.as_mut().unwrap().draft.body
+        {
             *query = format!("query {{\n{}\n}}", fields.join("\n"));
         }
         h.run();
@@ -21075,7 +21116,7 @@ mod ui_tests {
         let url = crate::http::tests::json_server(crate::graphql::tests::sample());
         type_into(&mut h, 0, &url);
         h.get_by_label("Fetch schema").click();
-        wait(&mut h, |app| !app.explorer.loading);
+        wait(&mut h, |app| !app.wb.explorer.loading);
         // A field's ▸ opens the fields of what it returns, and theirs in turn.
         let open = |h: &mut Harness<'_, App>, label: &str| {
             let line = h.get_all_by_label(label).last().unwrap().rect();
@@ -21153,17 +21194,17 @@ mod ui_tests {
         h.get_by_label("version: String").click_accesskit();
         h.run();
         assert_eq!(query(&h), "query Version {\n  version\n}\n");
-        assert!(h.state().ws.load_state().gql_replace);
+        assert!(h.state().wb.ws.load_state().gql_replace);
     }
 
     /// The request editor has its own Save; the modal's is drawn last.
     #[test]
     fn edits_made_while_away_show_up_when_the_window_regains_focus() {
         let mut h = with_request("refocus");
-        let path = h.state().open.as_ref().unwrap().path.clone();
+        let path = h.state().wb.open.as_ref().unwrap().path.clone();
         // What an MCP client or a git pull does while the user is in another window.
         let external = |h: &Harness<'_, App>, url: &str| {
-            let ws = &h.state().ws;
+            let ws = &h.state().wb.ws;
             let req = Request {
                 url: url.into(),
                 ..Default::default()
@@ -21178,7 +21219,7 @@ mod ui_tests {
         h.event(egui::Event::WindowFocused(true));
         h.run();
         assert_eq!(draft(&h).url, "http://first");
-        assert_eq!(h.state().vars["host"], "http://first");
+        assert_eq!(h.state().wb.vars["host"], "http://first");
         h.get_by_label("first");
 
         // Unsaved typing must survive; the user is told instead.
@@ -21187,7 +21228,7 @@ mod ui_tests {
         h.event(egui::Event::WindowFocused(true));
         h.run();
         assert_eq!(draft(&h).url, "http://first/mine");
-        assert!(h.state().status.contains("changed on disk"));
+        assert!(h.state().wb.status.contains("changed on disk"));
         h.get_by_label("second");
     }
 
@@ -21317,7 +21358,7 @@ mod ui_tests {
             click(&mut h, at, egui::PointerButton::Primary);
         }
         assert!(matches!(
-            &h.state().dialog,
+            &h.state().wb.dialog,
             Some(Dialog::Name { kind: NameKind::NewVar { env: None, value, secret: true }, .. })
                 if value == "abc123"
         ));
@@ -21327,8 +21368,8 @@ mod ui_tests {
         h.run();
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none(), "{}", h.state().status);
-        let (shared, secret) = h.state().ws.load_env(None).unwrap();
+        assert!(h.state().wb.dialog.is_none(), "{}", h.state().wb.status);
+        let (shared, secret) = h.state().wb.ws.load_env(None).unwrap();
         assert_eq!(
             shared,
             [KeyValue::new("token", "abc123")],
@@ -21343,7 +21384,7 @@ mod ui_tests {
         let raw = r#"{"a":[1,2],"b":"x"}"#;
         show_response(&mut h, "application/json", raw.into());
         let text = |h: &Harness<'_, App>| {
-            let shown = h.state().response.as_ref().unwrap();
+            let shown = h.state().wb.response.as_ref().unwrap();
             shown.result.as_ref().unwrap().text.clone()
         };
         assert!(text(&h).starts_with("{\n  \"a\": ["), "{}", text(&h));
@@ -21359,25 +21400,25 @@ mod ui_tests {
         shot(&mut h, "40-response-pretty");
         h.get_by_label("Wrap").click();
         h.run();
-        assert!(h.state().wrap_response);
+        assert!(h.state().wb.wrap_response);
         h.get_by_label("Raw").click();
         h.run();
         shot(&mut h, "41-response-raw-wrapped");
         show_response(&mut h, "application/json", raw.into());
-        let ws = h.state().ws.clone();
+        let ws = h.state().wb.ws.clone();
         assert!(ws.load_state().wrap_response, "kept for the next start");
 
         h.get_by_label("Save…").click();
         h.run();
         let file = ws.root.join("body.json");
-        let Some(Dialog::SaveBody { path, .. }) = &mut h.state_mut().dialog else {
+        let Some(Dialog::SaveBody { path, .. }) = &mut h.state_mut().wb.dialog else {
             panic!("the save dialog should be open");
         };
         assert!(path.ends_with("r.json"), "named after the request: {path}");
         *path = file.display().to_string();
         h.key_press(Key::Enter);
         h.run();
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), raw, "as received");
     }
 
@@ -21412,6 +21453,7 @@ mod ui_tests {
         assert!(field(&h, "Filter: //item/@id").is_none());
         let view = h
             .state_mut()
+            .wb
             .response
             .as_mut()
             .unwrap()
@@ -21451,14 +21493,15 @@ mod ui_tests {
         assert!(!filter(&h), "nor a filter to run over all of it");
         h.get_by_label("Save to file…").click();
         h.run();
-        assert!(matches!(h.state().dialog, Some(Dialog::SaveBody { .. })));
-        h.state_mut().dialog = None;
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::SaveBody { .. })));
+        h.state_mut().wb.dialog = None;
         h.get_by_label("Show anyway").click();
         h.run();
         assert!(h.query_by_label("Pretty").is_some());
         assert!(filter(&h));
         let view = h
             .state()
+            .wb
             .response
             .as_ref()
             .unwrap()
@@ -21498,7 +21541,7 @@ mod ui_tests {
         let mut png = Vec::new();
         (img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)).unwrap();
         let show = |h: &mut Harness<'_, App>, bytes: Vec<u8>| {
-            h.state_mut().response = Some(Shown {
+            h.state_mut().wb.response = Some(Shown {
                 result: Ok(into_view(http::Response {
                     status: 200,
                     reason: "OK".into(),
@@ -21526,8 +21569,8 @@ mod ui_tests {
         }
         h.get_by_label("Save…").click();
         h.run();
-        let file = h.state().ws.root.join("body.png");
-        let Some(Dialog::SaveBody { path, .. }) = &mut h.state_mut().dialog else {
+        let file = h.state().wb.ws.root.join("body.png");
+        let Some(Dialog::SaveBody { path, .. }) = &mut h.state_mut().wb.dialog else {
             panic!("the save dialog should be open");
         };
         assert!(path.ends_with("r.png"), "named for its type: {path}");
@@ -21554,10 +21597,10 @@ mod ui_tests {
         show(&mut h, b"PK\x03\x04\xff\xff".to_vec());
         assert!(h.query_by_label_contains("6 B of binary data").is_some());
         assert!(h.query_by_label("Open in browser").is_none());
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         h.get_by_label("Save to file…").click();
         h.run();
-        assert!(matches!(h.state().dialog, Some(Dialog::SaveBody { .. })));
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::SaveBody { .. })));
     }
 
     /// What this pane can't draw goes to the browser (or PDF viewer) with the bytes that
@@ -21584,7 +21627,7 @@ mod ui_tests {
         assert_eq!(external_type(&head("application/json")), None);
 
         let mut h = with_request("report");
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 bytes: Some(b"%PDF-1.7\n\xe2\xe3\xcf\xd3".to_vec()),
                 ..head("application/pdf")
@@ -21597,7 +21640,7 @@ mod ui_tests {
         h.get_by_label("Open in browser");
         h.get_by_label("Save…").click();
         h.run();
-        let Some(Dialog::SaveBody { path, .. }) = &h.state().dialog else {
+        let Some(Dialog::SaveBody { path, .. }) = &h.state().wb.dialog else {
             panic!("the save dialog should be open");
         };
         assert!(path.ends_with(".pdf"), "{path}");
@@ -21623,7 +21666,7 @@ mod ui_tests {
     fn an_svg_response_opens_as_a_picture_and_switches_to_its_text() {
         let mut h = with_request("logo");
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="10" height="10"/></svg>"#;
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -21708,7 +21751,7 @@ mod ui_tests {
     #[test]
     fn a_pdf_response_is_previewed_page_by_page() {
         let mut h = with_request("pages");
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -21753,9 +21796,9 @@ mod ui_tests {
     #[test]
     fn background_tabs_keep_only_small_responses() {
         let mut h = with_request("parked");
-        let ws = h.state().ws.clone();
+        let ws = h.state().wb.ws.clone();
         let s = ws.create_request(&ws.collections(), "s").unwrap();
-        let r = h.state().open.as_ref().unwrap().path.clone();
+        let r = h.state().wb.open.as_ref().unwrap().path.clone();
         h.state_mut().reload();
         // Pinned: a preview tab would be reused for `s` rather than parked.
         h.state_mut().activate(r.clone(), true);
@@ -21764,9 +21807,9 @@ mod ui_tests {
             h.state_mut().activate(s.clone(), true);
             h.state_mut().activate(r.clone(), true);
             h.run();
-            assert_eq!(h.state().response.is_some(), kept, "{size} bytes");
-            assert_eq!(h.state().status.contains("wasn't kept"), !kept);
-            h.state_mut().status.clear();
+            assert_eq!(h.state().wb.response.is_some(), kept, "{size} bytes");
+            assert_eq!(h.state().wb.status.contains("wasn't kept"), !kept);
+            h.state_mut().wb.status.clear();
         }
     }
 
@@ -21781,7 +21824,7 @@ mod ui_tests {
         use serde_json::{Value, json};
         let ws = workspace("mcp-window");
         let mut h = harness(ws.clone());
-        h.state_mut().mcp_window = true;
+        h.state_mut().wb.mcp_window = true;
         h.step();
         let state = ws.load_state();
         assert!(
@@ -21857,11 +21900,11 @@ mod ui_tests {
 
         // What was saved shows in the tree without the window losing focus first.
         let shown = |n: &Node| matches!(n, Node::Folder { children, .. } if !children.is_empty());
-        assert!(h.state().tree.iter().any(shown), "the tree reloaded");
+        assert!(h.state().wb.tree.iter().any(shown), "the tree reloaded");
         assert_eq!(text(4)["environment"], "dev");
         assert_eq!(text(5)["unsaved"], true);
         // The inline request left its name out: still "list", not renamed to nothing.
-        assert_eq!(h.state().open.as_ref().unwrap().draft.name, "list");
+        assert_eq!(h.state().wb.open.as_ref().unwrap().draft.name, "list");
 
         // Send went out as the window has it: unsaved header, environment's host.
         let sent = text(6);
@@ -21877,7 +21920,7 @@ mod ui_tests {
             (Some("users/list"), Some(false))
         );
         assert_eq!(replies[8]["result"]["isError"], true);
-        assert_eq!(h.state().active_env.as_deref(), Some("dev"));
+        assert_eq!(h.state().wb.active_env.as_deref(), Some("dev"));
 
         // Without the token, or from a web page, the door stays shut.
         let raw = |headers: &str| {
@@ -21900,7 +21943,7 @@ mod ui_tests {
         assert!(raw(&format!("{token}origin: https://evil.test\r\n")).contains(" 403 "));
 
         // Switched off, the port is closed and the relay says why.
-        h.state_mut().mcp_window = false;
+        h.state_mut().wb.mcp_window = false;
         h.step();
         assert_eq!(ws.load_state().mcp_addr, "");
         let mut out = Vec::new();
@@ -21930,18 +21973,18 @@ mod ui_tests {
         };
         let mut h = harness(ws.clone());
         let port = free();
-        h.state_mut().mcp_bind_port = port;
-        h.state_mut().mcp_window = true;
+        h.state_mut().wb.mcp_bind_port = port;
+        h.state_mut().wb.mcp_window = true;
         h.step();
         assert_eq!(ws.load_state().mcp_addr, format!("127.0.0.1:{port}"));
         assert!(pinged());
 
         let other = free();
-        h.state_mut().mcp_bind_port = other;
+        h.state_mut().wb.mcp_bind_port = other;
         h.step();
         let addr = |p: u16| format!("127.0.0.1:{p}");
         assert_eq!(ws.load_state().mcp_addr, addr(port), "not while typing");
-        h.state_mut().mcp_rebind = true;
+        h.state_mut().wb.mcp_rebind = true;
         h.step();
         assert_eq!(ws.load_state().mcp_addr, addr(other));
         assert!(pinged());
@@ -21953,7 +21996,7 @@ mod ui_tests {
         // One on every interface is reached on loopback.
         let any: std::net::SocketAddr = "0.0.0.0:80".parse().unwrap();
         assert_eq!(reach(any).to_string(), "127.0.0.1:80");
-        h.state_mut().settings = true;
+        h.state_mut().wb.settings = true;
         h.run();
         h.get_by_label("MCP").click();
         h.run();
@@ -21969,7 +22012,7 @@ mod ui_tests {
         // The token's Copy comes before the setup's.
         h.get_all_by_label("Copy").next().unwrap().click();
         h.run();
-        assert_eq!(h.state().status, "Copied the token");
+        assert_eq!(h.state().wb.status, "Copied the token");
     }
 
     /// The token and the passphrase are kept by the workspace, not by the window's saved
@@ -21987,7 +22030,7 @@ mod ui_tests {
         };
         h.run();
         assert!(h.query(sync_button()).is_none(), "nothing to sync with yet");
-        h.state_mut().settings = true;
+        h.state_mut().wb.settings = true;
         h.run();
         // The tab; the status bar's button is the one tested above and below.
         h.get_by_label("Sync").click();
@@ -21997,10 +22040,10 @@ mod ui_tests {
         let why = |h: &Harness<'_, App>, text: &str| h.query_by_label(text).is_some();
         assert!(why(&h, "Fill in the repository and branch first"));
 
-        h.state_mut().remote.repo = "https://github.com/o/r".into();
+        h.state_mut().wb.remote.repo = "https://github.com/o/r".into();
         h.run();
         assert!(why(&h, "Paste a token first"));
-        h.state_mut().remote_token = "ghp_s3cret".into();
+        h.state_mut().wb.remote_token = "ghp_s3cret".into();
         h.run();
         assert!(!button(&h, "Sync now").accesskit_node().is_disabled());
         h.get_by_label("Cookies").click();
@@ -22013,7 +22056,7 @@ mod ui_tests {
             &h,
             "Set a passphrase first: what's ticked goes encrypted"
         ));
-        h.state_mut().remote_passphrase = "pa55phrase".into();
+        h.state_mut().wb.remote_passphrase = "pa55phrase".into();
         h.run();
         assert!(!button(&h, "Sync now").accesskit_node().is_disabled());
         shot(&mut h, "sync-settings");
@@ -22027,7 +22070,7 @@ mod ui_tests {
             ws.sync_secret(crate::store::SYNC_PASSPHRASE),
             Ok(Some("pa55phrase".into()))
         );
-        assert!(h.state().remote_token.is_empty() && h.state().remote_passphrase.is_empty());
+        assert!(h.state().wb.remote_token.is_empty() && h.state().wb.remote_passphrase.is_empty());
         let state = ws.load_state();
         assert_eq!(state.remote.path(), "o/r");
         assert!(state.remote.share.cookies && !state.remote.share.secrets);
@@ -22043,6 +22086,7 @@ mod ui_tests {
             "environments/dev.toml".into(),
         ];
         h.state()
+            .wb
             .tx
             .send(Msg::Synced(Ok(Outcome::Conflicts(both))))
             .unwrap();
@@ -22052,7 +22096,7 @@ mod ui_tests {
         shot(&mut h, "sync-conflict");
         button(&h, "Cancel").click();
         h.run();
-        assert!(h.state().dialog.is_none() && !h.state().syncing);
+        assert!(h.state().wb.dialog.is_none() && !h.state().wb.syncing);
 
         ws.create_request(&ws.collections(), "pulled").unwrap();
         let jar = crate::cookies::Jar::default();
@@ -22065,15 +22109,15 @@ mod ui_tests {
             pulled: 1,
             pushed: 0,
         };
-        h.state().tx.send(Msg::Synced(Ok(synced))).unwrap();
+        h.state().wb.tx.send(Msg::Synced(Ok(synced))).unwrap();
         h.run();
         assert!(
-            h.state().status.contains("1 files came in"),
+            h.state().wb.status.contains("1 files came in"),
             "{}",
-            h.state().status
+            h.state().wb.status
         );
         h.get_by_label("pulled");
-        let rows = h.state().cookies.rows();
+        let rows = h.state().wb.cookies.rows();
         assert!(rows.iter().any(|r| r.value == "pulled-c00kie"));
         assert!(crate::auth::export().contains("pulled-t0ken"));
     }
@@ -22092,15 +22136,15 @@ mod ui_tests {
         let mut h = harness(ws);
         // No network in tests: a sync fails at its first step, which shows it started.
         let offline = Some(Err("offline".to_owned()));
-        h.state_mut().client = Arc::new(tokio::sync::OnceCell::new_with(offline));
+        h.state_mut().wb.client = Arc::new(tokio::sync::OnceCell::new_with(offline));
         let tried = |h: &mut Harness<'_, App>| {
-            wait(h, |app| !app.syncing);
-            std::mem::take(&mut h.state_mut().status).contains("offline")
+            wait(h, |app| !app.wb.syncing);
+            std::mem::take(&mut h.state_mut().wb.status).contains("offline")
         };
         h.run();
         assert!(!tried(&mut h), "only when asked unless set");
 
-        h.state_mut().remote.every = 5;
+        h.state_mut().wb.remote.every = 5;
         h.run();
         assert!(tried(&mut h), "when the window opens");
         h.run();
@@ -22110,22 +22154,22 @@ mod ui_tests {
         let due = Duration::from_secs(4 * 60)..=Duration::from_secs(5 * 60);
         assert!(due.contains(&delay), "{delay:?}");
 
-        h.state_mut().synced_at = Some(Instant::now() - Duration::from_secs(5 * 60));
-        h.state_mut().settings = true;
+        h.state_mut().wb.synced_at = Some(Instant::now() - Duration::from_secs(5 * 60));
+        h.state_mut().wb.settings = true;
         h.run();
         assert!(!tried(&mut h), "not under Settings");
-        h.state_mut().settings = false;
+        h.state_mut().wb.settings = false;
         h.run();
         assert!(tried(&mut h), "once the time is up");
 
-        h.state_mut().status = "Tests: 1/1 passed".into();
+        h.state_mut().wb.status = "Tests: 1/1 passed".into();
         let unchanged = Outcome::Synced {
             pulled: 0,
             pushed: 0,
         };
-        h.state().tx.send(Msg::Synced(Ok(unchanged))).unwrap();
+        h.state().wb.tx.send(Msg::Synced(Ok(unchanged))).unwrap();
         h.run();
-        assert_eq!(h.state().status, "Tests: 1/1 passed");
+        assert_eq!(h.state().wb.status, "Tests: 1/1 passed");
     }
 
     // fb20261116a: a first sync pulled 501 files one by one for ~4 minutes; each focus
@@ -22148,7 +22192,7 @@ mod ui_tests {
         .unwrap();
         let in_db = |ws: &Workspace| ws.tree_files().unwrap().iter().any(|(p, _)| *p == pulled);
 
-        h.state_mut().syncing = true;
+        h.state_mut().wb.syncing = true;
         h.state_mut().sync();
         assert!(
             !in_db(&ws),
@@ -22156,7 +22200,7 @@ mod ui_tests {
         );
         assert!(ws.root.join(&pulled).exists());
 
-        h.state_mut().syncing = false;
+        h.state_mut().wb.syncing = false;
         h.state_mut().sync();
         assert!(
             in_db(&ws),
@@ -22177,7 +22221,7 @@ mod ui_tests {
             h.state_mut().activate(path, true);
             h.run();
         }
-        let open = |h: &Harness<'_, App>| h.state().open.as_ref().unwrap().name();
+        let open = |h: &Harness<'_, App>| h.state().wb.open.as_ref().unwrap().name();
         let press = |h: &mut Harness<'_, App>, key: KeyboardShortcut| {
             h.key_press_modifiers(key.modifiers, key.logical_key);
             h.run();
@@ -22192,9 +22236,9 @@ mod ui_tests {
         press(&mut h, KeyboardShortcut::new(Modifiers::COMMAND, Key::Num9));
         assert_eq!(open(&h), "c");
 
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://127.0.0.1:1/x".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://127.0.0.1:1/x".into();
         press(&mut h, SAVE_AS);
-        let dialog = |h: &mut Harness<'_, App>| h.state_mut().dialog.take();
+        let dialog = |h: &mut Harness<'_, App>| h.state_mut().wb.dialog.take();
         assert!(matches!(
             dialog(&mut h),
             Some(Dialog::Name {
@@ -22203,7 +22247,7 @@ mod ui_tests {
             })
         ));
         assert!(
-            h.state().open.as_ref().unwrap().dirty(),
+            h.state().wb.open.as_ref().unwrap().dirty(),
             "saved over by Ctrl+S"
         );
         press(&mut h, SEND_DOWNLOAD);
@@ -22211,7 +22255,7 @@ mod ui_tests {
             dialog(&mut h),
             Some(Dialog::SaveBody { download: true, .. })
         ));
-        assert!(h.state().pending.is_empty(), "sent by Ctrl+Enter");
+        assert!(h.state().wb.pending.is_empty(), "sent by Ctrl+Enter");
         press(&mut h, KEYED_ACTIONS[0].0);
         assert!(matches!(
             dialog(&mut h),
@@ -22225,16 +22269,16 @@ mod ui_tests {
         assert!(
             matches!(&rename, Some(Dialog::Name { kind: NameKind::Rename(_), name, .. }) if name == "c")
         );
-        let shown = !h.state().hide_sidebar;
+        let shown = !h.state().wb.hide_sidebar;
         press(&mut h, KEYED_ACTIONS[2].0);
-        assert_eq!(h.state().hide_sidebar, shown);
+        assert_eq!(h.state().wb.hide_sidebar, shown);
         press(&mut h, CODE);
-        assert!(h.state().code);
+        assert!(h.state().wb.code);
 
         // Zoom is the text size, shown at once; ⌘= is ⌘+ unshifted.
         let size = |h: &Harness<'_, App>| {
             let body = h.ctx.global_style().text_styles[&egui::TextStyle::Body].size;
-            (h.state().appearance.size, body.round())
+            (h.state().wb.appearance.size, body.round())
         };
         press(&mut h, ZOOM_IN);
         assert_eq!(size(&h), (14.0, 14.0));
@@ -22250,7 +22294,7 @@ mod ui_tests {
             "one scale: egui's own zoom stays out"
         );
         press(&mut h, KEYED_ACTIONS[4].0);
-        assert!(matches!(h.state().dialog, Some(Dialog::Shortcuts)));
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::Shortcuts)));
         // Like the other keys, not while a dialog is open.
         press(&mut h, ZOOM_IN);
         assert_eq!(size(&h), (13.0, 13.0));
@@ -22271,7 +22315,7 @@ mod ui_tests {
                 h.key_press_modifiers(key.modifiers, key.logical_key);
                 h.run();
             }
-            h.state().appearance.size
+            h.state().wb.appearance.size
         };
         let body = |h: &Harness<'_, App>| {
             (h.ctx.global_style().text_styles[&egui::TextStyle::Body].size).round()
@@ -22280,12 +22324,12 @@ mod ui_tests {
         assert_eq!(press(&mut h, ZOOM_IN, 20), 24.0);
         drop(h);
         let mut h = start();
-        assert_eq!((h.state().appearance.size, body(&h)), (24.0, 24.0));
+        assert_eq!((h.state().wb.appearance.size, body(&h)), (24.0, 24.0));
         assert_eq!(press(&mut h, ZOOM_OUT, 20), 9.0);
         assert_eq!(press(&mut h, ZOOM_RESET, 1), 13.0);
         drop(h);
         let h = start();
-        assert_eq!((h.state().appearance.size, body(&h)), (13.0, 13.0));
+        assert_eq!((h.state().wb.appearance.size, body(&h)), (13.0, 13.0));
     }
 
     /// Off a Mac, keys read as they're printed on the keyboard, as other apps write them:
@@ -22326,7 +22370,7 @@ mod ui_tests {
         assert!(h.query_by_label("Show or hide the sidebar").is_some());
         h.key_press(Key::Escape);
         h.run();
-        assert!(h.state().dialog.is_none());
+        assert!(h.state().wb.dialog.is_none());
         assert!(h.query_by_label(known).is_none());
 
         h.key_press_modifiers(SWITCH.modifiers, SWITCH.logical_key);
@@ -22339,7 +22383,7 @@ mod ui_tests {
         h.run();
         h.key_press(Key::Enter);
         h.run();
-        assert!(matches!(h.state().dialog, Some(Dialog::Shortcuts)));
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::Shortcuts)));
     }
 
     /// New requests land where the user is in the tree: the folder last clicked, else the
@@ -22358,13 +22402,13 @@ mod ui_tests {
         let press = |h: &mut Harness<'_, App>, key: KeyboardShortcut| {
             h.key_press_modifiers(key.modifiers, key.logical_key);
             h.run();
-            h.state_mut().dialog.take()
+            h.state_mut().wb.dialog.take()
         };
         let new_in = |h: &mut Harness<'_, App>| {
             h.key_press_modifiers(NEW_REQUEST.modifiers, NEW_REQUEST.logical_key);
             h.run();
             shot(h, "68-new-request-where");
-            h.state_mut().dialog.take()
+            h.state_mut().wb.dialog.take()
         };
         let new_in = |h: &mut Harness<'_, App>| match new_in(h) {
             Some(Dialog::Name {
@@ -22409,7 +22453,7 @@ mod ui_tests {
 
         // A click outside the tree: F2 is the open request's again, Delete nobody's. (The
         // folder pages, which the clicks opened, out of the way first.)
-        for _ in 0..h.state().folders.len() {
+        for _ in 0..h.state().wb.folders.len() {
             h.get_all_by_label("Close the folder settings")
                 .next()
                 .unwrap()
@@ -22423,7 +22467,7 @@ mod ui_tests {
         // Opening a request moves the tree to it.
         h.get_all_by_label("r").next().unwrap().click();
         h.run();
-        assert_eq!(h.state().tree_folder, None);
+        assert_eq!(h.state().wb.tree_folder, None);
     }
 
     /// Scripts and docs start empty: grey example text in the box read as if a script were
@@ -22439,7 +22483,7 @@ mod ui_tests {
             (ReqTab::Scripts, "// Runs after the response arrives."),
             (ReqTab::Docs, "## What it's for"),
         ] {
-            h.state_mut().req_tab = tab;
+            h.state_mut().wb.req_tab = tab;
             h.run();
             shot(&mut h, &format!("71-template-{}", written.len()));
             button(&h, "Insert template").click();
@@ -22460,7 +22504,7 @@ mod ui_tests {
     #[test]
     fn docs_preview_lays_out_the_markdown() {
         let mut h = with_request("docs-preview");
-        h.state_mut().req_tab = ReqTab::Docs;
+        h.state_mut().wb.req_tab = ReqTab::Docs;
         h.run();
         let editor = || egui_kittest::kittest::By::new().role(Role::MultilineTextInput);
         assert!(h.query(editor()).is_some());
@@ -22468,7 +22512,7 @@ mod ui_tests {
         h.run();
         h.get_by_label("Nothing written yet.");
         let source = "# Orders\n\nSee [the guide](https://example.com/guide).";
-        h.state_mut().open.as_mut().unwrap().draft.description = source.into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.description = source.into();
         h.run();
         shot(&mut h, "72-docs-preview");
         assert!(h.query_by_label("Nothing written yet.").is_none());
@@ -22518,8 +22562,8 @@ mod ui_tests {
         // Just under MAX_EDIT: bigger bodies aren't laid out for editing.
         let body = json(2_400);
         println!("(body {} KB)", body.len() / 1024);
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Json { text: body.clone() };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Json { text: body.clone() };
+        h.state_mut().wb.req_tab = ReqTab::Body;
         time(&mut h, "JSON request body, Body tab");
         let spent = std::cell::Cell::new(Duration::ZERO);
         let mut alone = Harness::new_ui(|ui| {
@@ -22534,15 +22578,15 @@ mod ui_tests {
         }
         let ms = spent.get().as_secs_f64() * 1000.0 / 40.0;
         println!("{:<40} {ms:6.2} ms/frame", "  of which the JSON layouter");
-        h.state_mut().code = true;
+        h.state_mut().wb.code = true;
         time(&mut h, "  + code panel");
-        h.state_mut().code = false;
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.code = false;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         time(&mut h, "Headers tab");
-        h.state_mut().req_tab = ReqTab::Params;
+        h.state_mut().wb.req_tab = ReqTab::Params;
         show_response(&mut h, "application/json", json(20_000));
         time(&mut h, "1 MB JSON response");
-        h.state_mut().response = None;
+        h.state_mut().wb.response = None;
 
         let ws = workspace("frame-cost-tree");
         let top = ws.collections();
@@ -22555,7 +22599,7 @@ mod ui_tests {
         let mut h = harness(ws);
         h.run();
         time(&mut h, "tree: 20 folders x 50, closed");
-        h.state_mut().tree_filter = "r1".into();
+        h.state_mut().wb.tree_filter = "r1".into();
         time(&mut h, "tree filtered (all open)");
     }
 
@@ -22577,7 +22621,7 @@ mod ui_tests {
             }
         }
         let mut h = harness(ws);
-        h.state_mut().tree_filter = "request".into();
+        h.state_mut().wb.tree_filter = "request".into();
         h.state_mut().activate(first.unwrap(), true);
         let rows: Vec<String> = (0..2_000)
             .map(|i| format!(r#"  {{"id": {i}, "name": "item {i}"}}"#))
@@ -22654,10 +22698,10 @@ mod ui_tests {
                     rs.clone(),
                 ))
                 .build_eframe(|_| App::new(ws, "test".into()));
-            h.state_mut().tree_filter = "request".into();
+            h.state_mut().wb.tree_filter = "request".into();
             h.state_mut().activate(first.unwrap(), true);
-            h.state_mut().open.as_mut().unwrap().draft.body = Body::Json { text: json(2_400) };
-            h.state_mut().req_tab = ReqTab::Body;
+            h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Json { text: json(2_400) };
+            h.state_mut().wb.req_tab = ReqTab::Body;
             show_response(&mut h, "application/json", json(20_000));
             h.run();
             let px = |v: f32| (v * scale).round() as u32;
@@ -22884,18 +22928,18 @@ mod ui_tests {
             }
         }
         let mut h = harness(ws);
-        h.state_mut().tree_filter = "request".into();
+        h.state_mut().wb.tree_filter = "request".into();
         h.state_mut().activate(first.unwrap(), true);
         sweep(&mut h, "tree open, request on Params");
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Json { text: json(2_400) };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Json { text: json(2_400) };
+        h.state_mut().wb.req_tab = ReqTab::Body;
         sweep(&mut h, "+ 112 KB JSON body, Body tab");
-        h.state_mut().req_tab = ReqTab::Headers;
+        h.state_mut().wb.req_tab = ReqTab::Headers;
         show_response(&mut h, "application/json", json(20_000));
         sweep(&mut h, "+ 1 MB JSON response, Pretty");
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         sweep(&mut h, "+ the body tab again");
-        h.state_mut().code = true;
+        h.state_mut().wb.code = true;
         sweep(&mut h, "+ code panel");
     }
 
@@ -22956,10 +23000,15 @@ mod ui_tests {
             }
             h.key_press_modifiers(Modifiers::COMMAND, Key::W);
             h.run();
-            assert!(h.state().open.is_none());
+            assert!(h.state().wb.open.is_none());
         };
         let hello = |app: &App| {
-            let events = app.stream.as_ref().map(|s| s.events()).unwrap_or_default();
+            let events = app
+                .wb
+                .stream
+                .as_ref()
+                .map(|s| s.events())
+                .unwrap_or_default();
             events.iter().any(|(_, e)| matches!(e, Event::In(_)))
         };
         println!("start: {} KB", kb());
@@ -22969,7 +23018,7 @@ mod ui_tests {
                 h.run();
                 h.get_by_label("Send").click();
                 wait(&mut h, |app| {
-                    app.pending.is_empty() && app.response.is_some()
+                    app.wb.pending.is_empty() && app.wb.response.is_some()
                 });
                 close(&mut h);
                 h.state_mut().activate(socket.clone(), true);
@@ -22977,7 +23026,9 @@ mod ui_tests {
                 h.get_by_label("Connect").click();
                 wait_live(&mut h, hello);
                 h.get_by_label("Disconnect").click();
-                wait(&mut h, |app| app.stream.as_ref().is_some_and(|s| !s.live));
+                wait(&mut h, |app| {
+                    app.wb.stream.as_ref().is_some_and(|s| !s.live)
+                });
                 close(&mut h);
             }
             println!("after {:>3} of each: {} KB", round * 20, kb());
@@ -23020,7 +23071,7 @@ mod ui_tests {
         report(&h, "start");
         for round in 1..=8 {
             for i in 0..20 {
-                let ws = &h.state().ws;
+                let ws = &h.state().wb.ws;
                 let id = ws.create_request(&top, &format!("r{round}-{i}")).unwrap();
                 let req = Request {
                     url: url.clone(),
@@ -23030,7 +23081,7 @@ mod ui_tests {
                 };
                 ws.save_request(&id, &req).unwrap();
                 h.state_mut().activate(id.clone(), true);
-                h.state_mut().req_tab = ReqTab::Body;
+                h.state_mut().wb.req_tab = ReqTab::Body;
                 h.run();
                 let editor = h.get_by_role(egui::accesskit::Role::MultilineTextInput);
                 editor.click();
@@ -23039,7 +23090,7 @@ mod ui_tests {
                 h.run();
                 h.get_by_label("Send").click();
                 wait(&mut h, |app| {
-                    app.pending.is_empty() && app.response.is_some()
+                    app.wb.pending.is_empty() && app.wb.response.is_some()
                 });
                 h.run();
                 h.key_press_modifiers(Modifiers::COMMAND, Key::W);
@@ -23048,7 +23099,7 @@ mod ui_tests {
                     h.get_by_label("Discard").click();
                     h.run();
                 }
-                h.state().ws.delete(&id).unwrap();
+                h.state().wb.ws.delete(&id).unwrap();
                 h.run();
             }
             report(&h, &format!("after {:>3}", round * 20));
@@ -23111,14 +23162,14 @@ mod ui_tests {
         for mb in [15, 100] {
             let n = mb * 1024 * 1024 / chunk.len();
             let body = ("[", chunk.clone(), n, "{}]");
-            h.state_mut().open.as_mut().unwrap().draft.url =
+            h.state_mut().wb.open.as_mut().unwrap().draft.url =
                 serve("content-type: application/json\r\n", body);
             h.get_by_label("Send").click();
             let peak = settle(&mut h, &|app| {
-                app.pending.is_empty() && app.response.is_some()
+                app.wb.pending.is_empty() && app.wb.response.is_some()
             });
             println!("{mb} MB JSON response: peak {peak} MiB, then {} MiB", rss());
-            h.state_mut().response = None;
+            h.state_mut().wb.response = None;
             h.step();
         }
 
@@ -23129,13 +23180,15 @@ mod ui_tests {
             ("", event, 20_000, ""),
         );
         {
-            let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+            let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
             (d.method, d.url) = ("SSE".into(), url);
         }
         h.step();
         h.get_by_label("Connect").click();
-        let peak = settle(&mut h, &|app| app.stream.as_ref().is_some_and(|s| !s.live));
-        let kept = h.state().stream.as_ref().unwrap().events().len();
+        let peak = settle(&mut h, &|app| {
+            app.wb.stream.as_ref().is_some_and(|s| !s.live)
+        });
+        let kept = h.state().wb.stream.as_ref().unwrap().events().len();
         println!(
             "1 GB of SSE events: peak {peak} MiB, then {} MiB ({kept} events kept)",
             rss()
@@ -23167,7 +23220,7 @@ mod ui_tests {
             proxy: crate::net::ProxyMode::None,
             ..Default::default()
         };
-        let rt = &h.state().rt;
+        let rt = &h.state().wb.rt;
         let client = rt.block_on(crate::net::build_client(net)).unwrap();
         let req = Request {
             url: format!("http://{addr}/"),
@@ -23188,13 +23241,13 @@ mod ui_tests {
 
         // A 10 MB JSON request body (pasted, imported) shown in the body editor.
         {
-            let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+            let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
             d.method = "POST".into();
             d.body = Body::Json {
                 text: object.repeat(10 * 1024 * 1024 / object.len()),
             };
         }
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         let mut peak = rss();
         for _ in 0..10 {
             h.step();
@@ -23206,7 +23259,7 @@ mod ui_tests {
         );
 
         // The same 10 MB pasted into an empty body editor.
-        let pasted = match &mut h.state_mut().open.as_mut().unwrap().draft.body {
+        let pasted = match &mut h.state_mut().wb.open.as_mut().unwrap().draft.body {
             Body::Json { text } => std::mem::take(text),
             _ => unreachable!(),
         };
@@ -23236,15 +23289,15 @@ mod ui_tests {
         .unwrap();
         drop(photo);
         let size = jpeg.len();
-        h.state_mut().response = None;
-        h.state_mut().resp_tab = RespTab::Body;
+        h.state_mut().wb.response = None;
+        h.state_mut().wb.resp_tab = RespTab::Body;
         // The SSE run above left a stream view in place of the response.
-        h.state_mut().open.as_mut().unwrap().draft.method = "GET".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GET".into();
         for _ in 0..5 {
             h.step();
         }
         let before = rss();
-        h.state_mut().response = Some(Shown {
+        h.state_mut().wb.response = Some(Shown {
             result: Ok(into_view(http::Response {
                 status: 200,
                 reason: "OK".into(),
@@ -23263,6 +23316,7 @@ mod ui_tests {
         let peak = settle(&mut h, &|_| true);
         let shown = h
             .state()
+            .wb
             .response
             .as_ref()
             .unwrap()
@@ -23280,7 +23334,7 @@ mod ui_tests {
         );
 
         // A script that kept a 50 MB response in a variable: what does each frame cost?
-        h.state_mut().response = None;
+        h.state_mut().wb.response = None;
         let frames = |h: &mut Harness<'_, App>| {
             let (start, mut peak) = (Instant::now(), rss());
             for _ in 0..30 {
@@ -23291,6 +23345,7 @@ mod ui_tests {
         };
         let (without, _) = frames(&mut h);
         h.state_mut()
+            .wb
             .vars
             .insert("big".into(), "x".repeat(50 << 20));
         let before = rss();
@@ -23311,7 +23366,7 @@ mod ui_tests {
         let mut h = harness(workspace("capture-port"));
         h.run();
         // Kept for the workspace: the pane opens with it.
-        h.state().ws.save_capture_port(port).unwrap();
+        h.state().wb.ws.save_capture_port(port).unwrap();
         h.state_mut().act(Action::Capture);
         h.run();
         h.get_by_label("Start capturing").click();
@@ -23321,26 +23376,26 @@ mod ui_tests {
         // Told apart in the footer: the system's traffic comes here, not only the apps set to.
         let footer = format!("Capturing on {at}");
         assert!(h.query_by_label(&footer).is_some());
-        h.state_mut().capture.as_mut().unwrap().system = true;
+        h.state_mut().wb.capture.as_mut().unwrap().system = true;
         h.run();
         assert!(
             h.query_by_label(&format!("{footer}, as the system proxy"))
                 .is_some()
         );
-        h.state_mut().capture.as_mut().unwrap().system = false;
+        h.state_mut().wb.capture.as_mut().unwrap().system = false;
         h.get_by_label("Stop").click();
         h.run();
 
         // Taken by another app: an app set to it would miss everything, so it's said.
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        h.state_mut().capture.as_mut().unwrap().port = port;
+        h.state_mut().wb.capture.as_mut().unwrap().port = port;
         h.get_by_label("Start capturing").click();
         h.run();
         let at = h.state_mut().capturing().expect("listening elsewhere");
         assert_ne!(at.port(), port);
         let said = format!("Port {port} is taken: capturing on {} instead", at.port());
-        assert_eq!(h.state().status, said);
+        assert_eq!(h.state().wb.status, said);
         drop(taken);
     }
 
@@ -23370,11 +23425,11 @@ mod ui_tests {
         app.read_to_string(&mut answer).unwrap();
         assert!(answer.ends_with(r#"{"id":7}"#), "{answer}");
         wait_live(&mut h, |app| {
-            let flows = &app.capture.as_ref().unwrap().flows;
+            let flows = &app.wb.capture.as_ref().unwrap().flows;
             flows.with(|l| l.iter().any(|f| f.elapsed.is_some()))
         });
         let filter = |h: &mut Harness<'_, App>, text: &str| {
-            h.state_mut().capture.as_mut().unwrap().filter = text.into();
+            h.state_mut().wb.capture.as_mut().unwrap().filter = text.into();
             h.run();
         };
         filter(&mut h, "POST");
@@ -23401,7 +23456,7 @@ mod ui_tests {
         button(&h, "Create").click();
         h.run();
         assert!(
-            !h.state().capture_shown,
+            !h.state().wb.capture_shown,
             "the new request shows, not the capture"
         );
         let saved = draft(&h);
@@ -23429,7 +23484,7 @@ mod ui_tests {
         h.state_mut().act(Action::Capture);
         h.run();
         let ca = |h: &Harness<'_, App>| {
-            let view = h.state().capture.as_ref().unwrap();
+            let view = h.state().wb.capture.as_ref().unwrap();
             let ca = view.controls.decrypt.lock().unwrap().clone();
             ca.map(|ca| ca.pem().to_owned())
         };
@@ -23442,11 +23497,11 @@ mod ui_tests {
         assert!(first.starts_with("-----BEGIN CERTIFICATE-----"));
         tick(&mut h);
         assert_eq!(ca(&h), None, "unticked, tunnels pass untouched");
-        h.state_mut().capture = None;
+        h.state_mut().wb.capture = None;
         h.run();
         tick(&mut h);
         assert_eq!(ca(&h), Some(first));
-        let kept = h.state().ws.load_capture_ca();
+        let kept = h.state().wb.ws.load_capture_ca();
         let sealed = cfg!(any(windows, target_os = "macos"));
         assert_eq!(kept.contains("PRIVATE KEY"), !sealed, "{kept}");
     }
@@ -23463,26 +23518,26 @@ mod ui_tests {
         h.get_by_label("Decrypt HTTPS").click();
         h.run();
         let ca = |h: &Harness<'_, App>| {
-            let view = h.state().capture.as_ref().unwrap();
+            let view = h.state().wb.capture.as_ref().unwrap();
             let ca = view.controls.decrypt.lock().unwrap().clone();
             ca.unwrap().pem().to_owned()
         };
         let old = ca(&h);
-        h.state_mut().capture.as_mut().unwrap().ca_file = Some("old.crt".into());
+        h.state_mut().wb.capture.as_mut().unwrap().ca_file = Some("old.crt".into());
         h.get_by_label("Trusting apitool's CA").click();
         h.run();
         h.get_by_label("Make a new CA").click();
         h.run();
         assert_eq!(ca(&h), old, "a click only asks");
         assert!(matches!(
-            h.state().dialog,
+            h.state().wb.dialog,
             Some(Dialog::Confirm(Doomed::Ca))
         ));
         button(&h, "Replace the CA").click();
         h.run();
         let new = ca(&h);
         assert_ne!(new, old);
-        assert_eq!(h.state().capture.as_ref().unwrap().ca_file, None);
+        assert_eq!(h.state().wb.capture.as_ref().unwrap().ca_file, None);
         assert!(h.query_by_label_contains("This is a new CA").is_some());
         assert_eq!(
             h.state().capture_ca().unwrap().pem(),
@@ -23529,7 +23584,7 @@ mod ui_tests {
             .join("exported-ca.crt")
             .display()
             .to_string();
-        h.state_mut().capture.as_mut().unwrap().ca_file = Some(file.clone());
+        h.state_mut().wb.capture.as_mut().unwrap().ca_file = Some(file.clone());
         h.get_by_label("Trusting apitool's CA").click();
         h.run();
         shot(&mut h, "t-capture-trust");
@@ -23564,7 +23619,7 @@ mod ui_tests {
             })
         });
         assert_eq!(copied.as_deref(), Some("security.enterprise_roots.enabled"));
-        assert_eq!(h.state().status, "Copied the command");
+        assert_eq!(h.state().wb.status, "Copied the command");
         h.get_by_label("Decrypt HTTPS").click();
         h.run();
         assert!(
@@ -23583,7 +23638,7 @@ mod ui_tests {
         let ws = workspace("sysproxy");
         ws.save_system_proxy("[]").unwrap();
         let mut h = harness(ws);
-        let kept = |h: &Harness<'_, App>| h.state().ws.load_system_proxy();
+        let kept = |h: &Harness<'_, App>| h.state().wb.ws.load_system_proxy();
         assert_eq!(kept(&h), "", "left by a kill: put back at start");
         h.run();
         h.state_mut().act(Action::Capture);
@@ -23591,15 +23646,15 @@ mod ui_tests {
         let pointed = |h: &mut Harness<'_, App>| {
             h.get_by_label("Start capturing").click();
             h.run();
-            h.state().ws.save_system_proxy("[]").unwrap();
-            h.state_mut().capture.as_mut().unwrap().system = true;
+            h.state().wb.ws.save_system_proxy("[]").unwrap();
+            h.state_mut().wb.capture.as_mut().unwrap().system = true;
             h.run();
         };
         pointed(&mut h);
         h.get_by_label("Stop").click();
         h.run();
         assert_eq!(kept(&h), "", "put back on Stop");
-        assert!(!h.state().capture.as_ref().unwrap().system);
+        assert!(!h.state().wb.capture.as_ref().unwrap().system);
         pointed(&mut h);
         h.get_by_label("Close the capture").click();
         h.run();
@@ -23624,7 +23679,7 @@ mod ui_tests {
         h.run();
         let items: Vec<_> = (0..200).map(|i| format!("{{\"n\": {i}}}")).collect();
         let pretty = http::pretty_json(&format!("[{}]", items.join(","))).unwrap();
-        h.state_mut().compose.text = pretty.clone();
+        h.state_mut().wb.compose.text = pretty.clone();
         h.run();
         // A few lines, not all the room there is: below it, once connected, is the log.
         let grown = h.get_by_label("Minify").rect().top() - h.get_by_label("Send").rect().top();
@@ -23632,22 +23687,22 @@ mod ui_tests {
         h.get_by_label("Minify").click();
         h.run();
         let one = format!("[{}]", items.join(",")).replace(": ", ":");
-        assert_eq!(h.state().compose.text, one);
+        assert_eq!(h.state().wb.compose.text, one);
         h.get_by_label("Beautify").click();
         h.run();
-        assert_eq!(h.state().compose.text, pretty);
+        assert_eq!(h.state().wb.compose.text, pretty);
     }
 
     /// A JSON body is put on one line with a click, as Beautify lays it out.
     #[test]
     fn a_json_body_is_minified() {
         let mut h = with_request("json-minify");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "POST".into();
         d.body = Body::Json {
             text: "{\n  \"a\": [1, 2]\n}".into(),
         };
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         h.run();
         h.get_by_label("Minify").click();
         h.run();
@@ -23669,7 +23724,7 @@ mod ui_tests {
         h.run();
         h.get_by_label("Other devices too").click();
         h.run();
-        assert!(h.state().ws.load_capture_open());
+        assert!(h.state().wb.ws.load_capture_open());
         h.get_by_label("Start capturing").click();
         h.run();
         let here = h.state_mut().capturing().expect("listening");
@@ -23688,9 +23743,9 @@ mod ui_tests {
         assert!(answer.contains("apitool's capture proxy"), "{answer}");
         h.get_by_label("Stop").click();
         h.run();
-        h.state_mut().capture = None;
+        h.state_mut().wb.capture = None;
         h.run();
-        assert!(h.state().capture.as_ref().unwrap().open, "kept");
+        assert!(h.state().wb.capture.as_ref().unwrap().open, "kept");
     }
 
     /// The Connections view lists what the OS has open, by process, this one's listener
@@ -23705,11 +23760,11 @@ mod ui_tests {
         h.state_mut().act(Action::Capture);
         h.run();
         h.get_by_label("Connections").click();
-        h.state_mut().capture.as_mut().unwrap().filter = addr.clone();
+        h.state_mut().wb.capture.as_mut().unwrap().filter = addr.clone();
         // Stepped: the spinner redraws until the listing is in.
         for _ in 0..1500 {
             h.step();
-            if h.state().capture.as_ref().unwrap().conns.list.is_some() {
+            if h.state().wb.capture.as_ref().unwrap().conns.list.is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -23772,7 +23827,7 @@ mod ui_tests {
         shown(&mut h);
         shot(&mut h, "t-capture-paused");
         {
-            let view = h.state().capture.as_ref().unwrap();
+            let view = h.state().wb.capture.as_ref().unwrap();
             let held = &mut view.controls.paused.lock().unwrap()[0];
             held.text = held.text.replacen("/held", "/edited", 1);
         }
@@ -23851,7 +23906,7 @@ mod ui_tests {
         assert!(answer.ends_with("\r\n\r\nmapped"), "{answer}");
         // Picked, the flow says which rule answered it.
         wait_live(&mut h, |app| {
-            let flows = &app.capture.as_ref().unwrap().flows;
+            let flows = &app.wb.capture.as_ref().unwrap().flows;
             flows.with(|l| l.iter().any(|f| f.elapsed.is_some()))
         });
         h.get_by_label(&url).click();
@@ -23862,11 +23917,11 @@ mod ui_tests {
             .any(|v| v.contains(&format!("# {note}")));
         assert!(told, "{note}");
 
-        h.state_mut().capture = None;
+        h.state_mut().wb.capture = None;
         h.run();
         h.get_by_label("Rules (1 on)");
         let kept: Vec<crate::capture::Rule> =
-            serde_json::from_str(&h.state().ws.load_capture_rules()).unwrap();
+            serde_json::from_str(&h.state().wb.ws.load_capture_rules()).unwrap();
         assert_eq!(kept[0].url, "/items");
     }
 
@@ -23885,12 +23940,12 @@ mod ui_tests {
         let app = h.state();
         // A session's events say how far it got: without them a timeout on another
         // platform's runner (Windows, v0.163.0) left only guesses.
-        let events = app.stream.as_ref().map(|s| s.events());
+        let events = app.wb.stream.as_ref().map(|s| s.events());
         panic!(
             "timed out waiting for the app; status {:?}, open {:?}, pending {}, stream {events:?}",
-            app.status,
-            app.open.as_ref().map(|o| (&o.path, &o.draft.url)),
-            app.pending.len()
+            app.wb.status,
+            app.wb.open.as_ref().map(|o| (&o.path, &o.draft.url)),
+            app.wb.pending.len()
         );
     }
 
@@ -23899,7 +23954,7 @@ mod ui_tests {
     #[test]
     fn a_file_field_takes_one_row() {
         let mut h = harness(workspace("file-field"));
-        (h.state_mut().settings, h.state_mut().settings_tab) = (true, SettingsTab::Network);
+        (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, SettingsTab::Network);
         h.run();
         let field = |h: &Harness<'_, App>, hint: &str| {
             let mut fields = h.get_all_by_role(Role::TextInput);
@@ -23936,16 +23991,16 @@ mod ui_tests {
         h.run();
         h.get_by_label("Debug").click();
         h.run();
-        assert_eq!(h.state().log_level, crate::logfile::Level::Debug);
+        assert_eq!(h.state().wb.log_level, crate::logfile::Level::Debug);
         h.get_by_label("Close").click();
         h.run();
-        assert!(!h.state().settings);
+        assert!(!h.state().wb.settings);
         shot(&mut h, "81-light");
         drop(h);
         let mut h = harness(ws);
         h.run();
         assert_eq!(theme(&h), egui::ThemePreference::Light);
-        assert_eq!(h.state().log_level, crate::logfile::Level::Debug);
+        assert_eq!(h.state().wb.log_level, crate::logfile::Level::Debug);
     }
 
     /// Choosing 繁體中文 translates what's on screen at once, not after a restart, and the
@@ -24321,19 +24376,19 @@ mod ui_tests {
         let heading = named.min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
         assert!(window.contains_rect(heading), "{heading:?}");
         reached(&mut h, "shortcuts", "Close");
-        h.state_mut().dialog = None;
+        h.state_mut().wb.dialog = None;
         // The tallest of its tabs, which the others are then padded to.
-        (h.state_mut().settings, h.state_mut().settings_tab) = (true, SettingsTab::Network);
+        (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, SettingsTab::Network);
         h.run();
         let heading = h.get_all_by_label("Settings").last().unwrap().rect();
         assert!(window.contains_rect(heading), "{heading:?}");
         reached(&mut h, "settings", "Close");
         shot(&mut h, "99-small-settings");
-        h.state_mut().settings = false;
+        h.state_mut().wb.settings = false;
         // An environment of forty variables: its list is what gives way, not Save.
         h.state_mut().act(Action::Globals);
         h.run();
-        h.state_mut().env_editor.as_mut().unwrap().shared = (0..40)
+        h.state_mut().wb.env_editor.as_mut().unwrap().shared = (0..40)
             .map(|i| KeyValue::new(format!("key_{i}"), "value"))
             .collect();
         h.run();
@@ -24400,7 +24455,7 @@ mod ui_tests {
                 assert!(window.contains_rect(at), "{what}: {label} at {at:?}");
             }
         };
-        (h.state_mut().settings, h.state_mut().settings_tab) = (true, SettingsTab::Network);
+        (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, SettingsTab::Network);
         h.run();
         inside(&h, "settings", &["General", "Sync", "Apply", "Close"]);
         // The tab's last row, scrolled to: the tabs and the footer haven't moved.
@@ -24412,15 +24467,16 @@ mod ui_tests {
             &["gzip", "General", "Sync", "Close"],
         );
         shot(&mut h, "99-short-settings");
-        h.state_mut().settings = false;
+        h.state_mut().wb.settings = false;
         let url = reqwest::Url::parse("http://a.test/").unwrap();
         for i in 0..40 {
             h.state()
+                .wb
                 .cookies
                 .set(&url, &format!("c{i:02}"), "1")
                 .unwrap();
         }
-        h.state_mut().cookie_manager = true;
+        h.state_mut().wb.cookie_manager = true;
         h.run();
         inside(&h, "cookies", &["Cookies", "Close", "Clear all"]);
         h.get_by_label("c39=1").scroll_to_me();
@@ -24440,8 +24496,8 @@ mod ui_tests {
             grant,
             ..Default::default()
         });
-        h.state_mut().open.as_mut().unwrap().draft.auth = auth;
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = auth;
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         h.run();
         let window = h.ctx.content_rect();
         let last = h.get_by_label("Implicit").rect();
@@ -24469,7 +24525,7 @@ mod ui_tests {
         };
         let before = request(&h);
         for method in ["NATS", "GET"] {
-            h.state_mut().open.as_mut().unwrap().draft.method = method.into();
+            h.state_mut().wb.open.as_mut().unwrap().draft.method = method.into();
             h.run();
         }
         assert_eq!(request(&h), before);
@@ -24486,8 +24542,8 @@ mod ui_tests {
             assert_eq!(sidebar(&h), 1);
             let open = |h: &mut Harness<'_, App>, on: bool| {
                 match quick_look {
-                    true => h.state_mut().quick_look = on,
-                    false => h.state_mut().code = on,
+                    true => h.state_mut().wb.quick_look = on,
+                    false => h.state_mut().wb.code = on,
                 }
                 h.run();
             };
@@ -24501,7 +24557,7 @@ mod ui_tests {
         }
         // With the width for all three it stays.
         let mut h = with_request("roomy");
-        h.state_mut().code = true;
+        h.state_mut().wb.code = true;
         h.run();
         assert_eq!(sidebar(&h), 1);
     }
@@ -24512,7 +24568,7 @@ mod ui_tests {
     #[test]
     fn regression_fb20261125c_the_method_is_fixed_while_connected() {
         let mut h = with_request("method-locked");
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         d.method = "NATS".into();
         d.url = format!("nats://127.0.0.1:{}", crate::nats::tests::server());
         h.run();
@@ -24524,10 +24580,12 @@ mod ui_tests {
         };
         assert!(!locked(&h));
         h.get_by_label("Connect").click();
-        wait(&mut h, |app| app.stream.as_ref().is_some_and(|s| s.live));
+        wait(&mut h, |app| app.wb.stream.as_ref().is_some_and(|s| s.live));
         assert!(locked(&h));
         h.get_by_label("Disconnect").click();
-        wait(&mut h, |app| app.stream.as_ref().is_some_and(|s| !s.live));
+        wait(&mut h, |app| {
+            app.wb.stream.as_ref().is_some_and(|s| !s.live)
+        });
         assert!(!locked(&h));
     }
 
@@ -24559,7 +24617,7 @@ mod ui_tests {
     #[test]
     fn the_request_name_is_drawn_whole() {
         let mut h = with_request("name-whole");
-        h.state_mut().open.as_mut().unwrap().draft.url = "http://x.test".into();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = "http://x.test".into();
         h.run();
         let url = text_input(&h, 0).rect();
         // "r" is also the tab and the tree row; the name is the one just above the URL.
@@ -24625,7 +24683,7 @@ mod ui_tests {
             h.run();
             h.event(egui::Event::Text(typed.into()));
             h.run();
-            let Some(Dialog::Name { name, .. }) = &h.state().dialog else {
+            let Some(Dialog::Name { name, .. }) = &h.state().wb.dialog else {
                 panic!("no rename dialog");
             };
             assert_eq!(name, typed);
@@ -24639,7 +24697,7 @@ mod ui_tests {
     #[test]
     fn picking_a_body_or_auth_type_alone_is_not_an_edit() {
         let mut h = with_request("pick-type");
-        let dirty = |h: &Harness<'_, App>| h.state().open.as_ref().unwrap().dirty();
+        let dirty = |h: &Harness<'_, App>| h.state().wb.open.as_ref().unwrap().dirty();
         h.get_by_label("Body").click();
         h.run();
         for kind in ["JSON", "Text", "Form", "Multipart", "Binary", "None"] {
@@ -24698,8 +24756,8 @@ mod ui_tests {
         h.get_by_role(Role::PasswordInput).type_text("Password");
         h.run();
         h.get_by_label("Send").click();
-        wait(&mut h, |app| app.response.is_some());
-        let response = h.state().response.as_ref().unwrap();
+        wait(&mut h, |app| app.wb.response.is_some());
+        let response = h.state().wb.response.as_ref().unwrap();
         let shown = response.result.as_ref().unwrap();
         let got = (shown.head.status, shown.text.as_str());
         assert_eq!(got, (200, "CORP\\User"));
@@ -24711,7 +24769,7 @@ mod ui_tests {
     #[test]
     fn the_runner_waits_behind_its_chip_while_a_request_is_open() {
         let mut h = with_request("runner-chip");
-        let root = h.state().ws.collections();
+        let root = h.state().wb.ws.collections();
         h.state_mut().open_runner(root);
         h.run();
         let chip = "Run: All collections";
@@ -24733,7 +24791,7 @@ mod ui_tests {
         };
         click_tab(&mut h, "r");
         assert!(!tab(&h, chip) && tab(&h, "r") && !pane(&h));
-        assert!(h.state().runner.is_some(), "kept behind the chip");
+        assert!(h.state().wb.runner.is_some(), "kept behind the chip");
         click_tab(&mut h, chip);
         assert!(tab(&h, chip) && !tab(&h, "r") && pane(&h));
         h.key_press_modifiers(Modifiers::CTRL, Key::Tab);
@@ -24742,7 +24800,7 @@ mod ui_tests {
 
         h.get_by_label("Close the runner").click();
         h.run();
-        assert!(h.state().runner.is_none() && h.query_by_label(chip).is_none());
+        assert!(h.state().wb.runner.is_none() && h.query_by_label(chip).is_none());
     }
 
     /// A status message fades and an error stays until dismissed: they never cleared, so
@@ -24752,13 +24810,13 @@ mod ui_tests {
     #[test]
     fn a_message_fades_and_an_error_stays_until_dismissed() {
         let mut h = with_request("status");
-        let path = h.state().ws.root.display().to_string();
-        h.state_mut().status = "Saved r".into();
+        let path = h.state().wb.ws.root.display().to_string();
+        h.state_mut().wb.status = "Saved r".into();
         h.run();
         let at = h.get_by_label("Saved r").rect();
         assert!(at.right() <= h.get_by_label(&path).rect().left());
         let age = |h: &mut Harness<'_, App>| {
-            let since = &mut h.state_mut().status_since.1;
+            let since = &mut h.state_mut().wb.status_since.1;
             *since = since.checked_sub(STATUS_FADE).unwrap();
             h.run();
         };
@@ -24775,7 +24833,7 @@ mod ui_tests {
         assert_eq!(painted_color(&h, "Saving r: disk full"), Some(RED));
         h.get_by_label("Dismiss").click();
         h.run();
-        assert!(h.state().status.is_empty());
+        assert!(h.state().wb.status.is_empty());
         assert!(h.query_by_label("Saving r: disk full").is_none());
     }
 
@@ -24795,19 +24853,19 @@ mod ui_tests {
                 })
             })
         };
-        h.state_mut().resp_tab = RespTab::Headers;
+        h.state_mut().wb.resp_tab = RespTab::Headers;
         h.run();
         assert_eq!(
             copy(&mut h).as_deref(),
             Some("content-type: application/json\n")
         );
-        assert_eq!(h.state().status, "Copied the headers");
-        h.state_mut().resp_tab = RespTab::Body;
+        assert_eq!(h.state().wb.status, "Copied the headers");
+        h.state_mut().wb.resp_tab = RespTab::Body;
         h.run();
         assert!(copy(&mut h).is_some_and(|t| t.contains("\"a\"")));
-        assert_eq!(h.state().status, "Copied the body");
-        h.state_mut().response.as_mut().unwrap().logs = vec!["hi".into()];
-        h.state_mut().resp_tab = RespTab::Console;
+        assert_eq!(h.state().wb.status, "Copied the body");
+        h.state_mut().wb.response.as_mut().unwrap().logs = vec!["hi".into()];
+        h.state_mut().wb.resp_tab = RespTab::Console;
         h.run();
         let by = egui_kittest::kittest::By::new()
             .role(Role::Button)
@@ -24824,12 +24882,12 @@ mod ui_tests {
         let imports: Vec<_> = h.get_all_by_label("Import…").map(|n| n.rect()).collect();
         assert_eq!(imports.len(), 2, "toolbar and empty tree");
         for at in imports {
-            h.state_mut().dialog = None;
+            h.state_mut().wb.dialog = None;
             h.run();
             let node = (h.get_all_by_label("Import…")).find(|n| n.rect() == at);
             node.unwrap().click();
             h.run();
-            assert!(matches!(h.state().dialog, Some(Dialog::Paste { .. })));
+            assert!(matches!(h.state().wb.dialog, Some(Dialog::Paste { .. })));
         }
     }
 
@@ -24848,7 +24906,7 @@ mod ui_tests {
         h.run();
         h.get_by_label("No environment").click();
         h.run();
-        assert!(h.state().active_env.is_none());
+        assert!(h.state().wb.active_env.is_none());
     }
 
     /// Body, script and docs editors reach the bottom of the pane: twelve rows stopped
@@ -24857,12 +24915,12 @@ mod ui_tests {
     fn editors_reach_the_bottom_of_the_pane() {
         let mut h = with_request("fill");
         h.set_size(egui::vec2(1600.0, 900.0));
-        h.state_mut().open.as_mut().unwrap().draft.body = Body::Text { text: "x".into() };
+        h.state_mut().wb.open.as_mut().unwrap().draft.body = Body::Text { text: "x".into() };
         for (i, tab) in [ReqTab::Body, ReqTab::Scripts, ReqTab::Docs]
             .into_iter()
             .enumerate()
         {
-            h.state_mut().req_tab = tab;
+            h.state_mut().wb.req_tab = tab;
             h.run();
             let bottom = h.get_by_role(Role::MultilineTextInput).rect().bottom();
             assert!(bottom > 820.0 && bottom <= 900.0, "tab {i}: {bottom}");
@@ -24881,21 +24939,21 @@ mod ui_tests {
                 .find(|n| n.accesskit_node().placeholder() == Some(hint))
                 .map(|n| n.rect())
         };
-        h.state_mut().req_tab = ReqTab::Vars;
+        h.state_mut().wb.req_tab = ReqTab::Vars;
         h.run();
         let var = field(&h, "Variable").unwrap();
         assert!(field(&h, "res.body.token").is_some());
-        h.state_mut().req_tab = ReqTab::Asserts;
+        h.state_mut().wb.req_tab = ReqTab::Asserts;
         h.run();
         let path = field(&h, "res.body.items.length").unwrap();
         assert!(field(&h, "gt 0").is_some());
         assert!(path.width() > var.width() * 1.5, "{path:?} {var:?}");
-        h.state_mut().req_tab = ReqTab::Settings;
+        h.state_mut().wb.req_tab = ReqTab::Settings;
         h.run();
         let named = By::new().role(Role::CheckBox).label("Follow redirects");
         assert!(h.query(named).is_some());
-        h.state_mut().req_tab = ReqTab::Auth;
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::None;
+        h.state_mut().wb.req_tab = ReqTab::Auth;
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::None;
         h.run();
         let none = "Sent without credentials, whatever is set above.";
         assert!(h.query_by_label(none).is_some());
@@ -24930,9 +24988,9 @@ mod ui_tests {
             h.input_mut().events.push(click);
         }
         h.run();
-        let path = h.state().open.as_ref().unwrap().path.clone();
+        let path = h.state().wb.open.as_ref().unwrap().path.clone();
         assert!(matches!(
-            &h.state().dialog,
+            &h.state().wb.dialog,
             Some(Dialog::Name { kind: NameKind::Rename(p), .. }) if *p == path
         ));
     }
@@ -24943,8 +25001,8 @@ mod ui_tests {
     #[test]
     fn a_secret_is_masked_until_shown_and_a_reference_never_is() {
         let mut h = with_request("secret");
-        h.state_mut().req_tab = ReqTab::Auth;
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::Basic {
+        h.state_mut().wb.req_tab = ReqTab::Auth;
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::Basic {
             username: "ada".into(),
             password: String::new(),
         };
@@ -24976,7 +25034,9 @@ mod ui_tests {
         h.run();
         assert!(!shown(&h, "hunter2"));
 
-        if let Auth::Basic { password, .. } = &mut h.state_mut().open.as_mut().unwrap().draft.auth {
+        if let Auth::Basic { password, .. } =
+            &mut h.state_mut().wb.open.as_mut().unwrap().draft.auth
+        {
             password.clear();
         }
         h.run();
@@ -24998,7 +25058,7 @@ mod ui_tests {
     fn auth_forms_line_up_and_an_empty_algorithm_shows_its_default() {
         use egui_kittest::kittest::By;
         let mut h = with_request("auth-forms");
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         let basic = Auth::Basic {
             username: "ada".into(),
             password: String::new(),
@@ -25032,7 +25092,7 @@ mod ui_tests {
         ];
         let mut starts = Vec::new();
         for (label, auth) in kinds {
-            h.state_mut().open.as_mut().unwrap().draft.auth = auth;
+            h.state_mut().wb.open.as_mut().unwrap().draft.auth = auth;
             h.run();
             let picker = h.get(By::new().role(Role::ComboBox).value(label)).rect();
             let left = (roles.iter().flat_map(|r| h.query_all_by_role(*r)))
@@ -25044,7 +25104,7 @@ mod ui_tests {
         }
         assert!(starts.iter().all(|(_, x)| *x == starts[0].1), "{starts:?}");
 
-        h.state_mut().open.as_mut().unwrap().draft.auth = basic;
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = basic;
         h.run();
         let username = (h.get_all_by_role(Role::TextInput))
             .find(|n| n.value().as_deref() == Some("ada"))
@@ -25060,7 +25120,7 @@ mod ui_tests {
         let combo = |h: &Harness<'_, App>, v: &str| {
             h.query(By::new().role(Role::ComboBox).value(v)).is_some()
         };
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::Jwt(model::Jwt::default());
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::Jwt(model::Jwt::default());
         h.run();
         assert!(combo(&h, "HS256") && h.query_by_role(Role::PasswordInput).is_some());
         assert!(h.query_by_label("Private key").is_none());
@@ -25073,10 +25133,10 @@ mod ui_tests {
         h.get_by_label("Secret is Base64").click_accesskit();
         h.run();
         assert!(matches!(&draft(&h).auth, Auth::Jwt(j) if j.base64_secret));
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::OAuth1(model::OAuth1::default());
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::OAuth1(model::OAuth1::default());
         h.run();
         assert!(combo(&h, "HMAC-SHA1"));
-        h.state_mut().open.as_mut().unwrap().draft.auth = Auth::Hawk(model::Hawk::default());
+        h.state_mut().wb.open.as_mut().unwrap().draft.auth = Auth::Hawk(model::Hawk::default());
         h.run();
         assert!(combo(&h, "sha256"));
     }
@@ -25098,14 +25158,14 @@ mod ui_tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let events = (h.state().stream.as_ref())
+            let events = (h.state().wb.stream.as_ref())
                 .map(|s| s.events())
                 .unwrap_or_default();
             panic!("timed out waiting for {what}; events: {events:?}");
         }
 
         fn events(app: &App) -> Vec<Event> {
-            let s = app.stream.as_ref();
+            let s = app.wb.stream.as_ref();
             s.map(|s| s.events().into_iter().map(|(_, e)| e).collect())
                 .unwrap_or_default()
         }
@@ -25116,9 +25176,9 @@ mod ui_tests {
         }
 
         fn set(h: &mut Harness<'_, App>, method: &str, url: &str, body: Body) {
-            let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+            let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
             (d.method, d.url, d.body) = (method.into(), url.into(), body);
-            h.state_mut().response = None;
+            h.state_mut().wb.response = None;
             h.step();
         }
 
@@ -25127,9 +25187,9 @@ mod ui_tests {
             h.get_by_label("Send").click();
             let label = format!("{} {}", draft(h).method, draft(h).url);
             wait_for(h, &label, |app| {
-                app.pending.is_empty() && app.response.is_some()
+                app.wb.pending.is_empty() && app.wb.response.is_some()
             });
-            match &h.state().response.as_ref().unwrap().result {
+            match &h.state().wb.response.as_ref().unwrap().result {
                 Ok(view) => Ok((view.head.status, view.text.clone())),
                 Err(e) => Err(e.clone()),
             }
@@ -25148,7 +25208,7 @@ mod ui_tests {
 
         /// Sends `text` and waits for an incoming message holding it.
         fn echo(h: &mut Harness<'_, App>, what: &str, text: &str) -> Result<(), String> {
-            h.state_mut().compose.text = text.into();
+            h.state_mut().wb.compose.text = text.into();
             h.step();
             h.get_by_label("Send").click();
             wait_for(h, what, |app| heard(app, text) || ended(app));
@@ -25169,9 +25229,9 @@ mod ui_tests {
         }
 
         fn disconnect(h: &mut Harness<'_, App>) {
-            if h.state().stream.as_ref().is_some_and(|s| s.live) {
+            if h.state().wb.stream.as_ref().is_some_and(|s| s.live) {
                 h.get_by_label("Disconnect").click();
-                wait_for(h, "disconnect", |app| !app.stream.as_ref().unwrap().live);
+                wait_for(h, "disconnect", |app| !app.wb.stream.as_ref().unwrap().live);
             }
         }
 
@@ -25234,11 +25294,11 @@ mod ui_tests {
                 "https://countries.trevorblades.com/",
                 body,
             );
-            h.state_mut().req_tab = ReqTab::Body;
+            h.state_mut().wb.req_tab = ReqTab::Body;
             h.run();
             h.get_by_label("Fetch schema").click();
-            wait_for(&mut h, "the schema", |app| !app.explorer.loading);
-            let schema = h.state().explorer.schema.as_ref().unwrap();
+            wait_for(&mut h, "the schema", |app| !app.wb.explorer.loading);
+            let schema = h.state().wb.explorer.schema.as_ref().unwrap();
             assert!(schema.is_ok(), "{:?}", schema.as_ref().err());
             let (status, body) = send(&mut h).unwrap();
             assert_eq!(status, 200, "{body}");
@@ -25298,19 +25358,23 @@ mod ui_tests {
                 h.get_by_label("Reload").click();
                 let listed = |app: &App| {
                     crate::grpc::methods(&source).is_ok_and(|m| !m.is_empty())
-                        || app.status.contains("rror")
+                        || app.wb.status.contains("rror")
                 };
                 wait_for(&mut h, url, listed);
                 let methods = crate::grpc::methods(&source);
-                assert!(methods.is_ok(), "{url}: {} {methods:?}", h.state().status);
-                h.state_mut().open.as_mut().unwrap().draft.rpc =
+                assert!(
+                    methods.is_ok(),
+                    "{url}: {} {methods:?}",
+                    h.state().wb.status
+                );
+                h.state_mut().wb.open.as_mut().unwrap().draft.rpc =
                     "hello.HelloService/SayHello".into();
                 h.run();
                 let (status, body) = send(&mut h).unwrap_or_else(|e| panic!("{url}: {e}"));
                 assert_eq!(status, 200, "{url}: {body}");
                 assert!(body.contains("hello apitool"), "{url}: {body}");
 
-                let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+                let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
                 d.rpc = "grpcbin.GRPCBin/DummyServerStream".into();
                 d.body = json(r#"{"f_string": "x"}"#);
                 h.run();
@@ -25341,7 +25405,7 @@ mod ui_tests {
             for (i, url) in brokers.into_iter().enumerate() {
                 let topic = format!("apitool/test/{}/{i}", std::process::id());
                 set(&mut h, "MQTT", url, Body::None);
-                let m = &mut h.state_mut().open.as_mut().unwrap().draft.mqtt;
+                let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
                 m.topic = topic.clone();
                 m.topics = vec![model::Topic {
                     filter: topic.clone(),
@@ -25368,7 +25432,7 @@ mod ui_tests {
     /// the fourth opened under the list. No server: the log is filled in by hand.
     fn stream_with_a_message_open(h: &mut Harness<'_, App>, method: &str) {
         let app = h.state_mut();
-        let open = app.open.as_mut().unwrap();
+        let open = app.wb.open.as_mut().unwrap();
         (open.draft.method, open.draft.url) = (method.into(), "nats://127.0.0.1:4222".into());
         let mut log = Log::default();
         log.push(Duration::ZERO, Event::Open("connected".into()));
@@ -25377,7 +25441,7 @@ mod ui_tests {
             log.push(Duration::from_millis(40 * i), Event::In(message(i)));
         }
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        app.stream = Some(StreamSession {
+        app.wb.stream = Some(StreamSession {
             path: open.path.clone(),
             started: Instant::now(),
             opened: std::time::SystemTime::now(),
@@ -25388,7 +25452,7 @@ mod ui_tests {
             socketio: false,
             live: true,
             filter: LogFilter::default(),
-            abort: app.rt.spawn(async {}).abort_handle(),
+            abort: app.wb.rt.spawn(async {}).abort_handle(),
         });
         h.run_steps(3);
     }
@@ -25402,7 +25466,7 @@ mod ui_tests {
     fn ux_tour() {
         let mut h = with_request("tour");
         if std::env::var_os("APITOOL_SHOTS_LIGHT").is_some() {
-            h.state_mut().appearance.theme = crate::appearance::Theme::Light;
+            h.state_mut().wb.appearance.theme = crate::appearance::Theme::Light;
             h.run();
         }
         tour(&mut h, &mut |h, name| shot(h, &format!("t-{name}")));
@@ -25440,7 +25504,7 @@ mod ui_tests {
             (ReqTab::Docs, "docs"),
         ];
         for (kind, url) in kinds {
-            let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+            let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
             (d.method, d.url) = (kind.into(), url.into());
             // As typing the URL does.
             d.params_from_url();
@@ -25452,18 +25516,18 @@ mod ui_tests {
             }
             h.run();
             for (tab, name) in tabs {
-                h.state_mut().req_tab = tab;
+                h.state_mut().wb.req_tab = tab;
                 h.run();
                 // A tab the kind doesn't have falls back to its first: the same picture.
-                if h.state().req_tab == tab {
+                if h.state().wb.req_tab == tab {
                     see(h, &format!("{}-{name}", kind.to_lowercase()));
                 }
             }
         }
 
-        let d = &mut h.state_mut().open.as_mut().unwrap().draft;
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
         (d.method, d.url) = ("POST".into(), "https://{{host}}/upload".into());
-        h.state_mut().req_tab = ReqTab::Body;
+        h.state_mut().wb.req_tab = ReqTab::Body;
         let bodies = [
             ("none", Body::None),
             (
@@ -25504,13 +25568,13 @@ mod ui_tests {
             ),
         ];
         for (name, body) in bodies {
-            h.state_mut().open.as_mut().unwrap().draft.body = body;
+            h.state_mut().wb.open.as_mut().unwrap().draft.body = body;
             h.run();
             see(h, &format!("body-{name}"));
         }
 
-        h.state_mut().open.as_mut().unwrap().draft.method = "GET".into();
-        h.state_mut().req_tab = ReqTab::Auth;
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GET".into();
+        h.state_mut().wb.req_tab = ReqTab::Auth;
         h.run();
         h.get(By::new().role(Role::ComboBox).value("Inherit from parent"))
             .click();
@@ -25556,12 +25620,12 @@ mod ui_tests {
             ("none", Auth::None),
         ];
         for (name, auth) in auths {
-            h.state_mut().open.as_mut().unwrap().draft.auth = auth;
+            h.state_mut().wb.open.as_mut().unwrap().draft.auth = auth;
             h.run();
             see(h, &format!("auth-{name}"));
         }
 
-        h.state_mut().req_tab = ReqTab::Params;
+        h.state_mut().wb.req_tab = ReqTab::Params;
         let json = r#"{"id":42,"name":"Ada","tags":["a","b"]}"#;
         show_response(h, "application/json", json.into());
         for (tab, name) in [
@@ -25572,19 +25636,23 @@ mod ui_tests {
             (RespTab::Tests, "tests"),
             (RespTab::Console, "console"),
         ] {
-            h.state_mut().resp_tab = tab;
+            h.state_mut().wb.resp_tab = tab;
             h.run();
             see(h, &format!("resp-{name}"));
         }
-        h.state_mut().resp_tab = RespTab::Body;
+        h.state_mut().wb.resp_tab = RespTab::Body;
 
         let close = |h: &mut Harness<'_, App>| {
             let app = h.state_mut();
-            (app.dialog, app.env_editor, app.runner) = (None, None, None);
-            app.folders.clear();
-            (app.settings, app.cookie_manager, app.code, app.show_history) =
-                (false, false, false, false);
-            app.load = None;
+            (app.wb.dialog, app.wb.env_editor, app.wb.runner) = (None, None, None);
+            app.wb.folders.clear();
+            (
+                app.wb.settings,
+                app.wb.cookie_manager,
+                app.wb.code,
+                app.wb.show_history,
+            ) = (false, false, false, false);
+            app.wb.load = None;
             h.run();
         };
         for (name, action) in [
@@ -25614,14 +25682,14 @@ mod ui_tests {
             (SettingsTab::Mcp, "mcp"),
             (SettingsTab::Sync, "sync"),
         ] {
-            (h.state_mut().settings, h.state_mut().settings_tab) = (true, tab);
+            (h.state_mut().wb.settings, h.state_mut().wb.settings_tab) = (true, tab);
             h.run();
             see(h, &format!("settings-{name}"));
         }
         close(h);
 
-        let top = h.state().ws.collections();
-        let dir = h.state().ws.create_folder(&top, "api").unwrap();
+        let top = h.state().wb.ws.collections();
+        let dir = h.state().wb.ws.create_folder(&top, "api").unwrap();
         h.state_mut().open_folder_editor(dir);
         for (tab, name) in [
             (FolderTab::Vars, "vars"),
@@ -25630,21 +25698,21 @@ mod ui_tests {
             (FolderTab::Docs, "docs"),
         ] {
             let app = h.state_mut();
-            app.folders[app.folder_at].tab = tab;
+            app.wb.folders[app.wb.folder_at].tab = tab;
             h.run();
             see(h, &format!("folder-{name}"));
         }
         close(h);
 
-        h.state_mut().code = true;
+        h.state_mut().wb.code = true;
         h.run();
         see(h, "code");
         close(h);
-        h.state_mut().show_history = true;
+        h.state_mut().wb.show_history = true;
         h.run();
         see(h, "history");
         close(h);
-        h.state_mut().load = Some(LoadView {
+        h.state_mut().wb.load = Some(LoadView {
             vus: 10,
             secs: 30,
             stats: None,
@@ -25653,17 +25721,17 @@ mod ui_tests {
         h.run();
         see(h, "load");
         close(h);
-        h.state_mut().quick_look = true;
+        h.state_mut().wb.quick_look = true;
         h.run();
         see(h, "quick-look");
-        h.state_mut().quick_look = false;
+        h.state_mut().wb.quick_look = false;
         stream_with_a_message_open(h, "NATS");
         see(h, "stream-message");
-        h.state_mut().stream = None;
-        h.state_mut().open.as_mut().unwrap().draft.method = "GET".into();
+        h.state_mut().wb.stream = None;
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "GET".into();
         capture_with_a_flow_picked(h);
         see(h, "capture-flow");
-        (h.state_mut().capture, h.state_mut().capture_shown) = (None, false);
+        (h.state_mut().wb.capture, h.state_mut().wb.capture_shown) = (None, false);
         h.key_press_modifiers(Modifiers::COMMAND, Key::K);
         h.run();
         see(h, "switcher");
@@ -25674,7 +25742,7 @@ mod ui_tests {
     fn capture_with_a_flow_picked(h: &mut Harness<'_, App>) {
         use std::io::{Read, Write};
         let server = crate::http::tests::serve(|_| ("200 OK".into(), r#"{"id":7}"#.into()));
-        h.state_mut().capture_shown = true;
+        h.state_mut().wb.capture_shown = true;
         h.run();
         h.get_by_label("Start capturing").click();
         h.run();
@@ -25690,10 +25758,10 @@ mod ui_tests {
             app.read_to_string(&mut String::new()).unwrap();
         }
         wait_live(h, |app| {
-            let flows = &app.capture.as_ref().unwrap().flows;
+            let flows = &app.wb.capture.as_ref().unwrap().flows;
             flows.with(|l| l.iter().filter(|f| f.elapsed.is_some()).count() == 12)
         });
-        let view = h.state_mut().capture.as_mut().unwrap();
+        let view = h.state_mut().wb.capture.as_mut().unwrap();
         view.picked = view.flows.with(|l| Some(l[3].id));
         h.run_steps(3);
     }
