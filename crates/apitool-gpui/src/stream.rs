@@ -97,6 +97,8 @@ impl Field {
 /// of the Topics, Subjects, Key-value and Properties tabs and of the gRPC bar.
 pub struct StreamUi {
     pub compose: Entity<TextareaState>,
+    /// The lines `compose` was last given.
+    compose_rows: usize,
     pub event: Field,
     pub filter: Field,
     pub mqtt_topic: Field,
@@ -247,6 +249,7 @@ impl StreamUi {
         ];
         Self {
             compose,
+            compose_rows: 4,
             event,
             filter,
             mqtt_topic,
@@ -293,6 +296,15 @@ impl ApiWindow {
         (self.wb.open.as_ref()).is_some_and(|o| streams(&o.draft, &self.wb.grpc_methods))
     }
 
+    /// The least height of the stream's pane: one written to keeps its message box and
+    /// a few lines of its log, or of the message opened from it.
+    pub(crate) fn stream_least(&self) -> f32 {
+        match (self.wb.open.as_ref()).is_some_and(|o| composes(&o.draft, &self.wb.grpc_methods)) {
+            true => 250.,
+            false => 120.,
+        }
+    }
+
     /// The open gRPC request's methods, read again when their source changes.
     pub(crate) fn refresh_rpcs(&mut self) {
         let Some(source) = self.grpc_source() else {
@@ -322,6 +334,12 @@ impl ApiWindow {
             field.sync(&mut self.wb, window, cx);
         }
         let text = self.wb.compose.text.clone();
+        // Two lines while a message of the log is open: the room is the message's.
+        let reading = (self.wb.stream.as_ref()).is_some_and(|s| s.selected.is_some());
+        let lines = if reading { 2 } else { 4 };
+        if std::mem::replace(&mut ui.compose_rows, lines) != lines {
+            ui.compose.update(cx, |c, cx| c.set_rows(lines, cx));
+        }
         if ui.compose.read(cx).value().as_ref() != text {
             ui.compose.update(cx, |c, cx| c.set_value(text, window, cx));
         }
@@ -699,13 +717,15 @@ impl ApiWindow {
         })
         .track_scroll(&self.streams.log)
         .flex_1()
-        .min_h(px(60.));
+        // With room for one of them only, the message opened has it: it's what was asked for.
+        .min_h(px(if selected.is_some() { 0. } else { 60. }));
 
+        let reading = selected.is_some();
         let detail = selected.map(|(_, text)| {
             let copied = text.clone();
             div()
-                .h(px(160.))
-                .flex_none()
+                .flex_basis(px(160.))
+                .flex_shrink(1.)
                 .flex()
                 .flex_col()
                 .border_t_1()
@@ -758,9 +778,10 @@ impl ApiWindow {
         div()
             .id("stream-pane")
             .size_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(if reading { 4. } else { 8. }))
             .p_3()
             .child(bar)
             .when(sends, |pane| pane.child(self.composer(can_send, cx)))
@@ -948,6 +969,8 @@ impl ApiWindow {
             );
         }
         side = side.child(self.saved_messages(cx));
+        let reading = (self.wb.stream.as_ref()).is_some_and(|s| s.selected.is_some());
+        let tall = if reading { 44. } else { 88. };
         col = col.child(
             div()
                 .flex()
@@ -956,7 +979,7 @@ impl ApiWindow {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Textarea::new(&ui.compose).h(px(88.))),
+                        .child(Textarea::new(&ui.compose).h(px(tall))),
                 )
                 .child(side),
         );

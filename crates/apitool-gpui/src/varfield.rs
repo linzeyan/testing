@@ -11,9 +11,7 @@ use apitool_core::workbench::vars::{
     var_suggestions,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape, InputState, MoveDown, MoveUp,
-};
+use gpui_kit::component::input::{EditorState, Enter, Escape, InputState, MoveDown, MoveUp};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
@@ -398,9 +396,8 @@ pub fn set_as_variable(
 
 /// The response body, whose right-click menu copies the selection or stores it as a
 /// variable; the body itself stays as the server sent it.
-pub fn response_body(body: &Entity<EditorState>) -> AnyElement {
+pub fn response_body(body: &Entity<EditorState>, shown: AnyElement) -> AnyElement {
     let menu_body = body.clone();
-    let editor = Editor::new(body).readonly(true).bordered(false).size_full();
     div()
         .id("resp-body-menu")
         .size_full()
@@ -408,7 +405,7 @@ pub fn response_body(body: &Entity<EditorState>) -> AnyElement {
             div()
                 .id("resp-body")
                 .size_full()
-                .child(editor)
+                .child(shown)
                 .test_support(),
         )
         .context_menu(move |menu, window, cx| {

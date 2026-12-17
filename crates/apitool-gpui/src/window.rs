@@ -64,6 +64,12 @@ actions!(
 
 /// Narrower than this, the response goes under the request whatever `side_by_side` says.
 const NARROW: f32 = 1000.0;
+/// The least the request is given, and a panel beside it (the code, the variables): with
+/// less room for both, the sidebar gives way.
+const MAIN_LEAST: f32 = 460.0;
+const SIDE_LEAST: f32 = 240.0;
+/// What a dialog keeps clear of the window's edges.
+pub(crate) const DIALOG_MARGIN: f32 = 24.0;
 
 pub fn bind(cx: &mut App) {
     let mac = cx.platform_info().is_mac();
@@ -599,11 +605,11 @@ impl ApiWindow {
             .into_any_element();
         }
         let request = resizable_panel().size_range(px(160.)..Pixels::MAX);
-        let body = match self.streaming() {
-            true => self.stream_pane(cx),
-            false => self.response_pane(cx),
+        let (body, least) = match self.streaming() {
+            true => (self.stream_pane(cx), self.stream_least()),
+            false => (self.response_pane(cx), 120.),
         };
-        let response = resizable_panel().size_range(px(120.)..Pixels::MAX).child(
+        let response = resizable_panel().size_range(px(least)..Pixels::MAX).child(
             div()
                 .id("response-pane")
                 .test_support()
@@ -652,8 +658,12 @@ impl Render for ApiWindow {
         if self.wb.mcp.is_some() != self.wb.mcp_window || self.wb.mcp_rebind {
             self.repaint.now();
         }
-        let sidebar = if self.wb.hide_sidebar { 0. } else { 260. };
-        self.narrow = f32::from(window.viewport_size().width) - sidebar < NARROW;
+        let width = f32::from(window.viewport_size().width);
+        let crowded =
+            (self.wb.quick_look || self.wb.code_beside()) && width - 260. - MAIN_LEAST < SIDE_LEAST;
+        let shows_sidebar = !self.wb.hide_sidebar && !crowded;
+        let sidebar = if shows_sidebar { 260. } else { 0. };
+        self.narrow = width - sidebar < NARROW;
         let page = match (self.folder_in_front(), self.runner_in_front()) {
             _ if self.wb.capture_shown => self.capture_page(cx),
             (_, true) => self.runner_page(cx),
@@ -673,7 +683,8 @@ impl Render for ApiWindow {
                 .flex()
                 .flex_col()
                 .child(self.tab_bar(cx))
-                .children(split),
+                // Under the tab strip, not the window's height from its top.
+                .children(split.map(|split| div().flex_1().min_h_0().child(split))),
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -751,7 +762,7 @@ impl Render for ApiWindow {
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .when(!self.wb.hide_sidebar, |w| w.child(self.sidebar(cx)))
+            .when(shows_sidebar, |w| w.child(self.sidebar(cx)))
             .child(
                 div()
                     .flex_1()

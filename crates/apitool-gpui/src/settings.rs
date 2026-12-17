@@ -26,8 +26,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::response::named;
 use crate::theme;
-use crate::window::{ApiWindow, Bench, Confirm, Dismiss};
+use crate::window::{ApiWindow, Bench, Confirm, DIALOG_MARGIN, Dismiss};
 
 type Fonts = SelectState<Vec<SharedString>>;
 
@@ -640,9 +641,13 @@ impl ApiWindow {
                     true => theme::color(apitool_core::workbench::palette::ORANGE),
                     false => muted,
                 };
-                div().text_xs().text_color(color).child(text)
+                div().child(named("proxy-note", text).text_xs().text_color(color))
             }
-            ProxyMode::None => note(t("Connect directly, ignoring OS settings.")),
+            ProxyMode::None => div().child(
+                named("proxy-note", t("Connect directly, ignoring OS settings."))
+                    .text_xs()
+                    .text_color(muted),
+            ),
             ProxyMode::Manual => div()
                 .flex()
                 .flex_col()
@@ -910,7 +915,7 @@ impl ApiWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().child(t("Check for updates")))
+                    .child(named("update-check-label", t("Check for updates")).text_sm())
                     .child(Self::choice(
                         Button::new("update-check"),
                         self.wb.updates.check,
@@ -970,7 +975,7 @@ impl ApiWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(t("Client"))
+                    .child(named("mcp-client-label", t("Client")))
                     .child(Self::choice(
                         Button::new("mcp-client"),
                         self.wb.mcp_client,
@@ -1302,6 +1307,7 @@ impl ApiWindow {
             .child(
                 div()
                     .id("settings-body")
+                    .test_support()
                     .h(px(460.))
                     .overflow_y_scroll()
                     .border_t_1()
@@ -1342,6 +1348,7 @@ impl ApiWindow {
             .occlude()
             .absolute()
             .inset_0()
+            .p(px(DIALOG_MARGIN))
             .flex()
             .items_center()
             .justify_center()

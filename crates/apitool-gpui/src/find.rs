@@ -5,7 +5,7 @@ use apitool_core::workbench::tabs::RespTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Input, InputEvent, InputState, RangeDecoration, RangeDecorationStyle,
+    Input, InputEvent, InputState, Position, RangeDecoration, RangeDecorationStyle,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _};
@@ -169,8 +169,15 @@ impl ApiWindow {
             && std::mem::take(&mut f.scroll)
             && let Some(hit) = f.hits.get(f.current).cloned()
         {
-            self.response
-                .update(cx, |r, cx| r.set_selected_range(hit, cx));
+            let line = v
+                .line_starts
+                .partition_point(|&s| s <= hit.start)
+                .saturating_sub(1);
+            self.response.update(cx, |r, cx| {
+                // A hit inside a folded block opens it, and only the folds around it.
+                r.unfold_at(Position::new(line as u32, 0), cx);
+                r.set_selected_range(hit, cx)
+            });
         }
     }
 

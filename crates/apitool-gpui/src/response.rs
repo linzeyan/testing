@@ -4,12 +4,14 @@ use apitool_core::i18n::{t, tf};
 use apitool_core::store::{self, ResponseMeta};
 use apitool_core::workbench::editor::streams;
 use apitool_core::workbench::palette::{GREEN, ORANGE, RED, status_rgb};
-use apitool_core::workbench::response::{ResponseView, external_type, time_details};
+use apitool_core::workbench::response::{
+    ResponseView, external_type, json_path_at, remember, time_details,
+};
 use apitool_core::workbench::tabs::RespTab;
 use apitool_core::workbench::text::{ago, failure_line, human_size, status_meaning};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{EditorState, InputState, RangeDecorationCollection};
+use gpui_kit::component::input::{Editor, EditorState, InputState, RangeDecorationCollection};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -42,6 +44,10 @@ pub(crate) struct ResponsePane {
     pub past_open: bool,
     /// A one-second tick runs while a send of the open request is pending.
     pub(crate) ticking: bool,
+    /// The body's line under the pointer, which shows its `+`.
+    pub(crate) pick_row: Option<usize>,
+    /// Where the body with its `+`s was last laid out: only the lines in it get one.
+    pub(crate) picks_area: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 pub(crate) type View = ResponseView<std::sync::Arc<RenderImage>>;
@@ -108,6 +114,12 @@ impl ApiWindow {
         let filter = cx.new(|cx| InputState::new(window, cx));
         let marks = body.update(cx, |b, cx| {
             b.set_context_menu_enabled(false);
+            b.set_fold_placeholder_renderer(
+                Some(std::rc::Rc::new(|_| {
+                    div().px_1().child("…").into_any_element()
+                })),
+                cx,
+            );
             b.create_range_decorations_collection(Vec::new(), cx)
         });
         ResponsePane {
@@ -122,6 +134,8 @@ impl ApiWindow {
             saving: false,
             past_open: false,
             ticking: false,
+            pick_row: None,
+            picks_area: Default::default(),
         }
     }
 
@@ -896,8 +910,128 @@ impl ApiWindow {
             ),
             (_, Ok(v)) if v.head.bytes.is_some() || v.preview => self.picture(v, cx),
             (_, Ok(v)) if v.held.is_some() => self.held_body(v, cx),
-            (_, Ok(_)) => crate::varfield::response_body(&self.response),
+            (_, Ok(v)) => {
+                let editor = Editor::new(&self.response)
+                    .readonly(true)
+                    .bordered(false)
+                    .size_full();
+                let shown = match v.json && v.pretty && v.unfiltered.is_none() {
+                    true => self.with_picks(v, editor, cx),
+                    false => editor.into_any_element(),
+                };
+                crate::varfield::response_body(&self.response, shown)
+            }
         }
+    }
+
+    /// The body with a `+` left of each line holding a value, shown on the line under the
+    /// pointer: it filters to that value's path.
+    fn with_picks(&self, v: &View, editor: Editor, cx: &mut Context<Self>) -> AnyElement {
+        const PICK: f32 = 16.;
+        let state = self.response.read(cx);
+        let key = (state.visible_row_range(), state.scroll_offset().y);
+        let area = self.resp.picks_area.get();
+        let top = area.top();
+        let map = state.display_map();
+        let mut lines: Vec<usize> = (key.0.clone().unwrap_or_default())
+            .map(|row| map.display_row_to_buffer_line(row))
+            .collect();
+        lines.dedup();
+        let rows: Vec<(usize, Bounds<Pixels>)> = (lines.into_iter())
+            .filter(|&line| {
+                let end = v.line_starts.get(line + 1).copied().unwrap_or(v.text.len());
+                let text = v
+                    .text
+                    .get(v.line_starts[line]..end)
+                    .unwrap_or("")
+                    .trim_start();
+                line > 0 && !text.starts_with(['}', ']'])
+            })
+            .filter_map(|line| Some((line, state.row_bounds(line)?)))
+            .filter(|(_, row)| row.top() >= area.top() && row.bottom() <= area.bottom())
+            .collect();
+        let hovered = self.resp.pick_row;
+        let picks = rows.iter().map(|&(line, row)| {
+            div()
+                .absolute()
+                .left_0()
+                .top(row.top() - top)
+                .h(row.size.height)
+                .flex()
+                .items_center()
+                .when(hovered != Some(line), |d| d.opacity(0.))
+                .child(
+                    Button::new(("json-pick", line))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .accessibility_label(t("Filter to this value"))
+                        .tooltip(t("Filter to this value"))
+                        .on_click(cx.listener(move |this, _, w, cx| this.pick_value(line, w, cx))),
+                )
+        });
+        let spans: Vec<(usize, Pixels, Pixels)> = (rows.iter())
+            .map(|(l, b)| (*l, b.top(), b.bottom()))
+            .collect();
+        let (body, view, laid) = (
+            self.response.clone(),
+            cx.entity(),
+            self.resp.picks_area.clone(),
+        );
+        div()
+            .id("json-picks")
+            .relative()
+            .size_full()
+            .pl(px(PICK))
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                let y = e.position.y;
+                let row = (spans.iter())
+                    .find(|(_, t, b)| *t <= y && y < *b)
+                    .map(|s| s.0);
+                if row != this.resp.pick_row {
+                    this.resp.pick_row = row;
+                    cx.notify();
+                }
+            }))
+            .child(editor)
+            .children(picks)
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        // Laid out after the rows were placed: placed again on the next frame.
+                        let state = body.read(cx);
+                        let now = (state.visible_row_range(), state.scroll_offset().y);
+                        if now != key || laid.replace(bounds) != bounds {
+                            let view = view.clone();
+                            cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+
+    fn pick_value(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = view_mut(&mut self.wb) else {
+            return;
+        };
+        let Some(path) = json_path_at(&v.text, &v.line_starts, line) else {
+            return;
+        };
+        v.filter = path;
+        v.apply_filter();
+        let applied = (v.filter_error.is_empty()).then(|| v.applied.clone());
+        if let Some(applied) = applied {
+            remember(&mut self.wb.recent_filters, &applied);
+            self.wb.save_state();
+        }
+        self.resp.pick_row = None;
+        self.sync(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn response_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -921,30 +1055,60 @@ impl ApiWindow {
         let past = self.wb.ws.responses(&open.path);
         if self.wb.response.is_none() {
             let key = key_text(cx, "cmd-enter", "ctrl-enter");
+            let keys = [
+                (t("Send request"), key.clone()),
+                (t("Save changes"), key_text(cx, "cmd-s", "ctrl-s")),
+                (t("New request"), key_text(cx, "cmd-n", "ctrl-n")),
+                (t("Duplicate"), key_text(cx, "cmd-d", "ctrl-d")),
+                (t("Find in the response"), key_text(cx, "cmd-f", "ctrl-f")),
+            ];
+            let mono = cx.theme().mono_font_family.clone();
+            let shortcuts = keys.into_iter().enumerate().map(|(i, (what, keys))| {
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(div().w(px(180.)).flex_none().child(what))
+                    .child(named(("shortcut-key", i), keys).font_family(mono.clone()))
+            });
             return div()
                 .size_full()
                 .flex()
-                .items_start()
-                .justify_between()
-                .gap_2()
+                .flex_col()
+                .gap_3()
                 .px_3()
                 .pt_2()
                 .text_sm()
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
+                        .justify_between()
                         .gap_2()
                         .child(
-                            named(
-                                "resp-empty",
-                                tf("Press Send or {} to see the response.", &[&key]),
-                            )
-                            .text_color(muted),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    named(
+                                        "resp-empty",
+                                        tf("Press Send or {} to see the response.", &[&key]),
+                                    )
+                                    .text_color(muted),
+                                )
+                                .children(self.past_menu(&past, cx)),
                         )
-                        .children(self.past_menu(&past, cx)),
+                        .child(self.fold_button(cx)),
                 )
-                .child(self.fold_button(cx))
+                .child(
+                    div()
+                        .id("resp-shortcuts")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_color(muted)
+                        .children(shortcuts),
+                )
                 .into_any_element();
         }
         div()

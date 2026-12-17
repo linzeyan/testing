@@ -17,3 +17,5 @@ lsp-types = "0.97"
 apitool-core = { path = "../core", features = ["test-support"] }
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter", "test-support"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["rt", "sync"] }

@@ -107,6 +107,7 @@ impl ApiWindow {
                 card.child(
                     div()
                         .id("cookie-list")
+                        .test_support()
                         .max_h(px(400.))
                         .overflow_y_scroll()
                         .child(list),

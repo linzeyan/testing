@@ -733,7 +733,7 @@ fn an_svg_response_opens_as_a_picture_and_switches_to_its_text(cx: &mut TestAppC
 }
 
 /// A PDF of `pages` 200 × 100 pt pages, each filled with its colour ("r g b").
-fn pdf_of(pages: &[&str]) -> Vec<u8> {
+pub(super) fn pdf_of(pages: &[&str]) -> Vec<u8> {
     let n = pages.len();
     let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
     let mut objects = vec![
