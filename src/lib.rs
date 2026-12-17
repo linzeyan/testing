@@ -3,7 +3,8 @@
 use apitool_core::{
     auth, binary, capture, codegen, conns, cookies, curl, docs, graphql, grpc, har, hawk, http,
     i18n, import, insomnia, jsonpath, jwt, loadtest, logfile, mcp, mock, model, mqtt, nats, net,
-    oauth1, postman, runner, script, store, stream, sync, sysproxy, update, vault, xpath,
+    oauth1, postman, runner, script, store, stream, sync, sysproxy, update, vault, workbench,
+    xpath,
 };
 
 pub mod app;
