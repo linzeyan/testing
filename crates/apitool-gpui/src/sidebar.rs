@@ -498,6 +498,7 @@ impl ApiWindow {
         });
         div()
             .id("sidebar")
+            .test_support()
             .w(px(260.))
             .h_full()
             .flex_none()

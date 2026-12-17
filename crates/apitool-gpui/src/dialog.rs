@@ -154,6 +154,8 @@ impl ApiWindow {
             .border_1()
             .border_color(cx.theme().border)
             .shadow_lg()
+            .max_w_full()
+            .max_h_full()
     }
 
     pub(crate) fn buttons(cancel: Button, rest: impl IntoIterator<Item = Button>) -> Div {

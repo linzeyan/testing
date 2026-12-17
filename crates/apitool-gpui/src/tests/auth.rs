@@ -267,6 +267,12 @@ fn a_granted_oauth_token_is_saved_to_the_workspace(cx: &mut TestAppContext) {
     assert!(kept.contains("gpui-1"), "{kept}");
 
     assert!(found("auth-token-forget", handle, cx), "the token shows");
+    let down =
+        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-200.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.scroll("auth-kind", down, cx)
+    })
+    .unwrap();
     click_id("auth-token-forget", handle, cx);
     assert!(!found("auth-token-forget", handle, cx));
     let kept = view.read_with(cx, |v, _| v.wb.ws.load_tokens());
