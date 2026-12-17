@@ -568,6 +568,8 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "lsp-types",
+ "serde_json",
 ]
 
 [[package]]

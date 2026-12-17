@@ -2377,6 +2377,7 @@ mod tests {
             include_str!("workbench/vars.rs"),
             include_str!("workbench/actions.rs"),
             include_str!("workbench/background.rs"),
+            include_str!("workbench/body.rs"),
         ]
         .map(str::to_owned)
         .to_vec();

@@ -14,6 +14,7 @@ use crate::i18n::{t, tf};
 use crate::icons as icon;
 use crate::model;
 use crate::syntax;
+use crate::workbench::body::{self, MAX_EDIT};
 use crate::workbench::syntax::Lang;
 use crate::workbench::vars::{
     MAX_SUGGESTIONS, clip, completion_context, decode_component, encode_component, insert,
@@ -76,10 +77,6 @@ struct Popup {
     dismissed: bool,
 }
 
-/// Text past this gets no editor: egui lays out every character at about 300 bytes each
-/// (a 10 MB body took 3.6 GB), which a machine with under 1 GB free can't hold.
-pub const MAX_EDIT: usize = 128 * 1024;
-
 /// For text too big to edit: a note with its start and a Clear button, in place of the
 /// editor. A paste that would make it too big is taken here, before the editor lays it
 /// out. `None` when the text can be edited as usual.
@@ -104,25 +101,11 @@ pub fn too_big(ui: &mut egui::Ui, id: Id, text: &mut String) -> Option<egui::Res
             pasted = true;
         }
     }
-    if text.len() <= MAX_EDIT {
-        return None;
-    }
-    let size = match text.len() {
-        n if n < 1 << 20 => format!("{} KB", n >> 10),
-        n => format!("{:.1} MB", n as f64 / 1_048_576.0),
-    };
-    let start: String = text.chars().take(300).collect();
+    let (said, start) = body::too_big(text)?;
     let mut response = ui
         .group(|ui| {
-            ui.label(format!(
-                "{size}: too big to edit here, laying it out would take more memory than \
-                 this machine may have. It's kept and sent as it is."
-            ));
-            ui.label(
-                RichText::new(format!("{}…", start.trim_end()))
-                    .monospace()
-                    .weak(),
-            );
+            ui.label(said);
+            ui.label(RichText::new(start).monospace().weak());
             crate::app::icon_button(ui, icon::ERASER, t("Clear"), None).on_hover_text(t("Clear"))
         })
         .inner;

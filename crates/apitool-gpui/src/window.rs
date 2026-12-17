@@ -24,8 +24,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::auth::AuthForm;
+use crate::body::BodyFields;
 use crate::docs_tab::{DocsForm, ExamplesForm};
 use crate::folder::FolderFields;
+use crate::graphql::GqlFields;
 use crate::import::ImportFields;
 use crate::kv::KvTable;
 use crate::req_settings::SettingsForm;
@@ -139,6 +141,8 @@ pub struct ApiWindow {
     pub settings: Entity<SettingsForm>,
     pub docs: Entity<DocsForm>,
     pub examples: Entity<ExamplesForm>,
+    pub body: BodyFields,
+    pub gql: GqlFields,
     /// The request whose draft the fields show.
     shown: Option<PathBuf>,
     pub(crate) resp: ResponsePane,
@@ -220,7 +224,9 @@ impl ApiWindow {
         let settings = cx.new(|_| SettingsForm::new("settings"));
         let docs = cx.new(|cx| DocsForm::new("docs", window, cx));
         let examples = cx.new(|_| ExamplesForm::new());
-        let subscriptions = vec![
+        let (body, body_subscriptions) = BodyFields::new(window, cx);
+        let (gql, gql_subscriptions) = GqlFields::new(window, cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&url, window, Self::url_event),
             cx.subscribe(&tree, Self::tree_event),
             cx.subscribe_in(&filter, window, Self::filter_event),
@@ -253,6 +259,8 @@ impl ApiWindow {
         let import_ui = ImportFields::new(window, cx);
         let folder_ui = FolderFields::new(window, cx);
         let runner_ui = RunnerFields::new(window, cx);
+        subscriptions.extend(body_subscriptions);
+        subscriptions.extend(gql_subscriptions);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -282,6 +290,8 @@ impl ApiWindow {
             settings,
             docs,
             examples,
+            body,
+            gql,
             shown: None,
             resp,
             narrow: false,
@@ -368,6 +378,8 @@ impl ApiWindow {
         self.sync_runner(window, cx);
         self.sync_settings(window, cx);
         self.sync_import(window, cx);
+        self.sync_body(window, cx);
+        self.sync_graphql(window, cx);
         self.sync_dialog(window, cx);
     }
 

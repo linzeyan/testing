@@ -453,7 +453,7 @@ impl ApiWindow {
             ReqTab::Settings => self.settings.clone().into_any_element(),
             ReqTab::Docs => self.docs.clone().into_any_element(),
             ReqTab::Examples => self.examples.clone().into_any_element(),
-            _ => div().into_any_element(),
+            ReqTab::Body => self.body_tab(cx),
         }
     }
 

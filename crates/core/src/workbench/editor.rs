@@ -246,6 +246,71 @@ pub fn var_lines(out: &mut Vec<VarLine>, schema: Option<&graphql::Schema>, mut l
     }
 }
 
+/// The variables form's rows: a row for each variable the query declares (and its input
+/// object's fields), then a row for each member it doesn't declare, to edit or remove.
+/// None when `variables` isn't a JSON object.
+pub fn form_lines(
+    query: &str,
+    variables: &str,
+    schema: Option<&graphql::Schema>,
+) -> Option<Vec<VarLine>> {
+    let members = graphql::members(variables)?;
+    let declared = graphql::declared(query);
+    let raw_of = |name: &str| members.iter().find(|m| m.0 == name).map(|m| m.1.clone());
+    let mut lines = Vec::new();
+    for d in &declared {
+        let line = VarLine {
+            path: vec![d.name.clone()],
+            ty: d.ty.clone(),
+            default: d.default.clone(),
+            required: d.required(),
+            known: true,
+            raw: raw_of(&d.name),
+            ticked: None,
+            fields: false,
+        };
+        var_lines(&mut lines, schema, line);
+    }
+    for (name, raw) in &members {
+        if !declared.iter().any(|d| d.name == *name) {
+            lines.push(VarLine::unknown(
+                vec![name.clone()],
+                t("not in the query"),
+                raw,
+            ));
+        }
+    }
+    Some(lines)
+}
+
+impl VarLine {
+    /// How the form takes this row's value.
+    pub fn input(&self, schema: Option<&graphql::Schema>) -> graphql::Input {
+        match self.known {
+            true => graphql::Input::of(&self.ty, schema),
+            false => graphql::Input::Json,
+        }
+    }
+
+    /// A value of its type: random when `random`, else empty.
+    pub fn sample(&self, schema: Option<&graphql::Schema>, random: bool) -> serde_json::Value {
+        let name = &self.path[self.path.len() - 1];
+        schema.map_or(serde_json::Value::Null, |s| {
+            s.sample(name, &self.ty, random)
+        })
+    }
+
+    /// The JSON text `typed` stores. A ticked field cleared stays sent, as an empty
+    /// string or a null: unticking is what leaves it out.
+    pub fn stored(&self, input: &graphql::Input, typed: &str) -> Option<String> {
+        match (input.stored(typed), self.path.len() == 1) {
+            (None, false) if *input == graphql::Input::Text => Some("\"\"".into()),
+            (None, false) => Some("null".into()),
+            (value, _) => value,
+        }
+    }
+}
+
 /// Where an inherited value is set, in the app's words: a top folder is a collection.
 pub fn source_label(from: &Source) -> String {
     match from {

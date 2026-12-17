@@ -30,6 +30,8 @@ pub struct KvTable {
     /// ticking or renaming.
     fixed: bool,
     hints: (SharedString, SharedString),
+    /// Each row's value can be a file picked, as `@path` (multipart parts).
+    files: bool,
     bulk: Option<Entity<TextareaState>>,
     /// Set while the table writes its own fields, whose events aren't edits.
     quiet: bool,
@@ -52,6 +54,7 @@ impl KvTable {
             describe,
             fixed: false,
             hints: (t("Key").into(), t("Value").into()),
+            files: false,
             bulk: None,
             quiet: false,
             _subscriptions: Vec::new(),
@@ -67,6 +70,11 @@ impl KvTable {
             row.key.update(cx, |k, cx| k.set_disabled(true, cx));
         }
         self.quiet = false;
+        self
+    }
+
+    pub fn files(mut self) -> Self {
+        self.files = true;
         self
     }
 
@@ -226,6 +234,34 @@ impl KvTable {
         cx.notify();
     }
 
+    /// Makes row `ix` upload `path`, as a part's `@path` value.
+    pub fn file_picked(
+        &mut self,
+        ix: usize,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.rows.get(ix) {
+            let value = format!("@{path}");
+            row.value.update(cx, |v, cx| v.set_value(value, window, cx));
+            cx.emit(KvEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    fn pick_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = crate::body::pick_paths(false, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(path) = picked.await.into_iter().next() {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.file_picked(ix, &path, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
     fn remove(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.rows.len() {
             self.rows.remove(ix);
@@ -264,13 +300,29 @@ impl KvTable {
                 .into_any_element(),
             None => div().w(px(24.)).into_any_element(),
         };
+        let file = ix.filter(|_| self.files).map(|ix| {
+            Button::new((self.id("file"), ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::FolderOpen)
+                .tooltip(t("Choose a file"))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_file(ix, window, cx)))
+        });
         div()
             .flex()
             .items_center()
             .gap_2()
             .child(div().w(px(16.)).flex_none().child(check))
             .child(div().w(relative(0.3)).child(Input::new(&row.key).small()))
-            .child(div().flex_1().child(Input::new(&row.value).small()))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&row.value).small()))
+                    .children(file),
+            )
             .when(self.describe, |line| {
                 line.child(
                     div()

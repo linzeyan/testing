@@ -3,11 +3,13 @@ use std::borrow::Cow;
 use gpui_kit::{AssetSource, Result, SharedString};
 
 mod auth;
+mod body;
 mod cookies;
 mod dialog;
 mod docs_tab;
 mod find;
 mod folder;
+mod graphql;
 mod import;
 mod kv;
 mod preview;
