@@ -971,3 +971,24 @@ fn folder_variables_reach_the_requests_inside_without_touching_their_edits(
     let text = answered(&view, handle, cx);
     assert!(text.to_lowercase().starts_with("get /x "), "{text}");
 }
+
+/// An environment's Settings reach every request sent under it, as a folder's do:
+/// turning TLS checks off for a self-signed dev server is done once, there.
+#[gpui_kit::test]
+fn an_environments_settings_reach_its_requests(cx: &mut TestAppContext) {
+    let (handle, view, ws) = with_request("env-settings", cx);
+    click("env-picker", handle, cx);
+    click_label("Edit dev", handle, cx);
+    click_id(("env-tab", 5usize), handle, cx);
+    let down = gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-250.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.scroll("env-body", down, cx)
+    })
+    .unwrap();
+    settle(handle, cx);
+    click("env-settings-verify-tls", handle, cx);
+    click("env-save", handle, cx);
+    let scope = ws.load_scope(Some("dev")).unwrap();
+    assert!(!scope.settings.verify_tls, "saved with the environment");
+    assert!(!draft(&view, cx).inherited.settings.verify_tls);
+}

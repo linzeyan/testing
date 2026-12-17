@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use apitool_core::i18n::{t, tf};
-use apitool_core::model::{DYNAMIC, KeyValue, Scope};
+use apitool_core::model::{DYNAMIC, KeyValue, Request, Scope};
 use apitool_core::workbench::dialogs::{Dialog, Doomed, NameKind};
 use apitool_core::workbench::envs::{ENV_COLORS, undefined};
 use apitool_core::workbench::palette::ORANGE;
@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use crate::auth::{AuthEvent, AuthForm};
 use crate::kv::{KvEvent, KvTable};
+use crate::req_settings::{SettingsEvent, SettingsForm};
 use crate::scripts::{ScriptsEvent, ScriptsForm};
 use crate::theme;
 use crate::varfield::VarScope;
@@ -33,6 +34,7 @@ pub(crate) struct EnvFields {
     pub headers: Entity<KvTable>,
     pub auth: Entity<AuthForm>,
     pub scripts: Entity<ScriptsForm>,
+    pub settings: Entity<SettingsForm>,
     /// The editor the fields were filled for: `Some(None)` the globals.
     editing: Option<Option<String>>,
     /// The cell to type in once the editor opens.
@@ -52,12 +54,13 @@ pub(crate) struct EnvFields {
     pub url_focused: bool,
 }
 
-const TABS: [FolderTab; 5] = [
+const TABS: [FolderTab; 6] = [
     FolderTab::Vars,
     FolderTab::Params,
     FolderTab::Headers,
     FolderTab::Auth,
     FolderTab::Scripts,
+    FolderTab::Settings,
 ];
 
 impl EnvFields {
@@ -72,6 +75,7 @@ impl EnvFields {
         let (params, headers) = (table("env-params", cx), table("env-headers", cx));
         let auth = cx.new(|_| AuthForm::new("env-auth"));
         let scripts = cx.new(|cx| ScriptsForm::new("env", window, cx));
+        let settings = cx.new(|_| SettingsForm::new("env-settings"));
         let edit = |part: fn(&mut ApiWindow) -> Option<&mut Vec<KeyValue>>| {
             move |this: &mut ApiWindow,
                   table: &Entity<KvTable>,
@@ -124,6 +128,13 @@ impl EnvFields {
                 }
                 this.edited_env(cx);
             }),
+            cx.subscribe_in(&settings, window, |this, form, e: &SettingsEvent, _, cx| {
+                let own = form.read(cx).own.clone();
+                if let (SettingsEvent::Changed, Some(ed)) = (e, &mut this.wb.env_editor) {
+                    ed.scope.settings = own;
+                }
+                this.edited_env(cx);
+            }),
         ];
         let fields = Self {
             shared,
@@ -132,6 +143,7 @@ impl EnvFields {
             headers,
             auth,
             scripts,
+            settings,
             editing: None,
             cell: None,
             secrets_shown: false,
@@ -224,6 +236,15 @@ impl ApiWindow {
             let tab = self.wb.script_tab;
             ui.scripts
                 .update(cx, |f, cx| f.set(scripts, tab, &parent, false, window, cx));
+            let every = Request {
+                method: "*".into(),
+                settings: scope.settings.clone(),
+                inherited: parent.clone(),
+                ..Default::default()
+            };
+            let timeout = self.wb.network.timeout_secs;
+            ui.settings
+                .update(cx, |f, cx| f.set(&every, timeout, window, cx));
         }
         if opened {
             match self.env_ui.cell.take() {
@@ -957,6 +978,7 @@ impl ApiWindow {
                     FolderTab::Params => t("Params").into(),
                     FolderTab::Headers => t("Headers").into(),
                     FolderTab::Auth => t("Auth").into(),
+                    FolderTab::Settings => t("Settings").into(),
                     _ => t("Scripts").into(),
                 };
                 Button::new(("env-tab", i))
@@ -1004,6 +1026,18 @@ impl ApiWindow {
             FolderTab::Params => div().child(ui.params.clone()),
             FolderTab::Headers => div().child(ui.headers.clone()),
             FolderTab::Auth => div().child(ui.auth.clone()),
+            FolderTab::Settings => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(note(
+                    t(
+                        "For every request below that doesn't set its own; each kind of request \
+                         uses the ones that apply to it.",
+                    )
+                    .into(),
+                ))
+                .child(ui.settings.clone()),
             _ => div().h(px(320.)).child(ui.scripts.clone()),
         };
         let named = ed.env.is_some();
@@ -1087,7 +1121,8 @@ impl ApiWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(body),
+                    .child(body)
+                    .test_support(),
             )
             .when(!ed.error.is_empty(), |card| {
                 card.child(
