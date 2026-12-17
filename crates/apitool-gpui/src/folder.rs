@@ -104,7 +104,8 @@ impl ApiWindow {
     /// The chips of the pages that stand in front of the request tabs: each folder page,
     /// then the runner.
     pub(crate) fn page_chips(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.wb.folders.is_empty() && self.wb.runner.is_none() {
+        let capture = self.capture_chip(cx);
+        if self.wb.folders.is_empty() && self.wb.runner.is_none() && capture.is_none() {
             return None;
         }
         let collections = self.wb.ws.collections();
@@ -203,6 +204,7 @@ impl ApiWindow {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .children(folders)
+                .children(capture)
                 .children(runner),
         )
     }

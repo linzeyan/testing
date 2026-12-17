@@ -269,6 +269,16 @@ impl ApiWindow {
                         PopupMenuItem::new(t("Cookies"))
                             .on_click(act(|this, w, cx| this.open_cookies(w, cx))),
                     )
+                    .item(PopupMenuItem::new(t("Start mock server")).on_click(act(
+                        |this, w, cx| {
+                            let root = this.wb.ws.collections();
+                            this.tree_act(
+                                apitool_core::workbench::dialogs::TreeAction::Mock(root),
+                                w,
+                                cx,
+                            )
+                        },
+                    )))
                     .separator()
                     .menu(t("App settings"), Box::new(OpenSettings))
             })

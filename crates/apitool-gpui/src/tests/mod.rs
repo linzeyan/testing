@@ -10,6 +10,7 @@ use crate::window::ApiWindow;
 
 mod auth;
 mod body;
+mod capture;
 mod graphql;
 mod req_tabs;
 mod response;

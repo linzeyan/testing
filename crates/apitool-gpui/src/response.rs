@@ -915,6 +915,9 @@ impl ApiWindow {
                 .child(named("resp-sending", tf("Sending… {} s", &[&secs])))
                 .into_any_element();
         }
+        if self.wb.load.is_some() {
+            return self.load_pane(cx);
+        }
         let past = self.wb.ws.responses(&open.path);
         if self.wb.response.is_none() {
             let key = key_text(cx, "cmd-enter", "ctrl-enter");

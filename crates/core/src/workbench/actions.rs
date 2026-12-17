@@ -1345,6 +1345,130 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
+    /// The capture's Stop: what it held goes with the server, and the system's proxy
+    /// goes back.
+    pub fn stop_capture(&mut self) {
+        if let Some(view) = &mut self.capture {
+            view.server = None;
+            view.controls.paused.lock().unwrap().clear();
+        }
+        self.status = t("Capture stopped").into();
+        // After: a failure to put it back is the message that stays.
+        self.restore_system_proxy();
+    }
+
+    /// Closing the capture drops what it captured, the system's proxy put back first.
+    pub fn close_capture(&mut self) {
+        self.restore_system_proxy();
+        (self.capture, self.capture_shown) = (None, false);
+    }
+
+    /// Other devices let in or not, kept for the workspace: it applies at the next start.
+    pub fn let_devices_in(&mut self, on: bool) {
+        let Some(view) = &mut self.capture else {
+            return;
+        };
+        view.open = on;
+        if let Err(e) = self.ws.save_capture_open(on) {
+            self.fail(e);
+        }
+    }
+
+    /// The port the next start listens on, kept for the workspace.
+    pub fn set_capture_port(&mut self, port: u16) {
+        if let Some(view) = &mut self.capture {
+            view.port = port;
+        }
+        if let Err(e) = self.ws.save_capture_port(port) {
+            self.fail(e);
+        }
+    }
+
+    /// Use as the system proxy, ticked while listening or unticked.
+    pub fn use_as_system_proxy(&mut self, on: bool) {
+        match (on, self.capturing()) {
+            (true, Some(addr)) => match self.point_system_proxy(addr) {
+                Ok(()) => {
+                    if let Some(view) = &mut self.capture {
+                        view.system = true;
+                    }
+                    self.status = tf("The system proxy points at {}", &[&addr]);
+                }
+                Err(e) => self.fail(tf("Setting the system proxy: {}", &[&e])),
+            },
+            (false, _) => self.restore_system_proxy(),
+            _ => {}
+        }
+    }
+
+    /// Decrypt HTTPS: ticked, the kept CA signs each host's certificate; unticked, tunnels
+    /// pass untouched.
+    pub fn set_decrypt(&mut self, on: bool) {
+        let ca = match on {
+            true => match self.capture_ca() {
+                Ok(ca) => Some(ca),
+                Err(e) => return self.fail(e),
+            },
+            false => None,
+        };
+        if let Some(view) = &self.capture {
+            *view.controls.decrypt.lock().unwrap() = ca;
+        }
+    }
+
+    /// The CA written to `to`, which the trust guide's commands then name.
+    pub fn export_ca(&mut self, to: &str) {
+        let ca = match self.capture_ca() {
+            Ok(ca) => ca,
+            Err(e) => return self.fail(e),
+        };
+        match std::fs::write(to, ca.pem()) {
+            Ok(()) => {
+                self.status = tf("Saved {}", &[&to]);
+                if let Some(view) = &mut self.capture {
+                    view.ca_file = Some(to.to_owned());
+                }
+            }
+            Err(e) => self.fail(format!("{to}: {e}")),
+        }
+    }
+
+    /// The capture's rules as the pane has them, kept for the workspace.
+    pub fn keep_capture_rules(&mut self) {
+        let Some(view) = &self.capture else {
+            return;
+        };
+        let json = serde_json::to_string(&*view.controls.rules.lock().unwrap());
+        if let Err(e) = self.ws.save_capture_rules(&json.unwrap_or_default()) {
+            self.fail(e);
+        }
+    }
+
+    /// The exchange held first goes on as its text says, or is dropped: the app gets a 502.
+    pub fn release_held(&mut self, go: bool) {
+        let Some(view) = &self.capture else {
+            return;
+        };
+        let mut paused = view.controls.paused.lock().unwrap();
+        if paused.is_empty() {
+            return;
+        }
+        let held = paused.remove(0);
+        if go {
+            held.resume();
+        }
+    }
+
+    /// Open as request: a name asked for, the flow's request to keep with its answer as
+    /// an example.
+    pub fn open_captured(&mut self, name: String, request: Request) {
+        let kind = NameKind::Captured {
+            folder: self.ws.collections(),
+            request: Box::new(request),
+        };
+        self.dialog = Some(Dialog::name(kind, name));
+    }
+
     /// Does what a `Dialog::Confirm` asked about, now that it's confirmed.
     pub fn confirmed(&mut self, doomed: Doomed) {
         match doomed {

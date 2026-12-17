@@ -217,19 +217,13 @@ fn the_window_serves_mcp_where_settings_say(cx: &mut TestAppContext) {
     let (bound, rebind) = view.read_with(cx, |v, _| (v.wb.mcp_bind_port, v.wb.mcp_rebind));
     assert_eq!(bound, port);
     assert!(!rebind, "not while typing");
+    settle(handle, cx);
+    let at = format!("127.0.0.1:{port}");
+    assert_ne!(ws.load_state().mcp_addr, at, "not while typing");
     press("enter", handle, cx);
-    assert!(view.read_with(cx, |v, _| v.wb.mcp_rebind));
-    // What the window's background does each turn.
-    cx.update_window(handle.into(), |_, window, cx| {
-        view.update(cx, |v, cx| {
-            v.wb.serve_mcp(&v.repaint.clone());
-            v.sync(window, cx);
-        })
-    })
-    .unwrap();
     settle(handle, cx);
     let state = ws.load_state();
-    assert_eq!(state.mcp_addr, format!("127.0.0.1:{port}"));
+    assert_eq!(state.mcp_addr, at);
     click("copy-token", handle, cx);
     let copied = cx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(copied, Some(state.mcp_token));

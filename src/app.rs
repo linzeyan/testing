@@ -44,7 +44,7 @@ use crate::workbench::sidebar::{DropAt, TabMenu, TreeRow, can_drop, drop_at};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, switch_targets};
 use crate::workbench::syntax::{Kind, Lang, json_tokens};
 use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
-use crate::workbench::tasks::{CaptureView, LoadView, StreamSession};
+use crate::workbench::tasks::{CaptureView, LoadView, StreamSession, listening_on};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
@@ -1525,7 +1525,6 @@ impl App {
                         "Apps set to this port find the capture there after every start",
                     ));
                 if typed.changed() {
-                    view.port = port;
                     port_set = Some(port);
                 }
             }
@@ -1639,18 +1638,11 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(on) = let_in
-            && let Some(view) = &mut self.wb.capture
-        {
-            view.open = on;
-            if let Err(e) = self.wb.ws.save_capture_open(on) {
-                self.wb.fail(e);
-            }
+        if let Some(on) = let_in {
+            self.wb.let_devices_in(on);
         }
-        if let Some(port) = port_set
-            && let Err(e) = self.wb.ws.save_capture_port(port)
-        {
-            self.wb.fail(e);
+        if let Some(port) = port_set {
+            self.wb.set_capture_port(port);
         }
         if let Some(view) = &self.wb.capture {
             let mut rules = view.controls.rules.lock().unwrap();
@@ -1660,12 +1652,9 @@ impl App {
                 .show(ui, |ui| rules_ui(ui, &mut rules))
                 .body_returned
                 .unwrap_or(false);
-            let json = edited.then(|| serde_json::to_string(&*rules).unwrap_or_default());
             drop(rules);
-            if let Some(json) = json
-                && let Err(e) = self.wb.ws.save_capture_rules(&json)
-            {
-                self.wb.fail(e);
+            if edited {
+                self.wb.keep_capture_rules();
             }
         }
         if let Some(view) = &self.wb.capture {
@@ -1705,10 +1694,9 @@ impl App {
                         });
                 });
             }
-            if go {
-                paused.remove(0).resume();
-            } else if abort {
-                paused.remove(0);
+            drop(paused);
+            if go || abort {
+                self.wb.release_held(go);
             }
         }
         if let Some(CaptureView {
@@ -1767,65 +1755,27 @@ impl App {
         if start {
             self.wb.start_capture(&repaint(&ui.ctx().clone()));
         }
-        let ca = match (decrypt, export_ca) {
-            (Some(true), _) | (_, true) => match self.wb.capture_ca() {
-                Ok(ca) => Some(ca),
-                Err(e) => return self.wb.fail(e),
-            },
-            _ => None,
-        };
-        // Ticked, `ca` is the CA; unticked, None.
-        if let (Some(_), Some(view)) = (decrypt, &self.wb.capture) {
-            *view.controls.decrypt.lock().unwrap() = ca.clone();
+        if let Some(on) = decrypt {
+            self.wb.set_decrypt(on);
         }
+        // .crt: what Windows opens by double-click, and Debian's update-ca-certificates and
+        // Android's installer take; PEM inside, as all of them read.
         if export_ca
-            && let Some(ca) = ca
-            // .crt: what Windows opens by double-click, and Debian's update-ca-certificates
-            // and Android's installer take; PEM inside, as all of them read.
             && let Some(to) = pick_file("apitool-capture-ca.crt", &[("PEM", &["crt", "pem"])], true)
         {
-            match std::fs::write(&to, ca.pem()) {
-                Ok(()) => {
-                    self.wb.status = tf("Saved {}", &[&to]);
-                    if let Some(view) = &mut self.wb.capture {
-                        view.ca_file = Some(to);
-                    }
-                }
-                Err(e) => self.wb.fail(format!("{to}: {e}")),
-            }
+            self.wb.export_ca(&to);
         }
-        match (system, listening) {
-            (Some(true), Some(addr)) => match self.wb.point_system_proxy(addr) {
-                Ok(()) => {
-                    if let Some(view) = &mut self.wb.capture {
-                        view.system = true;
-                    }
-                    self.wb.status = tf("The system proxy points at {}", &[&addr]);
-                }
-                Err(e) => self.wb.fail(tf("Setting the system proxy: {}", &[&e])),
-            },
-            (Some(false), _) => self.wb.restore_system_proxy(),
-            _ => {}
+        if let Some(on) = system {
+            self.wb.use_as_system_proxy(on);
         }
         if stop {
-            if let Some(view) = &mut self.wb.capture {
-                view.server = None;
-                // Their exchanges went with the server.
-                view.controls.paused.lock().unwrap().clear();
-            }
-            self.wb.status = t("Capture stopped").into();
-            // After: a failure to put it back is the message that stays.
-            self.wb.restore_system_proxy();
+            self.wb.stop_capture();
         }
         if export && let Some(to) = pick_file("capture.har", &[("HAR", &["har", "json"])], true) {
             self.wb.export_capture(Path::new(&to));
         }
         if let Some((name, request)) = open_as {
-            let kind = NameKind::Captured {
-                folder: self.wb.ws.collections(),
-                request: Box::new(request),
-            };
-            self.wb.dialog = Some(Dialog::name(kind, name));
+            self.wb.open_captured(name, request);
         }
     }
 
@@ -2148,8 +2098,7 @@ impl App {
         } else if let Some(i) = close_folder {
             self.wb.close_folder_page(i);
         } else if close_capture {
-            self.wb.restore_system_proxy();
-            (self.wb.capture, self.wb.capture_shown) = (None, false);
+            self.wb.close_capture();
         }
     }
 
@@ -9353,15 +9302,6 @@ fn flow_list(
             }
         });
     open_as
-}
-
-/// Where the capture listens, the same in its pane and the status bar: on every interface
-/// once other devices are let in, though this machine's apps still use 127.0.0.1.
-fn listening_on(view: Option<&CaptureView>, addr: std::net::SocketAddr) -> String {
-    match view.is_some_and(|v| v.open) {
-        true => format!("0.0.0.0:{}", addr.port()),
-        false => addr.to_string(),
-    }
 }
 
 /// In a wrapped row, before a combo box `width` wide: it is a row of its own inside, and
