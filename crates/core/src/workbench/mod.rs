@@ -6,4 +6,5 @@ pub mod mcp;
 pub mod response;
 pub mod runner;
 pub mod switcher;
+pub mod tabs;
 pub mod text;

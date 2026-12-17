@@ -38,6 +38,7 @@ use crate::workbench::response::{
 };
 use crate::workbench::runner::{RunSetup, RunState, RunnerView, run_order, tree_requests};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
+use crate::workbench::tabs::{FolderTab, Repeat, ReqTab, RespTab, ScriptTab, SettingsTab, Update};
 use crate::workbench::text::{
     BytesView, UTC_OFFSET, ago, applied_text, captured_request, clock, counted, failure_line,
     flow_method, flow_text, human_size, leaf_name, mb, method_name, pretty_event, short_method,
@@ -170,107 +171,10 @@ enum Msg {
     Synced(Result<crate::sync::Outcome, String>),
 }
 
-/// Where looking for and installing an update is at.
-enum Update {
-    Idle,
-    Checking,
-    UpToDate,
-    Available(crate::update::Release),
-    Installing(String),
-    /// Used from the next start.
-    Installed(String),
-    Failed(String),
-}
-
 /// Built lazily on first use (a PAC file may need downloading) and replaced wholesale when
 /// network settings change, so in-flight requests keep the client they started with.
 type SharedClient = Arc<tokio::sync::OnceCell<Result<net::Clients, String>>>;
 type Then = Box<dyn FnOnce(&mut App, &egui::Context)>;
-
-#[derive(PartialEq, Clone, Copy)]
-enum ReqTab {
-    Params,
-    Headers,
-    Body,
-    Auth,
-    Scripts,
-    /// Variables set from the response.
-    Vars,
-    Asserts,
-    Settings,
-    Examples,
-    Docs,
-    /// MQTT only.
-    Topics,
-    /// MQTT only: user properties.
-    Properties,
-    /// NATS only: what it subscribes to.
-    Subjects,
-    /// NATS only: a key-value bucket's keys.
-    Kv,
-}
-
-impl ReqTab {
-    /// The sub-tabs a kind of request has, in order; the first is where it lands when the
-    /// tab shown doesn't apply to it. Examples follow when there are any.
-    fn of(method: &str) -> &'static [ReqTab] {
-        use ReqTab::*;
-        match method {
-            // The query is the request, as Postman and Hoppscotch put it first.
-            "GRAPHQL" => &[
-                Body, Params, Headers, Auth, Scripts, Vars, Asserts, Settings, Docs,
-            ],
-            // The handshake is a GET with no body, and nothing runs scripts on a stream.
-            "WS" | "SSE" => &[Params, Headers, Auth, Settings, Docs],
-            "SOCKETIO" => &[Params, Headers, Body, Auth, Settings, Docs],
-            "MQTT" => &[Topics, Properties, Auth, Settings, Docs],
-            // Headers are the message's, sent with each publish.
-            "NATS" => &[Subjects, Kv, Headers, Auth, Settings, Docs],
-            // The URL is the server: params would end up in the method's path.
-            "GRPC" => &[Body, Headers, Auth, Scripts, Vars, Asserts, Settings, Docs],
-            _ => &[
-                Params, Headers, Body, Auth, Scripts, Vars, Asserts, Settings, Docs,
-            ],
-        }
-    }
-}
-
-/// App settings' tabs.
-#[derive(PartialEq, Clone, Copy)]
-enum SettingsTab {
-    General,
-    Network,
-    Updates,
-    Mcp,
-    Sync,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum FolderTab {
-    Vars,
-    Params,
-    Headers,
-    Auth,
-    Scripts,
-    Settings,
-    Docs,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum ScriptTab {
-    Pre,
-    Post,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum RespTab {
-    Body,
-    Headers,
-    Cookies,
-    Timeline,
-    Tests,
-    Console,
-}
 
 struct Open {
     path: PathBuf,
@@ -312,12 +216,6 @@ impl Tab {
             parked: None,
         }
     }
-}
-
-struct Repeat {
-    path: PathBuf,
-    every: Duration,
-    next: Instant,
 }
 
 struct Parked {
