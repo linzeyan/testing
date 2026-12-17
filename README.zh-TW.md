@@ -50,10 +50,11 @@ cargo build --release --locked   # target/release/apitool and apitool-cli
 
 ### GPUI 版
 
-`apitool-gpui` 是同一個 app 改用 [GPUI](https://gpui.rs) 繪製，取代 egui：工作區、功能與快捷鍵
+`apitool-gpui` 是同一個 app 改用 [GPUI](https://gpui.rs) 繪製，取代 egui：功能與快捷鍵
 都相同，給有 GPU 的電腦用，不是給 VDI 用。每次發版的壓縮檔與 egui 版並列，檔名為
 `apitool-gpui-v<version>-<target>`（Windows 是 `.zip`，其他是 `.tar.gz`），內含 `apitool-gpui` 與
-`apitool-cli`。它從自己的壓縮檔更新，開的工作區資料夾與 egui 版相同。
+`apitool-cli`。它從自己的壓縮檔更新。macOS 與 Linux 上兩個版本開同一個工作區（`~/.local/share/apitool`）；
+Windows 上各自使用執行檔旁的 `workspace/` 資料夾，解壓到同一個資料夾就會共用。
 
 ```sh
 cargo build --release --locked -p apitool-gpui   # target/release/apitool-gpui
