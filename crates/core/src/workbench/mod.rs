@@ -10,6 +10,7 @@ pub mod open;
 pub mod palette;
 pub mod response;
 pub mod runner;
+pub mod sidebar;
 pub mod switcher;
 pub mod syntax;
 pub mod tabs;

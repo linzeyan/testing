@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::i18n::t;
 use crate::model::{Folder, Inherited, KeyValue, Request, Scope, SortBy};
 use crate::workbench::editor::Format;
+use crate::workbench::sidebar::DropAt;
 use crate::workbench::tabs::FolderTab;
 
 pub enum NameKind {
@@ -206,10 +207,8 @@ pub enum TreeAction {
     PickTo(PathBuf),
     /// A drag began on this row: it's held, or all picked rows if it's one of them.
     Drag(PathBuf),
-    /// Drag and drop: these requests or folders into that folder.
-    Move(Vec<PathBuf>, PathBuf),
-    /// What, next to which, after it (else before).
-    Place(Vec<PathBuf>, PathBuf, bool),
+    /// Drag and drop: these requests or folders, to there.
+    Drop(Vec<PathBuf>, DropAt),
     /// A folder's requests listed by this, descending if true.
     Sort(PathBuf, SortBy, bool),
 }
