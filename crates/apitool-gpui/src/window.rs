@@ -161,6 +161,8 @@ pub struct ApiWindow {
     pub(crate) import_ui: ImportFields,
     pub(crate) folder_ui: FolderFields,
     pub(crate) runner_ui: RunnerFields,
+    pub(crate) capture_ui: crate::capture::CaptureFields,
+    pub(crate) load_ui: crate::load::LoadFields,
     /// Settings or the cookie jar, while over the window.
     pub(crate) modal: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -180,6 +182,7 @@ impl ApiWindow {
                 }
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.wb.receive(&this.repaint.clone());
+                    this.wb.serve_mcp(&this.repaint.clone());
                     // A token granted on Send outlives the window.
                     this.wb.save_tokens();
                     this.sync(window, cx);
@@ -259,6 +262,9 @@ impl ApiWindow {
         let import_ui = ImportFields::new(window, cx);
         let folder_ui = FolderFields::new(window, cx);
         let runner_ui = RunnerFields::new(window, cx);
+        let capture_ui = crate::capture::CaptureFields::new(window, cx);
+        let load_ui = crate::load::LoadFields::new(window, cx);
+        subscriptions.extend(crate::capture::capture_hooks(cx));
         subscriptions.extend(body_subscriptions);
         subscriptions.extend(gql_subscriptions);
         let focus = cx.focus_handle();
@@ -306,6 +312,8 @@ impl ApiWindow {
             import_ui,
             folder_ui,
             runner_ui,
+            capture_ui,
+            load_ui,
             modal: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -380,6 +388,8 @@ impl ApiWindow {
         self.sync_import(window, cx);
         self.sync_body(window, cx);
         self.sync_graphql(window, cx);
+        self.sync_capture(window, cx);
+        self.sync_load(window, cx);
         self.sync_dialog(window, cx);
     }
 
@@ -626,9 +636,14 @@ impl ApiWindow {
 impl Render for ApiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_rpcs();
+        // Started, stopped or moved by its frames, as in egui.
+        if self.wb.mcp.is_some() != self.wb.mcp_window || self.wb.mcp_rebind {
+            self.repaint.now();
+        }
         let sidebar = if self.wb.hide_sidebar { 0. } else { 260. };
         self.narrow = f32::from(window.viewport_size().width) - sidebar < NARROW;
         let page = match (self.folder_in_front(), self.runner_in_front()) {
+            _ if self.wb.capture_shown => self.capture_page(cx),
             (_, true) => self.runner_page(cx),
             (true, _) => self.folder_page(cx),
             _ => None,
@@ -733,7 +748,8 @@ impl Render for ApiWindow {
                     .flex()
                     .flex_col()
                     .children(self.page_chips(cx))
-                    .child(main),
+                    .child(main)
+                    .child(self.capture_bar(cx)),
             )
             .children(self.settings_modal(cx))
             .children(self.cookie_modal(cx))

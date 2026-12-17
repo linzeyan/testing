@@ -102,8 +102,11 @@ pub(crate) fn row_menu(
     let (sorting, copying, exporting) = (
         (this.clone(), path.clone()),
         (this.clone(), path.clone()),
-        (this.clone(), path),
+        (this.clone(), path.clone()),
     );
+    let mock = item(this, t("Start mock server"), None, move || {
+        TreeAction::Mock(path.clone())
+    });
     menu.item(new_request)
         .item(new_folder)
         .item(rename)
@@ -146,6 +149,7 @@ pub(crate) fn row_menu(
                 })
             },
         )
+        .item(mock)
 }
 
 /// How a folder lists its requests: by hand (None), or by when made, last changed, name or
@@ -261,6 +265,7 @@ impl ApiWindow {
             TreeAction::Copy(dir, format) => self.copy_as(&dir, format, cx),
             TreeAction::Export(dir, format) => self.ask_export(dir, format, window, cx),
             TreeAction::Sort(dir, by, descending) => self.wb.sort_folder(&dir, by, descending),
+            TreeAction::Mock(dir) => self.wb.start_mock(dir, &self.repaint.clone()),
             _ => {}
         }
         self.sync(window, cx);

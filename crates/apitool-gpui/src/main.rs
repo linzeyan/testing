@@ -4,6 +4,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 
 mod auth;
 mod body;
+mod capture;
 mod cookies;
 mod dialog;
 mod docs_tab;
@@ -12,6 +13,7 @@ mod folder;
 mod graphql;
 mod import;
 mod kv;
+mod load;
 mod preview;
 mod protocols;
 mod req_settings;

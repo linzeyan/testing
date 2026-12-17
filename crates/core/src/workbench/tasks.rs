@@ -130,6 +130,15 @@ pub struct CaptureView {
     pub renewed: bool,
 }
 
+/// Where the capture listens, the same in its pane and the status bar: on every interface
+/// once other devices are let in, though this machine's apps still use 127.0.0.1.
+pub fn listening_on(view: Option<&CaptureView>, addr: std::net::SocketAddr) -> String {
+    match view.is_some_and(|v| v.open) {
+        true => format!("0.0.0.0:{}", addr.port()),
+        false => addr.to_string(),
+    }
+}
+
 /// Stops the capture proxy when dropped.
 pub struct Listening {
     /// Where apps on this machine reach it: 127.0.0.1, whichever it listens on.

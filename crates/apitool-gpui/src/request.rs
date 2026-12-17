@@ -247,6 +247,7 @@ impl ApiWindow {
                             })),
                     ),
             )
+            .when(!self.streaming(), |row| row.child(self.load_toggle(cx)))
             .child(
                 Button::new("save")
                     .ghost()

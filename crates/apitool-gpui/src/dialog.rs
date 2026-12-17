@@ -59,6 +59,7 @@ impl ApiWindow {
                     | Dialog::Delete(_)
                     | Dialog::RemoteConflict(_)
                     | Dialog::Confirm(Doomed::Cookies)
+                    | Dialog::Confirm(Doomed::Ca)
             )
         );
         if asking && !self.question.is_focused(window) {
@@ -122,6 +123,7 @@ impl ApiWindow {
                 self.wb.delete_paths(&paths);
             }
             Some(Dialog::Confirm(Doomed::Cookies)) => return self.confirm_doomed(window, cx),
+            Some(Dialog::Confirm(Doomed::Ca)) => return self.confirm_doomed(window, cx),
             Some(Dialog::SaveBody { .. }) => self.wb.save_body(&self.repaint.clone()),
             _ => {}
         }
@@ -312,6 +314,7 @@ impl ApiWindow {
             Some(Dialog::Delete(paths)) => self.delete_card(paths, cx),
             Some(Dialog::RemoteConflict(_)) => self.conflict_card(cx)?,
             Some(Dialog::Confirm(Doomed::Cookies)) => self.clear_cookies_card(cx)?,
+            Some(Dialog::Confirm(Doomed::Ca)) => self.ca_card(cx),
             Some(Dialog::Paste { .. }) => self.paste_card(cx)?,
             Some(Dialog::SaveBody { .. }) => self.save_card(cx)?,
             _ => return None,
