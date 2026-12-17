@@ -4,6 +4,7 @@ pub mod dialogs;
 pub mod editor;
 pub mod log;
 pub mod mcp;
+pub mod open;
 pub mod response;
 pub mod runner;
 pub mod switcher;

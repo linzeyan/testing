@@ -35,6 +35,7 @@ use crate::workbench::editor::{
 };
 use crate::workbench::log::{Log, LogFilter};
 use crate::workbench::mcp::{MCP_CLIENTS, WindowCall, mcp_setup, reach};
+use crate::workbench::open::MAX_PARKED_RESPONSE;
 use crate::workbench::response::{
     Find, LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
     remember, shown_view, unhide, wrap_rows,
@@ -53,6 +54,10 @@ use crate::workbench::text::{
 
 type ResponseView = crate::workbench::response::ResponseView<egui::TextureHandle>;
 type Shown = crate::workbench::response::Shown<egui::TextureHandle>;
+type Undo = (egui::Id, egui::text_edit::TextEditState);
+type Open = crate::workbench::open::Open<Undo>;
+type Tab = crate::workbench::open::Tab<egui::TextureHandle, Undo>;
+type Parked = crate::workbench::open::Parked<egui::TextureHandle, Undo>;
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Below this workbench width (logical px) the response goes under the request: each half
@@ -166,73 +171,6 @@ const ENV_COLORS: [(&str, Color32); 5] = [
 /// network settings change, so in-flight requests keep the client they started with.
 type SharedClient = Arc<tokio::sync::OnceCell<Result<net::Clients, String>>>;
 type Then = Box<dyn FnOnce(&mut App, &egui::Context)>;
-
-struct Open {
-    path: PathBuf,
-    saved: Request,
-    draft: Request,
-    /// Its text fields' undo history while it's in the background.
-    undo: Vec<(egui::Id, egui::text_edit::TextEditState)>,
-}
-
-impl Open {
-    fn name(&self) -> String {
-        match self.saved.name.is_empty() {
-            true => leaf_name(&self.path),
-            false => self.saved.name.clone(),
-        }
-    }
-    fn dirty(&self) -> bool {
-        !self.saved.same_as(&self.draft)
-    }
-}
-
-/// One request in the tab bar. The active tab's request, response and load test live
-/// in `App::open`/`response`/`load`, so the editor code stays single-request.
-struct Tab {
-    path: PathBuf,
-    /// Opened by a plain click in the tree: the next click there reuses this tab instead
-    /// of adding one. Editing or double-clicking keeps it.
-    preview: bool,
-    /// Background tabs only; also `None` for tabs restored at startup and not shown yet,
-    /// unless quitting left unsaved edits in them (`App::restore_drafts`).
-    parked: Option<Parked>,
-}
-
-impl Tab {
-    fn new(path: PathBuf, preview: bool) -> Self {
-        Self {
-            path,
-            preview,
-            parked: None,
-        }
-    }
-}
-
-struct Parked {
-    open: Open,
-    response: Option<Shown>,
-    /// The response was over `MAX_PARKED_RESPONSE` and wasn't kept.
-    dropped: bool,
-    load: Option<LoadView>,
-}
-
-/// What a background tab's response may hold; ten tabs of 16 MiB bodies would be more
-/// RAM than the VDI has free.
-const MAX_PARKED_RESPONSE: usize = 1 << 20;
-
-impl Parked {
-    fn keep(&mut self, shown: Option<Shown>) {
-        let size = |s: &Shown| match &s.result {
-            Ok(view) => view.text.len(),
-            Err(e) => e.len(),
-        };
-        self.dropped = shown
-            .as_ref()
-            .is_some_and(|s| size(s) > MAX_PARKED_RESPONSE);
-        self.response = shown.filter(|_| !self.dropped);
-    }
-}
 
 pub struct App {
     ws: Workspace,
