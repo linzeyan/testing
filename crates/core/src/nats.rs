@@ -170,6 +170,7 @@ async fn connect(
         ms => Duration::from_millis(ms),
     };
     let every = req.settings.reconnect_every();
+    let dialed = std::sync::atomic::AtomicBool::new(false);
     let name = if n.name.is_empty() {
         "apitool"
     } else {
@@ -179,7 +180,12 @@ async fn connect(
         .name(name)
         .connection_timeout(wait)
         .request_timeout(Some(wait))
-        .reconnect_delay_callback(move |_| every)
+        .reconnect_delay_callback(move |_| {
+            match dialed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                true => every,
+                false => Duration::ZERO,
+            }
+        })
         .event_callback(move |event| {
             let events = events.clone();
             async move {
@@ -974,6 +980,18 @@ pub mod tests {
         // Dropping the sender is Disconnect.
         drop(tx);
         assert_eq!(next(&events), Event::Closed("disconnected".into()));
+    }
+
+    /// async-nats asks the reconnect delay before its first dial too: Connect waited the
+    /// whole reconnect interval (5 s by default) before trying, which timed out the
+    /// window's NATS tests on Windows' faster runner.
+    #[test]
+    fn connecting_does_not_wait_a_reconnect_interval_first() {
+        let mut req = request(server(), &[]);
+        req.settings.reconnect_interval_ms = 10_000;
+        let (_tx, events) = start(req);
+        let open = events.recv_timeout(Duration::from_secs(3));
+        assert!(matches!(open, Ok(Event::Open(_))), "{open:?}");
     }
 
     /// A request waits for its reply and shows it under what was asked, not the inbox.
