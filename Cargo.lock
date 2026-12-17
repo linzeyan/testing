@@ -562,8 +562,9 @@ dependencies = [
 name = "apitool-gpui"
 version = "0.163.7"
 dependencies = [
+ "apitool-core",
+ "futures",
  "gpui-kit",
- "lsp-types",
 ]
 
 [[package]]

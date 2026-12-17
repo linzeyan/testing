@@ -12633,25 +12633,13 @@ fn method_badge(ui: &mut egui::Ui, m: &str, cols: usize) -> egui::Response {
 }
 
 fn method_color(m: &str) -> Color32 {
-    match m {
-        "GET" => GREEN,
-        "POST" => ORANGE,
-        "PUT" => Color32::from_rgb(70, 140, 230),
-        "PATCH" => Color32::from_rgb(170, 110, 220),
-        "DELETE" => RED,
-        "QUERY" => Color32::from_rgb(20, 145, 150),
-        "GRAPHQL" => Color32::from_rgb(229, 53, 171),
-        _ => Color32::GRAY,
-    }
+    crate::workbench::palette::method_rgb(m)
+        .map_or(Color32::GRAY, |[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
 fn status_color(status: u16) -> Color32 {
-    match status {
-        200..=299 => GREEN,
-        300..=399 => Color32::from_rgb(70, 140, 230),
-        400..=499 => ORANGE,
-        _ => RED,
-    }
+    let [r, g, b] = crate::workbench::palette::status_rgb(status);
+    Color32::from_rgb(r, g, b)
 }
 
 #[cfg(test)]

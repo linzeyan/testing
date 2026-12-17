@@ -7,6 +7,7 @@ pub mod editor;
 pub mod log;
 pub mod mcp;
 pub mod open;
+pub mod palette;
 pub mod response;
 pub mod runner;
 pub mod switcher;
