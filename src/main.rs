@@ -144,7 +144,7 @@ fn main() -> eframe::Result {
                 log::info!("APITOOL_PAINT={mode}");
             }
             app.in_title_bar = cfg!(target_os = "macos");
-            app.auto_update();
+            app.wb.auto_update();
             app.restore_window(cc.storage);
             app.apply_appearance(&cc.egui_ctx);
             #[cfg(target_os = "macos")]

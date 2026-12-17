@@ -1,0 +1,1255 @@
+//! What the window does when asked: opening and closing tabs, saving, environments, importing and exporting, the capture's system proxy, folder pages, the runner.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use super::Workbench;
+use super::dialogs::{Dialog, Doomed, FolderEditor, NameKind, Next};
+use super::editor::Format;
+use super::mcp::reach;
+use super::open::{MAX_PARKED_RESPONSE, Open, Parked, Tab};
+use super::response::{Shown, external_type};
+use super::runner::{RunState, RunnerView, run_order, tree_requests};
+use super::tabs::{FolderTab, ReqTab};
+use super::tasks::{McpHost, Pending};
+use super::text::{human_size, leaf_name};
+use crate::i18n::{t, tf};
+use crate::model::{Example, Request};
+use crate::net;
+use crate::runner::{self, Outcome};
+use crate::script::Changes;
+use crate::store::{self, HistoryEntry, Node, State, Synced};
+use crate::stream::Event;
+
+impl<I, U> Workbench<I, U> {
+    /// Offers Downloads/<request name>.<extension from the content type>.
+    pub fn ask_save_body(&mut self) {
+        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
+            return;
+        };
+        let content_type = (view.head.headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map_or("", |(_, v)| v.as_str());
+        let ext = match content_type {
+            c if c.contains("json") => "json",
+            c if c.contains("xml") => "xml",
+            c if c.contains("html") => "html",
+            c if c.contains("pdf") => "pdf",
+            c if c.starts_with("text/") => "txt",
+            // image/png, image/svg+xml…
+            c if c.starts_with("image/") => c[6..].split([';', '+']).next().unwrap_or("bin"),
+            _ => "bin",
+        };
+        let name = self.open.as_ref().map(Open::name).unwrap_or_default();
+        let file = format!("{}.{ext}", crate::store::safe_name(&name));
+        self.dialog = Some(Dialog::SaveBody {
+            path: self.downloads().join(file).display().to_string(),
+            error: String::new(),
+            download: false,
+        });
+    }
+
+    /// Before Send, so no content type yet: the URL's file name if it has one
+    /// (`/files/report.pdf`), else the request's name.
+    pub fn ask_save_as(&mut self) {
+        let Some(open) = &self.open else { return };
+        let kind = NameKind::SaveAs {
+            old: open.path.clone(),
+            folder: (open.path.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| self.ws.collections()),
+        };
+        self.dialog = Some(Dialog::name(kind, format!("{} copy", open.name())));
+    }
+
+    pub fn ask_download(&mut self) {
+        let Some(open) = &self.open else { return };
+        let url = open.draft.url.split(['?', '#']).next().unwrap_or("");
+        let last = url.rsplit('/').next().unwrap_or("");
+        let file = match last.contains('.') && !last.contains("{{") {
+            true => crate::store::safe_name(last),
+            false => crate::store::safe_name(&open.name()),
+        };
+        self.dialog = Some(Dialog::SaveBody {
+            path: self.downloads().join(file).display().to_string(),
+            error: String::new(),
+            download: true,
+        });
+    }
+
+    pub fn downloads(&self) -> PathBuf {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        (home.map(|h| PathBuf::from(h).join("Downloads")))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| self.ws.root.clone())
+    }
+
+    /// HTML and PDF aren't drawn here: the browser (or the system's PDF viewer) shows them
+    /// from a temp file, so an HTML page's relative links and assets won't load.
+    pub fn open_external(&mut self) {
+        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
+            return;
+        };
+        let Some(ext) = external_type(&view.head) else {
+            return;
+        };
+        let dir = store::cache_dir();
+        let path = dir.join(format!("apitool-response.{ext}"));
+        let body = view.head.bytes.as_deref().unwrap_or(view.raw().as_bytes());
+        let opened = (std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, body)))
+            .map_err(|e| e.to_string())
+            .and_then(|()| crate::auth::open_browser(&path.display().to_string()));
+        if let Err(e) = opened {
+            self.fail(e);
+        }
+    }
+
+    pub fn save_state(&self) {
+        self.ws.save_state(&State {
+            active_env: self.active_env.clone(),
+            open: self.open.as_ref().map(|o| o.path.clone()),
+            tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
+            network: self.network.clone(),
+            code_lang: self.code_lang.clone(),
+            wrap_response: self.wrap_response,
+            stacked: !self.side_by_side,
+            hide_sidebar: self.hide_sidebar,
+            hide_response: self.hide_response,
+            env_colors: self.env_colors.clone(),
+            recent_filters: self.recent_filters.clone(),
+            raw_types: self.raw_types.clone(),
+            gql_replace: self.explorer.replace,
+            gql_blank: self.explorer.blank,
+            run_orders: self.run_orders.clone(),
+            run_options: self.run_options.clone(),
+            appearance: self.appearance.clone(),
+            log_level: self.log_level,
+            forget_responses: self.forget_responses,
+            updates: self.updates.clone(),
+            mcp_window: self.mcp_window,
+            mcp_bind_host: self.mcp_bind_host.clone(),
+            mcp_bind_port: self.mcp_bind_port,
+            mcp_addr: (self.mcp_host()).map_or(String::new(), |h| reach(h.addr).to_string()),
+            mcp_token: self.mcp_host().map(|h| h.token.clone()).unwrap_or_default(),
+            remote: self.remote.clone(),
+        });
+    }
+
+    pub fn mcp_host(&self) -> Option<&McpHost> {
+        self.mcp.as_ref().and_then(|m| m.as_ref().ok())
+    }
+
+    pub fn stop_mcp(&mut self) {
+        if let Some(Ok(host)) = self.mcp.take() {
+            host.stop.store(true, Ordering::Relaxed);
+            // Wakes the thread from accept() to see the flag.
+            let _ = std::net::TcpStream::connect(reach(host.addr));
+        }
+    }
+
+    /// Opens `path` in a tab; `request`, if given, becomes its unsaved edits.
+    pub fn open_for_mcp(&mut self, args: &serde_json::Value) -> Result<(), String> {
+        let name = args["path"].as_str().ok_or("missing `path`")?;
+        let path = self.ws.request_path(name)?;
+        if !self.ws.exists(&path) {
+            return Err(format!("no request at \"{name}\""));
+        }
+        self.activate(path.clone(), true);
+        let open = (self.open.as_mut())
+            .filter(|o| o.path == path)
+            .ok_or_else(|| self.status.clone())?;
+        if let Some(inline) = args.get("request").filter(|r| !r.is_null()) {
+            let mut req: Request =
+                serde_json::from_value(inline.clone()).map_err(|e| format!("request: {e}"))?;
+            req.method = req.method.trim().to_uppercase();
+            req.sync_params();
+            req.inherited = open.draft.inherited.clone();
+            // An agent edits the URL, headers or body; leaving out the name isn't renaming.
+            if req.name.is_empty() {
+                req.name = open.draft.name.clone();
+            }
+            open.draft = req;
+        }
+        Ok(())
+    }
+
+    /// The window as `get_window` reports it: what the user sees of the open request.
+    pub fn window_state(&self) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let open = self.open.as_ref();
+        let response = match &self.response {
+            Some(Shown {
+                result: Ok(view),
+                tests,
+                logs,
+                ..
+            }) => {
+                let head = &view.head;
+                let body = view.unfiltered.as_deref().unwrap_or(&view.text);
+                json!({
+                    "status": head.status,
+                    "reason": head.reason,
+                    "time_ms": head.elapsed.as_millis() as u64,
+                    "headers": head.headers,
+                    "body": crate::mcp::cut(body, crate::mcp::MAX_BODY),
+                    "tests": tests,
+                    "logs": logs,
+                })
+            }
+            Some(Shown { result: Err(e), .. }) => json!({ "error": e }),
+            None => Value::Null,
+        };
+        let stream = (self.stream.as_ref())
+            .filter(|s| open.is_some_and(|o| o.path == s.path))
+            .map(|s| {
+                let log = s.log.lock().unwrap();
+                let latest = log.events.iter().rev().take(50).rev();
+                let events: Vec<Value> = latest
+                    .map(|(at, e)| crate::mcp::event_json(*at, e))
+                    .collect();
+                json!({ "connected": s.live, "events": events })
+            });
+        json!({
+            "tabs": self.tabs.iter().map(|t| self.ws.display_name(&t.path)).collect::<Vec<_>>(),
+            "open": open.map(|o| self.ws.display_name(&o.path)),
+            "unsaved": open.is_some_and(|o| o.dirty()),
+            "request": open.map(|o| &o.draft),
+            "environment": self.active_env,
+            "sending": open.is_some_and(|o| self.pending.iter().any(|p| p.path == o.path)),
+            "response": response,
+            "stream": stream,
+        })
+    }
+
+    pub fn set_env(&mut self, name: Option<String>) {
+        self.active_env = name;
+        self.reload_vars();
+        self.save_state();
+    }
+
+    /// Re-reads globals and the active environment from disk. A broken file is shown in
+    /// the status bar instead of quietly leaving every variable undefined.
+    pub fn reload_vars(&mut self) {
+        let mut load = |env: Option<&str>| {
+            self.ws.env_vars(env).unwrap_or_else(|e| {
+                let e = tf("Variables not loaded: {}", &[&e]);
+                (self.status, self.failed) = (e.clone(), e);
+                HashMap::new()
+            })
+        };
+        let globals = load(None);
+        let vars = self
+            .active_env
+            .clone()
+            .map(|n| load(Some(&n)))
+            .unwrap_or_default();
+        (self.globals, self.vars) = (globals, vars);
+        // The environment's headers, auth, scripts and settings come with its variables.
+        self.refresh_inherited();
+        let env = self.active_env.as_deref();
+        let secret = |env| {
+            self.ws
+                .load_env(env)
+                .map_or_else(|_| Vec::new(), |(_, s)| s)
+        };
+        let rows = secret(None)
+            .into_iter()
+            .chain(env.map(|e| secret(Some(e))).into_iter().flatten());
+        self.secrets = rows.filter(|r| r.enabled).map(|r| r.key).collect();
+    }
+
+    pub fn reload(&mut self) {
+        // A folder deleted, here or on disk, takes its page along.
+        let shown = self.folder_editor().map(|ed| ed.dir.clone());
+        self.folders.retain(|ed| self.ws.exists(&ed.dir));
+        match shown.and_then(|dir| self.folders.iter().position(|ed| ed.dir == dir)) {
+            Some(i) => self.folder_at = i,
+            None => (self.folder_at, self.folder_shown) = (0, false),
+        }
+        self.set_tree(self.ws.tree());
+        self.statuses = self.ws.last_statuses();
+        self.envs = self.ws.env_names();
+    }
+
+    /// For the real app, not tests: clears what the last update left and checks for the
+    /// next on the schedule chosen in Settings.
+    pub fn auto_update(&mut self) {
+        crate::update::clean_up();
+        self.auto_update = true;
+    }
+
+    /// The workspace folder's files and the database into step (`Workspace::sync`): on
+    /// start, on leaving the window (about to commit) and coming back (maybe pulled), on
+    /// close. Not while a remote sync pulls: it writes the tree file by file, and a look
+    /// meanwhile pruned the files written after it read the folder, which the sync then
+    /// pushed as deletions. It brings the two into step itself when it is done.
+    pub fn sync(&mut self) {
+        if self.syncing {
+            return;
+        }
+        match self.ws.sync() {
+            Ok(Synced::Imported) => {
+                self.status = t("Read the changed workspace files").into();
+                // May replace the status: an open request with unsaved edits is flagged.
+                self.refresh_from_disk();
+            }
+            // Never over another dialog; the next look asks again.
+            Ok(Synced::Conflict) if self.dialog.is_none() => self.dialog = Some(Dialog::Sync),
+            Ok(_) => {}
+            Err(e) => self.fail(tf("Workspace files not in step: {}", &[&e])),
+        }
+    }
+
+    /// Picks up edits made outside the window (git pull, an MCP client, an editor) when the
+    /// user comes back to it. Unsaved work is never replaced, only flagged.
+    pub fn refresh_from_disk(&mut self) {
+        self.reload();
+        self.history = self.ws.load_history();
+        if self
+            .active_env
+            .as_ref()
+            .is_some_and(|e| !self.envs.contains(e))
+        {
+            self.active_env = None;
+        }
+        self.reload_vars();
+        self.refresh_open();
+    }
+
+    /// The open request against its file: reloaded if it has no unsaved edits, else flagged.
+    pub fn refresh_open(&mut self) {
+        self.refresh_open_file();
+        // After: a request read from disk has only what the folders give it.
+        self.refresh_inherited();
+    }
+
+    pub fn refresh_open_file(&mut self) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match self.ws.load_request(&open.path) {
+            // As saved, not as typed: an empty body picked in the editor reads back as none.
+            Ok(disk) if disk.same_as(&open.saved) => {}
+            Ok(disk) if !open.dirty() => {
+                open.saved = disk.clone();
+                open.draft = disk;
+                self.status = tf("Reloaded {}: changed on disk", &[&open.name()]);
+            }
+            Ok(_) => {
+                self.status = tf(
+                    "{} changed on disk; saving will overwrite that change",
+                    &[&open.name()],
+                )
+            }
+            Err(_) if !self.ws.exists(&open.path) => {
+                self.status = tf("{} was deleted on disk; Save recreates it", &[&open.name()])
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Folder and environment settings apply to the open request at once, unsaved edits
+    /// or not: they aren't part of its file.
+    pub fn refresh_inherited(&mut self) {
+        let env = self.active_env.clone();
+        for ed in &mut self.folders {
+            match self.ws.inherited(&ed.dir, env.as_deref()) {
+                // A folder above that read badly once (a git conflict) and is fixed now.
+                Ok(parent) => (ed.parent, ed.error) = (parent, String::new()),
+                Err(e) => ed.error = e,
+            }
+        }
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match self.ws.inherited(&open.path, env.as_deref()) {
+            Ok(inherited) => {
+                open.saved.inherited = inherited.clone();
+                open.draft.inherited = inherited;
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    pub fn tab_index(&self, path: &Path) -> Option<usize> {
+        self.tabs.iter().position(|t| t.path == path)
+    }
+
+    /// Shows `path` in its tab, opening one if needed. A clean preview tab is reused, so
+    /// clicking through the tree doesn't pile up tabs; `pin` makes the tab a normal one.
+    pub fn activate(&mut self, path: PathBuf, pin: bool) {
+        log::debug!("open {}", self.ws.key(&path));
+        // The tree is at the request now, not at the folder clicked before.
+        self.tree_folder = None;
+        (self.runner_shown, self.capture_shown, self.folder_shown) = (false, false, false);
+        let current = self.open.as_ref().map(|o| o.path.clone());
+        let kinds = |app: &Self| (app.open.as_ref()).map(|o| ReqTab::of(&o.draft.method));
+        let before = kinds(self);
+        if current.as_ref() != Some(&path) {
+            let from = current.as_ref().and_then(|p| self.tab_index(p));
+            let parked = self.open.take().map(|open| {
+                let mut p = Parked {
+                    open,
+                    response: None,
+                    dropped: false,
+                    load: self.load.take(),
+                };
+                p.keep(self.response.take());
+                p
+            });
+            let clean = !parked.as_ref().is_some_and(|p| p.open.dirty());
+            let reuse = from.filter(|&i| self.tabs[i].preview && clean);
+            let to = match (self.tab_index(&path), reuse) {
+                (Some(i), _) => i,
+                (None, Some(i)) => {
+                    self.tabs[i] = Tab::new(path.clone(), true);
+                    i
+                }
+                (None, None) => {
+                    let at = from.map_or(self.tabs.len(), |i| i + 1);
+                    self.tabs.insert(at, Tab::new(path.clone(), true));
+                    at
+                }
+            };
+            // The tab left behind keeps its draft, response and load test (unless reused).
+            if let (Some(f), Some(p)) = (from, parked)
+                && self.tabs[f].path == p.open.path
+            {
+                self.tabs[f].parked = Some(p);
+            }
+            match self.tabs[to].parked.take() {
+                Some(p) => {
+                    (self.open, self.response, self.load) = (Some(p.open), p.response, p.load);
+                    if p.dropped {
+                        self.status = tf(
+                            "The response was over {} and wasn't kept while the tab was in the background: send again to see it",
+                            &[&human_size(MAX_PARKED_RESPONSE)],
+                        );
+                    }
+                    self.refresh_open();
+                    self.save_state();
+                }
+                None => {
+                    self.force_open(path.clone());
+                    if self.open.is_none() {
+                        // Unreadable file: the status bar says why; go back to where we were.
+                        self.tabs.remove(to);
+                        if let Some(back) = current.filter(|p| self.tab_index(p).is_some()) {
+                            self.activate(back, false);
+                        }
+                        return;
+                    }
+                }
+            }
+            // Another kind lands on its main tab (a gRPC call on Message, MQTT on Topics):
+            // the tab read last, Headers say, was the other kind's. HTTP to HTTP keeps it.
+            if let Some(now) = kinds(self).filter(|now| before != Some(*now)) {
+                self.req_tab = now[0];
+            }
+        }
+        if pin && let Some(i) = self.tab_index(&path) {
+            self.tabs[i].preview = false;
+        }
+    }
+
+    /// The newest closed tab that still exists and isn't open again, back where it was.
+    pub fn reopen_tab(&mut self) {
+        while let Some((path, at)) = self.closed.pop() {
+            if self.tab_index(&path).is_some() || !self.ws.exists(&path) {
+                continue;
+            }
+            self.tabs
+                .insert(at.min(self.tabs.len()), Tab::new(path.clone(), false));
+            self.activate(path, true);
+            return;
+        }
+    }
+
+    /// Asks first if the tab has unsaved edits, with it brought to the front.
+    pub fn close_tab(&mut self, path: &Path) {
+        let Some(i) = self.tab_index(path) else {
+            return;
+        };
+        if self.tab_dirty(i) {
+            self.activate(path.to_owned(), false);
+            self.dialog = Some(Dialog::Unsaved(Next::Close(path.to_owned())));
+        } else {
+            self.drop_tab(i);
+        }
+    }
+
+    pub fn tab_dirty(&self, i: usize) -> bool {
+        let path = &self.tabs[i].path;
+        match &self.tabs[i].parked {
+            Some(p) => p.open.dirty(),
+            None => (self.open.as_ref()).is_some_and(|o| &o.path == path && o.dirty()),
+        }
+    }
+
+    /// Closes the given tabs except those with unsaved edits: one question per tab would
+    /// turn "Close All" into a chore, so they stay open and the status bar says so.
+    pub fn close_tabs(&mut self, paths: Vec<PathBuf>) {
+        let mut kept = 0;
+        for path in paths {
+            match self.tab_index(&path) {
+                Some(i) if self.tab_dirty(i) => kept += 1,
+                Some(i) => self.drop_tab(i),
+                None => {}
+            }
+        }
+        if kept > 0 {
+            self.status = match kept {
+                1 => t("1 tab with unsaved edits left open").to_owned(),
+                n => tf("{} tabs with unsaved edits left open", &[&n]),
+            };
+        }
+    }
+
+    /// Without asking. The tab to its right (else left) takes over if it was active.
+    pub fn drop_tab(&mut self, i: usize) {
+        let tab = self.tabs.remove(i);
+        self.closed.push((tab.path.clone(), i));
+        if self.closed.len() > 20 {
+            self.closed.remove(0);
+        }
+        if self.stream.as_ref().is_some_and(|s| s.path == tab.path) {
+            self.stream = None;
+        }
+        if self.open.as_ref().is_some_and(|o| o.path == tab.path) {
+            (self.open, self.response, self.load) = (None, None, None);
+            let next = self
+                .tabs
+                .get(i)
+                .or(i.checked_sub(1).and_then(|j| self.tabs.get(j)));
+            if let Some(next) = next.map(|t| t.path.clone()) {
+                self.activate(next, false);
+                return;
+            }
+        }
+        self.save_state();
+    }
+
+    /// The drafts of requests with unsaved edits, in tab order: switching tabs alone
+    /// changes nothing to write.
+    pub fn drafts(&self) -> Vec<(PathBuf, Request)> {
+        let mut drafts = Vec::new();
+        for tab in &self.tabs {
+            let open = match &tab.parked {
+                Some(p) => Some(&p.open),
+                None => self.open.as_ref().filter(|o| o.path == tab.path),
+            };
+            if let Some(o) = open.filter(|o| o.dirty()) {
+                drafts.push((o.path.clone(), o.draft.clone()));
+            }
+        }
+        drafts
+    }
+
+    /// Writes the unsaved edits for the next start, if they changed since last written.
+    /// Quitting doesn't ask to save: they come back as they were, like an editor's hot exit.
+    pub fn keep_drafts(&mut self) {
+        let drafts = self.drafts();
+        if drafts == self.kept_drafts {
+            return;
+        }
+        match self.ws.save_drafts(&drafts) {
+            Ok(()) => self.kept_drafts = drafts,
+            Err(e) => self.fail(tf("Unsaved edits not kept for the next start: {}", &[&e])),
+        }
+    }
+
+    /// Puts the unsaved edits the last run left back in their tabs. A request deleted or
+    /// renamed meanwhile has no tab to go back to, and its edits are dropped.
+    pub fn restore_drafts(&mut self) {
+        for (path, mut draft) in self.ws.load_drafts() {
+            let Some(i) = self.tab_index(&path) else {
+                continue;
+            };
+            let saved = match self.ws.load_request(&path) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    self.fail(e);
+                    continue;
+                }
+            };
+            // As `force_open_with`: examples belong to the file, folder settings to the folder.
+            draft.examples = saved.examples.clone();
+            draft.inherited = saved.inherited.clone();
+            self.kept_drafts.push((path.clone(), draft.clone()));
+            let open = Open {
+                path,
+                saved,
+                draft,
+                undo: Vec::new(),
+            };
+            self.tabs[i].parked = Some(Parked {
+                open,
+                response: None,
+                dropped: false,
+                load: None,
+            });
+        }
+    }
+
+    /// The runner pane can't be left mid-run; says so in the status bar.
+    /// Puts a request from history in its tab, asking first if that has unsaved edits.
+    pub fn restore(&mut self, path: PathBuf, draft: Box<Request>) {
+        self.activate(path.clone(), true);
+        if self.open.as_ref().is_some_and(Open::dirty) {
+            self.dialog = Some(Dialog::Unsaved(Next::Open(path, draft)));
+        } else {
+            self.force_open_with(path, draft);
+        }
+    }
+
+    pub fn force_open_with(&mut self, path: PathBuf, mut draft: Box<Request>) {
+        self.force_open(path.clone());
+        if let Some(open) = &mut self.open
+            && open.path == path
+        {
+            // Examples belong to the file, not to one send; folder settings to the folder.
+            draft.examples = open.saved.examples.clone();
+            draft.inherited = open.saved.inherited.clone();
+            open.draft = *draft;
+        }
+    }
+
+    /// An error for the status bar. Where all of `self` is borrowed, the two fields are set
+    /// as here instead.
+    pub fn fail(&mut self, e: impl Into<String>) {
+        self.status = e.into();
+        self.failed = self.status.clone();
+    }
+
+    pub fn save_cookies(&mut self) {
+        let saved = self.cookies.to_json();
+        if let Err(e) = saved.and_then(|json| self.ws.save_cookies(&json)) {
+            self.fail(e);
+        }
+    }
+
+    pub fn save_tokens(&mut self) {
+        let grants = crate::auth::grants();
+        if grants == self.saved_grants {
+            return;
+        }
+        self.saved_grants = grants;
+        if let Err(e) = self.ws.save_tokens(&crate::auth::export()) {
+            self.fail(e);
+        }
+    }
+
+    pub fn record_history(&mut self, sent: Pending, outcome: &Outcome) {
+        let (status, elapsed) = match &outcome.response {
+            Ok(r) => (r.status, r.elapsed),
+            Err(_) => (0, sent.started.elapsed()),
+        };
+        // The key, not the name as shown: it has to lead back to the request.
+        let path = self.ws.key(&sent.path);
+        let entry = HistoryEntry::new(path, status, elapsed.as_millis() as u64, sent.request);
+        if let Err(e) = self.ws.append_history(&entry) {
+            self.fail(e);
+        }
+        self.history.push(entry);
+        if self.history.len() > store::MAX_HISTORY {
+            self.history.remove(0);
+        }
+    }
+
+    pub fn force_open(&mut self, path: PathBuf) {
+        match self.ws.load_request_in(&path, self.active_env.as_deref()) {
+            Ok(req) => {
+                self.open = Some(Open {
+                    path,
+                    saved: req.clone(),
+                    draft: req,
+                    undo: Vec::new(),
+                });
+                self.response = None;
+                self.load = None;
+                self.save_state();
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Written to disk at once on top of the last saved version, so unsaved edits in the
+    /// draft are neither saved along with it nor lost.
+    pub fn save_example(&mut self, example: Example) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let mut on_disk = open.saved.clone();
+        on_disk.examples.push(example.clone());
+        match self.ws.save_request(&open.path, &on_disk) {
+            Ok(()) => {
+                self.status = tf("Saved example \"{}\"", &[&example.name]);
+                open.saved = on_disk;
+                open.draft.examples.push(example);
+                self.req_tab = ReqTab::Examples;
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Returns false if the save failed, so callers never drop unsaved work.
+    pub fn save(&mut self) -> bool {
+        let Some(open) = &mut self.open else {
+            return true;
+        };
+        match self.ws.save_request(&open.path, &open.draft) {
+            Ok(()) => {
+                open.saved = open.draft.clone();
+                self.status = tf("Saved {}", &[&open.name()]);
+                self.set_tree(self.ws.tree()); // method badge may have changed
+                true
+            }
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        let Some(s) = &mut self.stream else { return };
+        match s.outgoing.take() {
+            // gRPC half-closes and the server may still answer; pressing again cancels.
+            Some(_) if s.grpc.is_some() => return,
+            Some(_) => {}
+            // SSE and server streams have no close handshake; dropping the connection is
+            // how clients stop.
+            None => {
+                s.abort.abort();
+                let mut log = s.log.lock().unwrap();
+                log.push(s.started.elapsed(), Event::Closed("disconnected".into()));
+            }
+        }
+        s.live = false;
+    }
+
+    pub fn cancel(&mut self) {
+        let path = self.open.as_ref().map(|o| &o.path);
+        if let Some(i) = self.pending.iter().position(|p| Some(&p.path) == path) {
+            self.pending.remove(i).abort.abort();
+            self.status = t("Request cancelled").into();
+        }
+    }
+
+    /// `pm.environment.set` lands in the gitignored secret file: like Postman's "current
+    /// value" it stays on this machine, and it survives restarts so chained tokens keep working.
+    pub fn apply_changes(&mut self, env: Changes, globals: Changes) {
+        let mut globals = globals;
+        let mut failed = false;
+        if !env.is_empty() {
+            match self.active_env.clone() {
+                Some(name) => {
+                    if let Err(e) = self.ws.apply_changes(Some(&name), &env) {
+                        self.fail(tf("Saving environment: {}", &[&e]));
+                        failed = true;
+                    }
+                }
+                None => {
+                    self.status =
+                        t("No environment selected: pm.environment.set was stored as a global")
+                            .into();
+                    globals.extend(env);
+                }
+            }
+        }
+        if let Err(e) = self.ws.apply_changes(None, &globals) {
+            self.fail(tf("Saving globals: {}", &[&e]));
+            failed = true;
+        }
+        if !failed {
+            self.reload_vars();
+        }
+    }
+
+    /// A selection stored from a right-click menu; `env` `None` is the globals. `secret`
+    /// is the side a new variable goes to.
+    pub fn set_var(
+        &mut self,
+        env: Option<&str>,
+        name: &str,
+        value: &str,
+        secret: bool,
+    ) -> Result<(), String> {
+        self.ws.set_var(env, name, value, secret)?;
+        self.reload_vars();
+        self.status = tf("Set {} in {}", &[&name, &env.unwrap_or(t("Globals"))]);
+        Ok(())
+    }
+
+    /// Everything `{{name}}` can resolve to, with the same precedence as the runner.
+    pub fn all_vars(&self) -> HashMap<String, String> {
+        let none = HashMap::new();
+        let folders = self
+            .open
+            .as_ref()
+            .map_or(&none, |o| &o.draft.inherited.vars);
+        crate::runner::scoped(&self.globals, &self.vars, folders)
+    }
+
+    pub fn set_tree(&mut self, tree: Vec<Node>) {
+        fn walk(nodes: &[Node], out: &mut HashMap<PathBuf, String>) {
+            for node in nodes {
+                match node {
+                    Node::Folder { children, .. } => walk(children, out),
+                    Node::Request { name, path, .. } => {
+                        drop(out.insert(path.clone(), name.clone()))
+                    }
+                }
+            }
+        }
+        self.names.clear();
+        walk(&tree, &mut self.names);
+        self.tree = tree;
+    }
+
+    /// A request's or folder's name as the tree shows it.
+    pub fn name_of(&self, path: &Path) -> String {
+        (self.names.get(path).cloned()).unwrap_or_else(|| leaf_name(path))
+    }
+
+    /// From the saved files, so unsaved edits aren't documented.
+    /// Copies what's saved, like Postman: unsaved edits stay in the original's tab. A
+    /// duplicated request opens, ready to change.
+    pub fn duplicate(&mut self, path: &Path) {
+        match self.ws.duplicate(path) {
+            Ok(new) => {
+                self.reload();
+                self.status = tf("Duplicated as \"{}\"", &[&self.ws.display_name(&new)]);
+                if crate::store::is_request(&new) {
+                    self.activate(new, true);
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Closes the dialog when everything came over; else it stays to say what didn't.
+    pub fn submit_import(&mut self, input: &str) {
+        let result = self.import_text(input);
+        let Some(Dialog::Paste { text, note }) = &mut self.dialog else {
+            return;
+        };
+        match result {
+            Ok(warnings) if warnings.is_empty() => self.dialog = None,
+            Ok(warnings) => {
+                const SHOWN: usize = 12;
+                let mut lines: Vec<String> = warnings
+                    .iter()
+                    .take(SHOWN)
+                    .map(|w| format!("• {w}"))
+                    .collect();
+                if warnings.len() > SHOWN {
+                    lines.push(tf("… and {} more", &[&(warnings.len() - SHOWN)]));
+                }
+                text.clear();
+                *note = tf(
+                    "{}. Not carried over as it was:\n{}",
+                    &[&self.status, &lines.join("\n")],
+                );
+            }
+            Err(e) => *note = e,
+        }
+    }
+
+    /// `input` is the JSON, or the path to its file or folder (quoted, as Explorer's "Copy
+    /// as path" gives it). What didn't come over as it was comes back to show the user.
+    pub fn import_text(&mut self, input: &str) -> Result<Vec<String>, String> {
+        let input = input.trim();
+        // One line that isn't JSON is a path; YAML is never a single line worth importing.
+        let i = match input.starts_with('{') || input.contains('\n') {
+            true => crate::import::into_workspace(&self.ws, input)?,
+            false => {
+                let path = Path::new(input.trim_matches('"'));
+                crate::import::path_into_workspace(&self.ws, path)?
+            }
+        };
+        self.status = match (i.folders.as_slice(), i.environments.as_slice()) {
+            ([], []) => tf("Imported {} globals", &[&i.globals]),
+            ([], [env]) => tf("Imported environment \"{}\"", &[env]),
+            ([], envs) => tf("Imported {} environments", &[&envs.len()]),
+            (folders, envs) => {
+                let into = folders.join("\", \"");
+                let mut status = tf("Imported {} requests into \"{}\"", &[&i.requests, &into]);
+                match envs.len() {
+                    0 => {}
+                    1 => status += t(" and 1 environment"),
+                    n => status += &tf(" and {} environments", &[&n]),
+                }
+                status
+            }
+        };
+        if i.globals > 0 && !(i.folders.is_empty() && i.environments.is_empty()) {
+            self.status += &tf(" and {} globals", &[&i.globals]);
+        }
+        self.reload();
+        Ok(i.warnings)
+    }
+
+    pub fn export(&mut self, dir: &Path, format: Format, to: &Path) {
+        let shown = to.display();
+        let vars = (&self.globals, &self.vars, self.active_env.as_deref());
+        let written = format
+            .text(&self.ws, dir, to, vars)
+            .and_then(|(text, left)| {
+                std::fs::write(to, text).map_err(|e| format!("{shown}: {e}"))?;
+                Ok(left)
+            });
+        self.status = match written {
+            Ok(left) => tf("Saved {}{}", &[&shown, &left]),
+            Err(e) => e,
+        };
+    }
+
+    /// Where the capture proxy listens, if it still does.
+    pub fn capturing(&mut self) -> Option<std::net::SocketAddr> {
+        let view = self.capture.as_mut()?;
+        if view.server.as_ref().is_some_and(|s| s.abort.is_finished()) {
+            view.server = None;
+            self.restore_system_proxy();
+        }
+        self.capture.as_ref()?.server.as_ref().map(|s| s.addr)
+    }
+
+    /// The system's proxy at the capture, what it was kept in the workspace first: killed
+    /// meanwhile, apitool puts it back at its next start.
+    pub fn point_system_proxy(&mut self, addr: std::net::SocketAddr) -> Result<(), String> {
+        // The capture's clients, which it may still be building, read the system's proxy
+        // before it points here: after, they would forward into the capture itself.
+        let (cell, net) = (self.client.clone(), self.network.clone());
+        let built = self.rt.block_on(async {
+            let build = || net::build_client_with_jar(net, self.cookies.clone());
+            cell.get_or_init(build)
+                .await
+                .as_ref()
+                .map(|_| ())
+                .map_err(Clone::clone)
+        });
+        built?;
+        let saved = crate::sysproxy::current()?;
+        let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+        log::info!("system proxy: was {json}, now {addr}");
+        self.ws.save_system_proxy(&json)?;
+        crate::sysproxy::point(&saved, addr).inspect_err(|_| {
+            let _ = self.ws.save_system_proxy("");
+        })?;
+        self.follow_system_proxy();
+        Ok(())
+    }
+
+    /// apitool's own requests go where the system's proxy now points, as other apps' do:
+    /// through the capture while it's the system's proxy. The capture keeps forwarding
+    /// with the clients it started with, so it doesn't go into itself.
+    pub fn follow_system_proxy(&mut self) {
+        if self.network.proxy == net::ProxyMode::System {
+            self.client = crate::workbench::SharedClient::default();
+        }
+    }
+
+    /// The system's proxy as it was before the capture pointed it at itself, if it did.
+    pub fn restore_system_proxy(&mut self) {
+        if let Some(view) = &mut self.capture {
+            view.system = false;
+        }
+        let kept = self.ws.load_system_proxy();
+        let Ok(saved) = serde_json::from_str::<crate::sysproxy::Saved>(&kept) else {
+            return;
+        };
+        match crate::sysproxy::restore(&saved) {
+            Ok(()) => {
+                log::info!("system proxy: back to {kept}");
+                let _ = self.ws.save_system_proxy("");
+                self.follow_system_proxy();
+                self.status = t("The system proxy is back as it was").into();
+            }
+            // Kept in the workspace: the next start tries again.
+            Err(e) => self.fail(tf("The system proxy couldn't be put back: {}", &[&e])),
+        }
+    }
+
+    /// Decrypting's CA: made the first time, then kept in the workspace, its key sealed as
+    /// secrets are, so an app that trusts it once goes on doing so.
+    pub fn capture_ca(&self) -> Result<Arc<crate::capture::Ca>, String> {
+        let kept = serde_json::from_str::<(String, String)>(&self.ws.load_capture_ca());
+        match kept {
+            Ok((cert, sealed)) => {
+                crate::capture::Ca::load(&cert, &crate::vault::open(&sealed)?).map(Arc::new)
+            }
+            Err(_) => self.new_capture_ca(),
+        }
+    }
+
+    /// A new CA in place of the kept one: for a key that may have got out, as apps that
+    /// trusted the old one stop trusting what the capture shows them.
+    pub fn new_capture_ca(&self) -> Result<Arc<crate::capture::Ca>, String> {
+        let (cert, key) = crate::capture::Ca::generate()?;
+        let sealed = crate::vault::seal(&key)?;
+        let json = serde_json::to_string(&(&cert, sealed)).map_err(|e| e.to_string())?;
+        self.ws.save_capture_ca(&json)?;
+        crate::capture::Ca::load(&cert, &key).map(Arc::new)
+    }
+
+    /// Every flow kept, as HAR.
+    pub fn export_capture(&mut self, to: &Path) {
+        let Some(view) = &self.capture else {
+            return;
+        };
+        let har = view
+            .flows
+            .with(|list| crate::capture::har(&list.iter().collect::<Vec<_>>()));
+        let text = serde_json::to_string_pretty(&har).unwrap_or_default();
+        match std::fs::write(to, text) {
+            Ok(()) => self.status = tf("Saved {}", &[&to.display()]),
+            Err(e) => self.fail(format!("{}: {e}", to.display())),
+        }
+    }
+
+    /// Does what a `Dialog::Confirm` asked about, now that it's confirmed.
+    pub fn confirmed(&mut self, doomed: Doomed) {
+        match doomed {
+            Doomed::History => match self.ws.clear_history() {
+                Ok(()) => self.history.clear(),
+                Err(e) => self.fail(e),
+            },
+            Doomed::Env(name) => match self.ws.delete_env(&name) {
+                Ok(()) => {
+                    self.env_editor = None;
+                    if self.active_env.as_ref() == Some(&name) {
+                        self.set_env(None);
+                    }
+                    self.reload();
+                }
+                Err(e) => match &mut self.env_editor {
+                    Some(ed) => ed.error = e,
+                    None => self.fail(e),
+                },
+            },
+            Doomed::Cookies => {
+                self.cookies.clear();
+                self.save_cookies();
+            }
+            Doomed::Ca => match self.new_capture_ca() {
+                Ok(ca) => {
+                    if let Some(view) = &mut self.capture {
+                        *view.controls.decrypt.lock().unwrap() = Some(ca);
+                        // The exported file holds the old one: the guide asks for a new
+                        // export before naming a file again.
+                        view.ca_file = None;
+                        view.renewed = true;
+                    }
+                    self.status = t("Made a new CA").into();
+                }
+                Err(e) => self.fail(e),
+            },
+        }
+    }
+
+    /// Returns false (and shows why in the editor) if writing failed.
+    pub fn save_env_editor(&mut self) -> bool {
+        let Some(ed) = &mut self.env_editor else {
+            return false;
+        };
+        let env = ed.env.as_deref();
+        let saved = (self.ws.save_env(env, &ed.shared, &ed.secret))
+            .and_then(|()| self.ws.save_scope(env, &ed.scope));
+        match saved {
+            Ok(()) => {
+                let name = ed.env.clone().unwrap_or_else(|| t("Globals").into());
+                self.status = tf("Saved {}", &[&name]);
+                self.env_editor = None;
+                self.reload_vars();
+                true
+            }
+            Err(e) => {
+                ed.error = e;
+                false
+            }
+        }
+    }
+
+    /// The folder page in front, or last in front.
+    pub fn folder_editor(&self) -> Option<&FolderEditor> {
+        self.folders.get(self.folder_at)
+    }
+
+    /// Shows the folder's page: its tab if one is open, else a new tab after the one in
+    /// front, as Open in new tab puts a request's.
+    pub fn open_folder_editor(&mut self, dir: PathBuf) {
+        (self.runner_shown, self.capture_shown) = (false, false);
+        if let Some(i) = self.folders.iter().position(|ed| ed.dir == dir) {
+            (self.folder_at, self.folder_shown) = (i, true);
+            return;
+        }
+        // A folder inherits from its parents exactly like a request in it would.
+        let loaded = self.ws.load_folder(&dir);
+        let env = self.active_env.clone();
+        match loaded.and_then(|f| Ok((f, self.ws.inherited(&dir, env.as_deref())?))) {
+            Ok((folder, parent)) => {
+                let tab = self.folder_editor().map_or(FolderTab::Vars, |ed| ed.tab);
+                let at = match self.folders.is_empty() {
+                    true => 0,
+                    false => self.folder_at + 1,
+                };
+                self.folders.insert(
+                    at,
+                    FolderEditor {
+                        name: store::folder_name(&self.ws.collections(), &dir),
+                        dir,
+                        saved: folder.clone(),
+                        folder,
+                        parent,
+                        tab,
+                        error: String::new(),
+                        confirm_discard: false,
+                    },
+                );
+                (self.folder_at, self.folder_shown) = (at, true);
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    pub fn save_folder_editor(&mut self) {
+        let Some(ed) = self.folders.get_mut(self.folder_at) else {
+            return;
+        };
+        // The page edits what requests share; the order and sort are the tree's, changed
+        // there (a drag, Sort requests, a rename) while the page stayed open: the copy the
+        // page loaded would put them back.
+        if let Ok(disk) = self.ws.load_folder(&ed.dir) {
+            for f in [&mut ed.folder, &mut ed.saved] {
+                (f.order, f.sort, f.descending) = (disk.order.clone(), disk.sort, disk.descending);
+            }
+        }
+        match self.ws.save_folder(&ed.dir, &ed.folder) {
+            Ok(()) => {
+                self.status = tf("Saved {}", &[&ed.name]);
+                (ed.saved, ed.error) = (ed.folder.clone(), String::new());
+                // Asked about the edits just saved: later ones are asked about again.
+                ed.confirm_discard = false;
+                self.refresh_inherited();
+            }
+            Err(e) => ed.error = e,
+        }
+    }
+
+    /// Closing a folder page throws its edits away: the first click shows it and asks, by
+    /// turning its Discard red. The page beside it comes forward, as with request tabs.
+    pub fn close_folder_page(&mut self, i: usize) {
+        let Some(ed) = self.folders.get_mut(i) else {
+            return;
+        };
+        if ed.folder != ed.saved && !ed.confirm_discard {
+            ed.confirm_discard = true;
+            (self.folder_at, self.folder_shown) = (i, true);
+            self.status = tf(
+                "{} has unsaved changes: close again to discard them",
+                &[&ed.name],
+            );
+            return;
+        }
+        self.folders.remove(i);
+        if self.folders.is_empty() {
+            (self.folder_at, self.folder_shown) = (0, false);
+        } else if i < self.folder_at || self.folder_at == self.folders.len() {
+            self.folder_at -= 1;
+        }
+    }
+
+    pub fn open_runner(&mut self, scope: PathBuf) {
+        if self
+            .runner
+            .as_ref()
+            .and_then(|r| r.run.as_ref())
+            .is_some_and(RunState::running)
+        {
+            self.status = t("The collection runner is already running.").into();
+            (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
+            return;
+        }
+        let title = if scope == self.ws.collections() {
+            t("All collections").to_owned()
+        } else {
+            self.ws.display_name(&scope)
+        };
+        // Keep the previous settings when re-opening, which is how people iterate on a run.
+        let prev = self.runner.take();
+        let kept: Vec<(PathBuf, bool)> = (self.run_orders.get(&self.ws.key(&scope)))
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, on)| Some((self.ws.request_path(key).ok()?, *on)))
+            .collect();
+        let order = run_order(&tree_requests(&self.tree, &scope), &kept);
+        let options = self.run_options.get(&self.ws.key(&scope)).cloned();
+        self.runner = Some(RunnerView {
+            scope,
+            title,
+            iterations: prev.as_ref().map_or(1, |p| p.iterations),
+            data_path: prev
+                .as_ref()
+                .map(|p| p.data_path.clone())
+                .unwrap_or_default(),
+            delay_ms: prev.as_ref().map_or(0, |p| p.delay_ms),
+            order,
+            bail: prev.as_ref().is_some_and(|p| p.bail),
+            options: options.unwrap_or_default(),
+            only_failures: false,
+            error: String::new(),
+            run: None,
+        });
+        (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
+    }
+
+    /// Stops a run still going: closed, nothing would show its results.
+    pub fn close_runner(&mut self) {
+        if let Some(run) = (self.runner.as_ref())
+            .and_then(|r| r.run.as_ref())
+            .filter(|r| r.running())
+        {
+            run.abort.abort();
+        }
+        self.runner = None;
+    }
+
+    /// The runner's results as JUnit XML: the ones it kept, which are every failure and
+    /// the latest passes.
+    pub fn export_run(&mut self, path: &Path) {
+        let Some(run) = self.runner.as_ref().and_then(|r| r.run.as_ref()) else {
+            return;
+        };
+        let suites: String = run.items.iter().map(runner::junit_suite).collect();
+        let (kept, shown) = (run.items.len(), path.display());
+        self.status = match std::fs::write(path, runner::junit(&suites)) {
+            Ok(()) if kept < run.done => tf(
+                "Exported {} of {} results (the failures and the latest passes) to {}",
+                &[&kept, &run.done, &shown],
+            ),
+            Ok(()) => tf("Exported {} results to {}", &[&kept, &shown]),
+            Err(e) => format!("{shown}: {e}"),
+        };
+    }
+
+    /// Asks for its name, in the folder last clicked in the tree, else beside the open
+    /// request: where the user is working. The dialog can still pick another.
+    pub fn new_request(&mut self) {
+        let beside = self.open.as_ref().and_then(|o| o.path.parent());
+        let dir = (self.tree_folder.clone())
+            .or_else(|| beside.map(Path::to_path_buf))
+            .unwrap_or_else(|| self.ws.collections());
+        self.dialog = Some(Dialog::name(NameKind::NewRequest(dir), ""));
+    }
+
+    /// Whether the code panel is laid out this frame: asked for, and a request is what
+    /// the main area shows (`main_area`'s own order of what it shows).
+    pub fn code_beside(&self) -> bool {
+        let page = self.capture_shown
+            || self.runner.is_some() && self.runner_shown
+            || self.folder_shown && self.folder_editor().is_some();
+        self.code && !page && self.open.is_some()
+    }
+}
