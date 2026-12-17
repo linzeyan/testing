@@ -8,6 +8,7 @@ pub mod log;
 pub mod mcp;
 pub mod open;
 pub mod palette;
+pub mod picture;
 pub mod response;
 pub mod runner;
 pub mod switcher;

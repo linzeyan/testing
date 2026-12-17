@@ -41,6 +41,17 @@ impl ApiWindow {
             });
         }
         self.naming = naming;
+        let saving = match &self.wb.dialog {
+            Some(Dialog::SaveBody { path, .. }) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = saving.clone().filter(|_| !self.resp.saving) {
+            self.name.update(cx, |input, cx| {
+                input.set_value(path, window, cx);
+                input.focus(window, cx);
+            });
+        }
+        self.resp.saving = saving.is_some();
         let asking = matches!(self.wb.dialog, Some(Dialog::Unsaved(_)));
         if asking && !self.question.is_focused(window) {
             window.focus(&self.question, cx);
@@ -59,9 +70,12 @@ impl ApiWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let (InputEvent::Change, Some(Dialog::Name { name, .. })) = (event, &mut self.wb.dialog)
-        {
-            *name = input.read(cx).value().to_string();
+        match (event, &mut self.wb.dialog) {
+            (InputEvent::Change, Some(Dialog::Name { name: text, .. }))
+            | (InputEvent::Change, Some(Dialog::SaveBody { path: text, .. })) => {
+                *text = input.read(cx).value().to_string();
+            }
+            _ => {}
         }
     }
 
@@ -91,6 +105,7 @@ impl ApiWindow {
         match self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.wb.answer_unsaved(true),
             Some(Dialog::Name { .. }) => drop(self.wb.submit_name()),
+            Some(Dialog::SaveBody { .. }) => self.wb.save_body(&self.repaint.clone()),
             _ => {}
         }
         self.sync(window, cx);
@@ -204,12 +219,58 @@ impl ApiWindow {
         Some(card)
     }
 
+    fn save_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Some(Dialog::SaveBody {
+            error, download, ..
+        }) = &self.wb.dialog
+        else {
+            return None;
+        };
+        let card = Self::card(cx)
+            .child(div().font_semibold().child(match download {
+                true => t("Send and download"),
+                false => t("Save response body"),
+            }))
+            .when(*download, |card| {
+                card.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(
+                            "A successful response goes straight to this file, however big.",
+                        )),
+                )
+            })
+            .child(Input::new(&self.name))
+            .when(!error.is_empty(), |card| {
+                card.child(
+                    div()
+                        .id("save-error")
+                        .aria_label(error.clone())
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+            })
+            .child(Self::buttons(
+                Button::new("save-cancel")
+                    .label(t("Cancel"))
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                [Button::new("save-submit")
+                    .primary()
+                    .label(if *download { t("Send") } else { t("Save") })
+                    .on_click(cx.listener(|this, _, w, cx| this.confirm(w, cx)))],
+            ));
+        Some(card)
+    }
+
     /// The dialog the workbench asks for, over the window. Kinds without a GPUI screen yet
     /// show nothing.
     pub(crate) fn dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let card = match &self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.unsaved_card(cx),
             Some(Dialog::Name { .. }) => self.name_card(cx)?,
+            Some(Dialog::SaveBody { .. }) => self.save_card(cx)?,
             _ => return None,
         };
         Some(

@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use super::tabs::RespTab;
+use super::text::human_size;
 use crate::http;
+use crate::i18n::{t, tf};
+use crate::model::Example;
 use crate::script::TestResult;
 
 /// `I` is the toolkit's handle to a decoded picture.
@@ -54,6 +58,190 @@ impl Find {
             ..Default::default()
         };
     }
+
+    /// Finds the query in `text` again when it or an option changed since the last time,
+    /// from the first hit; true if it did.
+    pub fn search(&mut self, text: &str) -> bool {
+        let wanted = (self.query.clone(), self.case, self.word, self.regex);
+        if wanted == self.searched {
+            return false;
+        }
+        // Searched in place: lowercasing a copy of a 16 MiB body per keystroke was a
+        // 16 MiB allocation each time.
+        let built = pattern(&self.query, self.case, self.word, self.regex);
+        (self.hits, self.error) = match built {
+            _ if self.query.is_empty() => (Vec::new(), None),
+            Ok(re) => (hits(&re, text), None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        self.searched = wanted;
+        self.current = 0;
+        self.scroll = !self.hits.is_empty();
+        true
+    }
+
+    /// To the next hit, or the one before, round the ends.
+    pub fn step(&mut self, back: bool) {
+        let n = self.hits.len();
+        if n == 0 {
+            return;
+        }
+        self.current = match back {
+            true => (self.current + n - 1) % n,
+            false => (self.current + 1) % n,
+        };
+        self.scroll = true;
+    }
+
+    /// "2/3", "1/10000+" past `MAX_HITS`; None before anything is typed or for a bad pattern.
+    pub fn count(&self) -> Option<String> {
+        if self.error.is_some() || self.query.is_empty() {
+            return None;
+        }
+        let n = self.hits.len();
+        let more = if n == MAX_HITS { "+" } else { "" };
+        let at = if n == 0 { 0 } else { self.current + 1 };
+        Some(format!("{at}/{n}{more}"))
+    }
+}
+
+/// Enough to step through: one letter in a 16 MiB body would otherwise keep millions of
+/// 8-byte offsets. The code editors' find stops there too.
+pub const MAX_HITS: usize = 10_000;
+
+/// The find box's pattern as a regex: escaped unless it is one, whole words by ASCII
+/// boundaries (Unicode ones push the regex crate off its fast engine on non-ASCII text).
+pub fn pattern(
+    query: &str,
+    case: bool,
+    word: bool,
+    regex: bool,
+) -> Result<regex::Regex, regex::Error> {
+    let pattern = match regex {
+        true => query.to_owned(),
+        false => regex::escape(query),
+    };
+    let pattern = match word {
+        true => format!(r"(?-u:\b)(?:{pattern})(?-u:\b)"),
+        false => pattern,
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case)
+        .build()
+}
+
+/// Every non-empty match, up to `MAX_HITS`: empty ones (`a*`) would mark every position.
+pub fn hits(re: &regex::Regex, text: &str) -> Vec<std::ops::Range<usize>> {
+    (re.find_iter(text).filter(|m| !m.is_empty()))
+        .map(|m| m.range())
+        .take(MAX_HITS)
+        .collect()
+}
+
+impl<I> Shown<I> {
+    /// A tab from the previous run may not exist in this one: the body then, so the tab
+    /// strip and the body's tools agree with what is shown.
+    pub fn fit(&self, tab: RespTab) -> RespTab {
+        let view = self.result.as_ref().ok();
+        match tab {
+            RespTab::Console if self.logs.is_empty() => RespTab::Body,
+            RespTab::Headers if view.is_none() => RespTab::Body,
+            RespTab::Cookies if view.is_none_or(|v| v.cookies.is_empty()) => RespTab::Body,
+            RespTab::Timeline if view.is_none_or(|v| v.head.sent.method.is_empty()) => {
+                RespTab::Body
+            }
+            t => t,
+        }
+    }
+}
+
+impl<I> ResponseView<I> {
+    /// The response as an example of the request: the body as received, not as filtered.
+    pub fn example(&self) -> Example {
+        let h = &self.head;
+        let content_type = (h.headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Example {
+            name: format!("{} {}", h.status, h.reason).trim().to_owned(),
+            status: h.status,
+            content_type,
+            body: self.unfiltered.clone().unwrap_or_else(|| self.text.clone()),
+        }
+    }
+
+    /// What Copy says it copies on `tab`; None where there's nothing to copy as one text
+    /// (a picture, or Cookies, Tests and Console, which copy row by row).
+    pub fn copy_label(&self, tab: RespTab) -> Option<&'static str> {
+        match tab {
+            RespTab::Timeline => Some(t("Copy the timeline")),
+            RespTab::Headers => Some(t("Copy the headers")),
+            RespTab::Body if self.head.bytes.is_none() => Some(t("Copy body")),
+            _ => None,
+        }
+    }
+
+    /// The text Copy puts on the clipboard on `tab`, and what the status bar says then.
+    pub fn copied(&self, tab: RespTab) -> (String, &'static str) {
+        match tab {
+            RespTab::Timeline => (self.head.timeline(), t("Copied the timeline")),
+            RespTab::Headers => {
+                let lines = (self.head.headers.iter()).map(|(k, v)| format!("{k}: {v}\n"));
+                (lines.collect(), t("Copied the headers"))
+            }
+            _ => (self.text.clone(), t("Copied the body")),
+        }
+    }
+
+    /// The size as the bar shows it, what its hover says (headers and body as received,
+    /// before any re-indenting) and whether only the body's start was kept.
+    pub fn size_details(&self) -> (String, String, bool) {
+        let h = &self.head;
+        let headers: usize = (h.headers.iter()).map(|(k, v)| k.len() + v.len() + 4).sum();
+        let sizes = tf(
+            "Headers {}\nBody {}",
+            &[&human_size(headers), &human_size(self.raw_size)],
+        );
+        match h.truncated {
+            true => (
+                tf("{} (cut)", &[&human_size(self.raw_size)]),
+                tf(
+                    "{}\nOnly the first {} were kept, to save memory.",
+                    &[&sizes, &human_size(self.raw_size)],
+                ),
+                true,
+            ),
+            false => (human_size(self.raw_size), sizes, false),
+        }
+    }
+}
+
+/// Where the time went, for the hover on it: connecting, waiting, downloading. None for a
+/// response that wasn't timed that way (gRPC, a past one).
+pub fn time_details(h: &http::Response) -> Option<String> {
+    let waited = h.sent.waited?;
+    let hops = match h.sent.hops.len() {
+        0 => String::new(),
+        1 => t(", the redirect included").into(),
+        n => tf(", {} redirects included", &[&n]),
+    };
+    let connect: String = match h.sent.connect_phases() {
+        Some(phases) => (phases.iter())
+            .map(|(name, d)| format!("{name} {} ms\n", d.as_millis()))
+            .collect(),
+        None => t("Reused an open connection\n").into(),
+    };
+    let connected = waited.saturating_sub(h.sent.connect.unwrap_or_default());
+    Some(tf(
+        "{}Waiting (TTFB) {} ms{}\nDownload {} ms",
+        &[
+            &connect,
+            &connected.as_millis(),
+            &hops,
+            &h.elapsed.saturating_sub(waited).as_millis(),
+        ],
+    ))
 }
 
 impl<I> ResponseView<I> {

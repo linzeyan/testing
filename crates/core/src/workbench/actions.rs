@@ -10,7 +10,7 @@ use super::dialogs::{Dialog, Doomed, EnvEditor, FolderEditor, NameKind, Named, N
 use super::editor::Format;
 use super::mcp::reach;
 use super::open::{MAX_PARKED_RESPONSE, Open, Parked, Tab};
-use super::response::{Shown, external_type};
+use super::response::{Shown, external_type, media_type, shown_view};
 use super::runner::{RunState, RunnerView, run_order, tree_requests};
 use super::switcher::{Go, switch_targets};
 use super::tabs::{FolderTab, ReqTab};
@@ -877,6 +877,61 @@ impl<I, U> Workbench<I, U> {
                 self.response = None;
                 self.load = None;
                 self.save_state();
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Raw or Pretty, as just picked for the shown body, is how the next body of its
+    /// content type opens.
+    pub fn remember_pretty(&mut self) {
+        let Some(Ok(view)) = self.response.as_ref().map(|s| &s.result) else {
+            return;
+        };
+        let media = media_type(&view.head);
+        self.raw_types.retain(|t| *t != media);
+        if !view.pretty {
+            self.raw_types.push(media);
+        }
+    }
+
+    /// Shows a past response of the open request. Tests and console output aren't kept:
+    /// the response is what's looked back at.
+    pub fn pick_response(&mut self, id: i64) {
+        match self.ws.load_response(id) {
+            Ok(r) => {
+                self.response = Some(Shown {
+                    result: Ok(shown_view(r, &self.raw_types)),
+                    tests: Vec::new(),
+                    logs: Vec::new(),
+                    past: Some(id),
+                })
+            }
+            Err(e) => self.fail(tf("Reading that response: {}", &[&e])),
+        }
+    }
+
+    pub fn delete_response(&mut self, id: i64) {
+        match self.ws.delete_response(id) {
+            Ok(()) => {
+                // Still on screen, but no longer one History can bring back.
+                if let Some(shown) = self.response.as_mut().filter(|s| s.past == Some(id)) {
+                    shown.past = None;
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Not the sidebar's "Clear history", which drops the sent requests.
+    pub fn clear_responses(&mut self) {
+        let Some(path) = self.open.as_ref().map(|o| o.path.clone()) else {
+            return;
+        };
+        match self.ws.clear_responses(&path) {
+            Ok(()) => {
+                self.statuses.remove(&path);
+                self.status = t("Cleared this request's response history").into();
             }
             Err(e) => self.fail(e),
         }

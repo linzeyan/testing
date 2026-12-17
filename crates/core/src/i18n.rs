@@ -1224,10 +1224,6 @@ const ZH_TW: &[(&str, &str)] = &[
     ),
     ("Send request", "傳送請求"),
     (
-        "Send the request to see its response here.",
-        "傳送請求後，回應會顯示在這裡。",
-    ),
-    (
         "Send stored cookies and keep the ones the server sets",
         "送出已存的 Cookie，並保留伺服器設定的 Cookie",
     ),
@@ -2366,6 +2362,7 @@ mod tests {
             include_str!("net.rs"),
             include_str!("workbench/mcp.rs"),
             include_str!("workbench/response.rs"),
+            include_str!("workbench/picture.rs"),
             include_str!("workbench/editor.rs"),
             include_str!("workbench/log.rs"),
             include_str!("workbench/runner.rs"),

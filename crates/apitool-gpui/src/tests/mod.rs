@@ -8,6 +8,8 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 
 use crate::window::ApiWindow;
 
+mod response;
+
 /// A workspace of its own with one request, `users`, going to `url`.
 pub(crate) fn workspace(name: &str, url: &str) -> (Workspace, PathBuf) {
     let dir = std::env::temp_dir().join(format!("apitool-gpui-{name}-{}", std::process::id()));
@@ -24,12 +26,20 @@ pub(crate) fn open(
     ws: Workspace,
     cx: &mut TestAppContext,
 ) -> (WindowHandle<Root>, Entity<ApiWindow>) {
+    open_sized(ws, size(px(1200.), px(800.)), cx)
+}
+
+pub(crate) fn open_sized(
+    ws: Workspace,
+    window_size: gpui_kit::Size<gpui_kit::Pixels>,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Root>, Entity<ApiWindow>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::window::bind(cx);
     });
     let mut view = None;
-    let handle = cx.open_window(size(px(1200.), px(800.)), |window, cx| {
+    let handle = cx.open_window(window_size, |window, cx| {
         crate::theme::apply(window, cx);
         let v = cx.new(|cx| ApiWindow::new(ws, window, cx));
         view = Some(v.clone());

@@ -485,7 +485,6 @@ dependencies = [
  "egui_commonmark",
  "egui_kittest",
  "getrandom 0.3.4",
- "hayro",
  "http",
  "image",
  "log",
@@ -521,11 +520,13 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "h2",
+ "hayro",
  "hmac",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "jsonschema",
  "log",
  "md-5",
@@ -538,6 +539,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "reqwest-websocket",
+ "resvg 0.48.1",
  "ring",
  "roxmltree 0.21.1",
  "rquickjs",
@@ -565,6 +567,7 @@ dependencies = [
  "apitool-core",
  "futures",
  "gpui-kit",
+ "image",
 ]
 
 [[package]]

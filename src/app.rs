@@ -7,7 +7,6 @@ use eframe::egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT,
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 
 use crate::appearance::Appearance;
-use crate::codeedit::MAX_HITS;
 use crate::graphql::{self, Operation};
 use crate::http;
 use crate::i18n::{fill, n_, t, tf};
@@ -31,8 +30,8 @@ use crate::workbench::editor::{
 };
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
-    LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, media_type,
-    remember, shown_view, unhide, wrap_rows,
+    LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, remember,
+    time_details, unhide, wrap_rows,
 };
 use crate::workbench::runner::{RunState, run_order, tree_requests};
 use crate::workbench::switcher::{ACTIONS, Action, Go, filtered, fuzzy, outermost, switch_targets};
@@ -3177,11 +3176,6 @@ impl App {
                     if let Ok(view) = &shown.result
                         && pretty_before != Some(view.pretty)
                     {
-                        let media = media_type(&view.head);
-                        self.wb.raw_types.retain(|t| *t != media);
-                        if !view.pretty {
-                            self.wb.raw_types.push(media);
-                        }
                         raw_changed = true;
                     }
                 }
@@ -3191,42 +3185,17 @@ impl App {
             self.wb.hide_response = hide;
             self.wb.save_state();
         }
-        let path = self.wb.open.as_ref().map(|o| o.path.clone());
-        if past.clear
-            && let Some(path) = &path
-        {
-            match self.wb.ws.clear_responses(path) {
-                Ok(()) => {
-                    self.wb.statuses.remove(path);
-                    self.wb.status = t("Cleared this request's response history").into();
-                }
-                Err(e) => self.wb.fail(e),
-            }
+        if raw_changed {
+            self.wb.remember_pretty();
+        }
+        if past.clear {
+            self.wb.clear_responses();
         }
         if let Some(id) = past.delete {
-            match self.wb.ws.delete_response(id) {
-                Ok(()) => {
-                    // Still on screen, but no longer one History can bring back.
-                    if let Some(shown) = self.wb.response.as_mut().filter(|s| s.past == Some(id)) {
-                        shown.past = None;
-                    }
-                }
-                Err(e) => self.wb.fail(e),
-            }
+            self.wb.delete_response(id);
         }
         if let Some(id) = past.pick {
-            match self.wb.ws.load_response(id) {
-                // Tests and console output aren't kept: the response is what's looked back at.
-                Ok(r) => {
-                    self.wb.response = Some(Shown {
-                        result: Ok(shown_view(r, &self.wb.raw_types)),
-                        tests: Vec::new(),
-                        logs: Vec::new(),
-                        past: Some(id),
-                    })
-                }
-                Err(e) => self.wb.fail(tf("Reading that response: {}", &[&e])),
-            }
+            self.wb.pick_response(id);
         }
         if let Some(example) = example {
             self.wb.save_example(example);
@@ -10855,44 +10824,15 @@ fn status_line(ui: &mut egui::Ui, view: &ResponseView) {
     )
     .on_hover_text(t(status_meaning(h.status)));
     let ms = ui.weak(format!("{} ms", h.elapsed.as_millis()));
-    if let Some(waited) = h.sent.waited {
-        let hops = match h.sent.hops.len() {
-            0 => String::new(),
-            1 => t(", the redirect included").into(),
-            n => tf(", {} redirects included", &[&n]),
-        };
-        let connect: String = match h.sent.connect_phases() {
-            Some(phases) => (phases.iter())
-                .map(|(name, d)| format!("{name} {} ms\n", d.as_millis()))
-                .collect(),
-            None => t("Reused an open connection\n").into(),
-        };
-        let connected = waited.saturating_sub(h.sent.connect.unwrap_or_default());
-        ms.on_hover_text(tf(
-            "{}Waiting (TTFB) {} ms{}\nDownload {} ms",
-            &[
-                &connect,
-                &connected.as_millis(),
-                &hops,
-                &h.elapsed.saturating_sub(waited).as_millis(),
-            ],
-        ));
+    if let Some(details) = time_details(h) {
+        ms.on_hover_text(details);
     }
-    // As received, before any re-indenting for display.
-    let headers: usize = (h.headers.iter()).map(|(k, v)| k.len() + v.len() + 4).sum();
-    let sizes = tf(
-        "Headers {}\nBody {}",
-        &[&human_size(headers), &human_size(view.raw_size)],
-    );
-    if h.truncated {
-        ui.colored_label(ORANGE, tf("{} (cut)", &[&human_size(view.raw_size)]))
-            .on_hover_text(tf(
-                "{}\nOnly the first {} were kept, to save memory.",
-                &[&sizes, &human_size(view.raw_size)],
-            ));
-    } else {
-        ui.weak(human_size(view.raw_size)).on_hover_text(sizes);
+    let (size, details, cut) = view.size_details();
+    match cut {
+        true => ui.colored_label(ORANGE, size),
+        false => ui.weak(size),
     }
+    .on_hover_text(details);
     ui.weak(&h.version);
 }
 
@@ -10930,25 +10870,8 @@ fn response_ui(
     status: &mut String,
 ) -> Option<Example> {
     let mut example = None;
-    // A tab from the previous run may not exist in this one; fall back to the body before
-    // drawing, so the tab strip and the body's tools agree with what is shown.
-    *tab = match *tab {
-        RespTab::Console if shown.logs.is_empty() => RespTab::Body,
-        RespTab::Headers if shown.result.is_err() => RespTab::Body,
-        RespTab::Cookies
-            if (shown.result.as_ref()).is_ok_and(|v| v.cookies.is_empty())
-                || shown.result.is_err() =>
-        {
-            RespTab::Body
-        }
-        RespTab::Timeline
-            if (shown.result.as_ref()).is_ok_and(|v| v.head.sent.method.is_empty())
-                || shown.result.is_err() =>
-        {
-            RespTab::Body
-        }
-        t => t,
-    };
+    // Before drawing, so the tab strip and the body's tools agree with what is shown.
+    *tab = shown.fit(*tab);
     let passed = shown.tests.iter().filter(|t| t.passed).count();
     // Two rows, so a narrow pane wraps them instead of drawing one control over another.
     // The status comes first: it matters more than the actions, which wrap at the right.
@@ -10970,26 +10893,12 @@ fn response_ui(
                 // What the tab shows, said in the status bar: it copied the body from any
                 // tab, without a word. Cookies, Tests and Console copy row by row.
                 let binary = view.head.bytes.is_some();
-                let what = match *tab {
-                    RespTab::Timeline => Some(t("Copy the timeline")),
-                    RespTab::Headers => Some(t("Copy the headers")),
-                    RespTab::Body if !binary => Some(t("Copy body")),
-                    _ => None,
-                };
-                if let Some(what) = what
+                if let Some(what) = view.copy_label(*tab)
                     && icon_button(ui, icon::COPY, t("Copy"), None)
                         .on_hover_text(what)
                         .clicked()
                 {
-                    let (text, done) = match *tab {
-                        RespTab::Timeline => (view.head.timeline(), t("Copied the timeline")),
-                        RespTab::Headers => {
-                            let lines =
-                                view.head.headers.iter().map(|(k, v)| format!("{k}: {v}\n"));
-                            (lines.collect(), t("Copied the headers"))
-                        }
-                        _ => (view.text.clone(), t("Copied the body")),
-                    };
+                    let (text, done) = view.copied(*tab);
                     ui.ctx().copy_text(text);
                     *status = done.into();
                 }
@@ -11012,19 +10921,7 @@ fn response_ui(
                         .on_hover_text(t("Save as example: keep this response with the request"))
                         .clicked()
                 {
-                    let h = &view.head;
-                    let content_type = h
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default();
-                    example = Some(Example {
-                        name: format!("{} {}", h.status, h.reason).trim().to_owned(),
-                        status: h.status,
-                        content_type,
-                        body: view.unfiltered.clone().unwrap_or_else(|| view.text.clone()),
-                    });
+                    example = Some(view.example());
                 }
             }
             past_menu(ui, past, shown.past);
@@ -11590,29 +11487,11 @@ fn find_bar(ui: &mut egui::Ui, view: &mut ResponseView) {
         edit.request_focus(); // keep typing / pressing Enter for the next hit
     }
     find_options(ui, &mut find.case, &mut find.word, &mut find.regex);
-    let wanted = (find.query.clone(), find.case, find.word, find.regex);
-    if wanted != find.searched {
-        // Searched in place: lowercasing a copy of a 16 MiB body per keystroke was a
-        // 16 MiB allocation each time.
-        let built = crate::codeedit::pattern(&find.query, find.case, find.word, find.regex);
-        (find.hits, find.error) = match built {
-            _ if find.query.is_empty() => (Vec::new(), None),
-            Ok(re) => (crate::codeedit::hits(&re, text), None),
-            Err(e) => (Vec::new(), Some(e.to_string())),
-        };
-        find.searched = wanted;
-        find.current = 0;
-        find.scroll = !find.hits.is_empty();
-    }
-    let n = find.hits.len();
+    find.search(text);
     if let Some(e) = &find.error {
         ui.colored_label(RED, t("bad pattern")).on_hover_text(e);
-    } else if !find.query.is_empty() {
-        let more = if n == MAX_HITS { "+" } else { "" };
-        ui.weak(format!(
-            "{}/{n}{more}",
-            if n == 0 { 0 } else { find.current + 1 }
-        ));
+    } else if let Some(count) = find.count() {
+        ui.weak(count);
     }
     let prev = icon_button(ui, icon::ARROW_UP, t("Prev"), None)
         .on_hover_text(tf("Previous match ({})", &[&"Shift+Enter"]))
@@ -11623,15 +11502,11 @@ fn find_bar(ui: &mut egui::Ui, view: &mut ResponseView) {
     let close = icon_button(ui, icon::X, t("Close"), None)
         .on_hover_text(t("Close (Esc)"))
         .clicked();
-    if n > 0 {
-        let shift = ui.input(|i| i.modifiers.shift);
-        if next || (enter && !shift) {
-            find.current = (find.current + 1) % n;
-            find.scroll = true;
-        } else if prev || (enter && shift) {
-            find.current = (find.current + n - 1) % n;
-            find.scroll = true;
-        }
+    let shift = ui.input(|i| i.modifiers.shift);
+    if next || (enter && !shift) {
+        find.step(false);
+    } else if prev || (enter && shift) {
+        find.step(true);
     }
     if close || escape {
         find.close();
@@ -11723,98 +11598,39 @@ fn binary_body(ui: &mut egui::Ui, view: &mut ResponseView, save_file: &mut bool)
     }
 }
 
-/// One page of a PDF, drawn as `svg_pixels` draws an SVG (on white, its size in points),
-/// and the number of pages. A PDF is the server's: one hayro can't read must not take the
-/// app down with it, so its panics end here as an error.
-// ponytail: parsed again for each page turned, and drawn on the UI thread; a heavy page
-// stalls a frame. Keep the parsed Pdf or draw on a thread if that shows.
+fn color_image(p: crate::workbench::picture::Pixels) -> egui::ColorImage {
+    let size = [p.size[0] as usize, p.size[1] as usize];
+    match p.premultiplied {
+        true => egui::ColorImage::from_rgba_premultiplied(size, &p.rgba),
+        false => egui::ColorImage::from_rgba_unmultiplied(size, &p.rgba),
+    }
+}
+
 fn pdf_pixels(
     bytes: &[u8],
     page: usize,
     scale: f32,
     side: u32,
 ) -> Result<(egui::ColorImage, [u32; 2], usize), String> {
-    let draw = || {
-        let pdf = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes.to_vec())).map_err(
-            |e| match e {
-                hayro::hayro_syntax::LoadPdfError::Decryption(_) => t("it's encrypted").to_owned(),
-                hayro::hayro_syntax::LoadPdfError::Invalid => t("not a PDF it can read").to_owned(),
-            },
-        )?;
-        let pages = pdf.pages();
-        let shown = pages.get(page).ok_or(t("it has no pages"))?;
-        let (w, h) = shown.render_dimensions();
-        let side = (side as f32).min(4096.0);
-        let scale = scale.min(side / w.max(h));
-        let settings = hayro::RenderSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            ..Default::default()
-        };
-        let cache = hayro::RenderCache::new();
-        let pixmap = hayro::render(shown, &cache, &Default::default(), &settings);
-        let size = [pixmap.width() as usize, pixmap.height() as usize];
-        let pixels = egui::ColorImage::from_rgba_premultiplied(size, pixmap.data_as_u8_slice());
-        Ok((pixels, [w.round() as u32, h.round() as u32], pages.len()))
-    };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw))
-        .unwrap_or_else(|_| Err(t("not a PDF it can read").into()))
+    let (pixels, size, pages) = crate::workbench::picture::pdf_page(bytes, page, scale, side)?;
+    Ok((color_image(pixels), size, pages))
 }
 
 fn max_side(ctx: &egui::Context) -> u32 {
     ctx.input(|i| i.max_texture_side) as u32
 }
 
-/// An SVG drawn at `scale` pixels per unit, less if that would pass `side` pixels or 64 MiB
-/// (as `decode_image`), with its size in its own units.
-// ponytail: drawn on the UI thread, as pictures are decoded; a huge SVG stalls a frame.
 fn svg_pixels(svg: &str, scale: f32, side: u32) -> Result<(egui::ColorImage, [u32; 2]), String> {
-    use resvg::{tiny_skia, usvg};
-    let mut options = usvg::Options::default();
-    // Reading the system's fonts costs time and memory; only text needs them.
-    if svg.contains("<text") {
-        std::sync::Arc::make_mut(&mut options.fontdb).load_system_fonts();
-    }
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
-    let (w, h) = (tree.size().width(), tree.size().height());
-    let side = (side as f32).min(4096.0);
-    let scale = scale.min(side / w.max(h));
-    let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-    let mut pixmap = tiny_skia::Pixmap::new(pw, ph).ok_or(t("it has no size"))?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    let pixels =
-        egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
-    Ok((pixels, [w.round() as u32, h.round() as u32]))
+    let (pixels, size) = crate::workbench::picture::svg(svg, scale, side)?;
+    Ok((color_image(pixels), size))
 }
 
-/// PNG, JPEG, GIF (its first frame) and WebP. Bigger than the GPU takes, the picture is
-/// scaled down to fit.
 fn decode_image(
     ctx: &egui::Context,
     bytes: &[u8],
 ) -> Result<(egui::TextureHandle, [u32; 2]), String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    // A few bytes can claim a huge picture: 64 MiB decoded is 4096 × 4096.
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(64 << 20);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| e.to_string())?;
-    let size = [img.width(), img.height()];
-    let side = max_side(ctx);
-    let img = match size[0].max(size[1]) > side {
-        true => img.thumbnail(side, side),
-        false => img,
-    };
-    let rgba = img.into_rgba8();
-    let pixels = [rgba.width() as usize, rgba.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(pixels, rgba.as_raw());
+    let (pixels, size) = crate::workbench::picture::decode(bytes, max_side(ctx))?;
+    let color = color_image(pixels);
     Ok((
         ctx.load_texture("response-image", color, Default::default()),
         size,
@@ -12328,7 +12144,7 @@ mod ui_tests {
     use crate::workbench::log::{Log, LogFilter};
     use crate::workbench::mcp::reach;
     use crate::workbench::open::MAX_PARKED_RESPONSE;
-    use crate::workbench::response::{LARGE_BODY, into_view};
+    use crate::workbench::response::{LARGE_BODY, MAX_HITS, into_view, media_type, shown_view};
     use crate::workbench::tasks::{Msg, Outgoing};
 
     fn workspace(name: &str) -> Workspace {

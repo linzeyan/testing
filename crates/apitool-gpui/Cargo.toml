@@ -9,6 +9,8 @@ publish = false
 apitool-core = { path = "../core" }
 futures = "0.3"
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter"] }
+# Already in the tree via gpui: the frames of a previewed picture.
+image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
 apitool-core = { path = "../core", features = ["test-support"] }

@@ -13,8 +13,6 @@ eframe = { version = "=0.36.2", default-features = false, features = ["wgpu", "g
 # Already in the tree via eframe (PNG, for icons); JPEG added for the response preview.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # No raster-images (pictures inside an SVG) or svgz: those pull in more decoders.
-# Pure-Rust PDF rasterizer; embeds stand-ins for the 14 standard fonts (~240 KB).
-hayro = "0.7"
 resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 getrandom = "0.3"
 # Already in the tree via jsonschema: find in the response body (case, whole word, pattern).
