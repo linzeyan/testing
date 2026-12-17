@@ -20,6 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv::KvTable;
+use crate::stream::StreamUi;
 use crate::theme;
 
 pub type Bench = Workbench<(), ()>;
@@ -55,7 +56,7 @@ pub fn bind(cx: &mut App) {
 
 pub struct ApiWindow {
     pub wb: Bench,
-    repaint: Repaint,
+    pub(crate) repaint: Repaint,
     pub tree: Entity<TreeState>,
     pub(crate) methods: HashMap<SharedString, String>,
     /// Folders the user opened in the tree, by id; kept across rebuilds.
@@ -82,6 +83,7 @@ pub struct ApiWindow {
     pub(crate) folders: Vec<(String, PathBuf)>,
     /// The name dialog's fields hold the dialog's values.
     pub(crate) naming: bool,
+    pub streams: StreamUi,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,6 +149,7 @@ impl ApiWindow {
             cx.subscribe_in(&vars, window, Self::vars_event),
             cx.subscribe_in(&asserts, window, Self::asserts_event),
         ];
+        let streams = StreamUi::new(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -172,6 +175,7 @@ impl ApiWindow {
             folder,
             folders: Vec::new(),
             naming: false,
+            streams,
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -246,6 +250,7 @@ impl ApiWindow {
             self.shown_response = key;
         }
         self.sync_request(window, cx);
+        self.sync_stream(window, cx);
         self.sync_dialog(window, cx);
     }
 
@@ -402,9 +407,15 @@ impl ApiWindow {
 
 impl Render for ApiWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_rpcs();
+        let response = match self.streaming() {
+            true => self.stream_pane(cx),
+            false => self.response_pane(cx).into_any_element(),
+        };
         let main = match self.wb.open {
             Some(_) => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
@@ -420,7 +431,7 @@ impl Render for ApiWindow {
                         .child(
                             resizable_panel()
                                 .size_range(px(120.)..Pixels::MAX)
-                                .child(self.response_pane(cx)),
+                                .child(response),
                         ),
                 ),
             None => div()
@@ -437,7 +448,7 @@ impl Render for ApiWindow {
         div()
             .key_context("ApiWindow")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &SendRequest, w, cx| this.send(w, cx)))
+            .on_action(cx.listener(|this, _: &SendRequest, w, cx| this.send_shortcut(w, cx)))
             .on_action(cx.listener(|this, _: &SaveRequest, w, cx| this.save(w, cx)))
             .on_action(cx.listener(|this, _: &NewRequest, w, cx| {
                 this.wb.new_request();
