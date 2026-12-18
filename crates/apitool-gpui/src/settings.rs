@@ -9,6 +9,7 @@ use apitool_core::net::{ProxyMode, USER_AGENT};
 use apitool_core::sync::{EVERY, Provider, Resolution};
 use apitool_core::update::{CURRENT, Check, Edition, RESTART};
 use apitool_core::workbench::dialogs::Dialog;
+use apitool_core::workbench::forms;
 use apitool_core::workbench::mcp::{MCP_CLIENTS, cli_path, mcp_hint, mcp_setup};
 use apitool_core::workbench::tabs::{SettingsTab, Update};
 use apitool_core::workbench::text::system_proxy_note;
@@ -94,8 +95,8 @@ impl Field {
             Field::ClientCert => net.client_cert = text.into(),
             Field::CertPassword => net.client_cert_password = text.into(),
             Field::Timeout => {
-                if let Ok(secs) = text.trim().parse::<u64>() {
-                    net.timeout_secs = secs.clamp(1, 3600);
+                if let Ok(secs @ 1..=3600) = text.trim().parse::<u64>() {
+                    net.timeout_secs = secs;
                 }
             }
             // Unset follows the version; typing pins a value of its own.
@@ -145,6 +146,17 @@ impl Field {
         }
     }
 
+    /// What's wrong with `text` in a number field.
+    fn error(self, text: &str) -> Option<String> {
+        match (self, text.trim()) {
+            (Field::Timeout, text) => forms::number_error(text, 1, 3600),
+            (Field::McpPort, "") => None,
+            (Field::McpPort, text) if text == t("auto") => None,
+            (Field::McpPort, text) => forms::number_error(text, 0, 65535),
+            _ => None,
+        }
+    }
+
     fn masked(self) -> bool {
         matches!(
             self,
@@ -158,6 +170,7 @@ pub(crate) struct SettingsFields {
     inputs: Vec<(Field, Entity<InputState>)>,
     /// What each input was last filled from: refilled only when the workbench changed.
     shown: HashMap<Field, String>,
+    errors: HashMap<Field, String>,
     ui_font: Entity<Fonts>,
     code_font: Entity<Fonts>,
     size: Entity<SliderState>,
@@ -195,6 +208,7 @@ impl SettingsFields {
         let mut this = Self {
             inputs: Vec::new(),
             shown: HashMap::new(),
+            errors: HashMap::new(),
             ui_font,
             code_font,
             size,
@@ -238,6 +252,11 @@ impl SettingsFields {
         self.inputs.push((field, input));
     }
 
+    #[cfg(test)]
+    pub(crate) fn error(&self, field: Field) -> Option<String> {
+        self.errors.get(&field).cloned()
+    }
+
     pub(crate) fn input(&self, field: Field) -> Option<&Entity<InputState>> {
         (self.inputs.iter())
             .find(|(f, _)| *f == field)
@@ -257,6 +276,10 @@ impl ApiWindow {
         match event {
             InputEvent::Change => {
                 let text = input.read(cx).value().to_string();
+                match field.error(&text) {
+                    Some(error) => self.settings_ui.errors.insert(field, error),
+                    None => self.settings_ui.errors.remove(&field),
+                };
                 field.set(&mut self.wb, &text);
                 let now = field.get(&self.wb);
                 self.settings_ui.shown.insert(field, now);
@@ -329,6 +352,7 @@ impl ApiWindow {
             let now = field.get(&self.wb);
             if self.settings_ui.shown.get(&field) != Some(&now) {
                 input.update(cx, |i, cx| i.set_value(now.clone(), window, cx));
+                self.settings_ui.errors.remove(&field);
                 self.settings_ui.shown.insert(field, now);
             }
         }
@@ -466,6 +490,18 @@ impl ApiWindow {
                 this.sync(window, cx);
                 cx.notify();
             }))
+    }
+
+    /// What a number field takes, or what's wrong with what was typed in it.
+    fn number_note(&self, field: Field, min: u64, max: u64, unit: &str, cx: &App) -> Div {
+        let (text, color) = match self.settings_ui.errors.get(&field) {
+            Some(error) => (error.clone(), cx.theme().danger),
+            None => (
+                forms::number_range(min, max, unit),
+                cx.theme().muted_foreground,
+            ),
+        };
+        div().text_xs().text_color(color).child(text)
     }
 
     fn field(&self, field: Field) -> AnyElement {
@@ -774,6 +810,7 @@ impl ApiWindow {
                         "For each request, unless its Settings tab sets its own",
                     ))),
             )
+            .child(self.number_note(Field::Timeout, 1, 3600, "s", cx))
             .child(heading(t("Default headers")))
             .child(note(t("Sent with every request that doesn't set its own.")))
             .child(row(
@@ -1007,6 +1044,7 @@ impl ApiWindow {
                         .child(t("Port"))
                         .child(div().w(px(80.)).child(self.field(Field::McpPort))),
                 )
+                .child(self.number_note(Field::McpPort, 0, 65535, "", cx))
                 .child(div().text_xs().text_color(muted).child(t(
                     "127.0.0.1: this machine only. 0.0.0.0: other machines too; every call still needs the token.",
                 )))

@@ -2011,17 +2011,17 @@ fn sio_parts(s: &Stream) -> (String, String) {
 }
 
 fn sio_node(s: &Stream) -> String {
-    let sio = &s.req.socketio;
+    let sio = &s.req.settings;
     // 2.x exports `io` only as the module itself, and has no auth or onAny.
-    let mut out = match sio.v2 {
+    let mut out = match sio.sio_v2 {
         true => "// A Socket.IO 2.x server takes only socket.io-client 2 (npm install \
                  socket.io-client@2).\nimport io from \"socket.io-client\";\n\n"
             .to_owned(),
         false => "import { io } from \"socket.io-client\";\n\n".to_owned(),
     };
     let _ = writeln!(out, "const socket = io({}, {{", dq(&s.http_url()));
-    if !sio.path.trim().is_empty() {
-        let _ = writeln!(out, "  path: {},", dq(&sio.handshake_path()));
+    if !sio.sio_path.trim().is_empty() {
+        let _ = writeln!(out, "  path: {},", dq(&sio.sio_handshake_path()));
     }
     out.push_str("  transports: [\"websocket\"],\n");
     if !s.headers.is_empty() {
@@ -2032,7 +2032,7 @@ fn sio_node(s: &Stream) -> String {
         out.push_str("  },\n");
     }
     // The JSON body is the CONNECT payload, as in the app; JSON is a JavaScript literal.
-    if !sio.v2 && !s.body_text().is_empty() {
+    if !sio.sio_v2 && !s.body_text().is_empty() {
         let _ = writeln!(out, "  auth: {},", s.body_text());
     }
     let _ = write!(
@@ -2042,7 +2042,7 @@ fn sio_node(s: &Stream) -> String {
          socket.on(\"connect_error\", (err) => console.error(err.message));\n",
         dq(MESSAGE)
     );
-    out.push_str(match sio.v2 {
+    out.push_str(match sio.sio_v2 {
         true => "socket.on(\"message\", (...args) => console.log(\"message\", ...args));\n",
         false => "socket.onAny((event, ...args) => console.log(event, ...args));\n",
     });
@@ -2051,11 +2051,11 @@ fn sio_node(s: &Stream) -> String {
 
 fn sio_python(s: &Stream) -> String {
     let (server, ns) = sio_parts(s);
-    let sio = &s.req.socketio;
+    let sio = &s.req.settings;
     // 4.x has no auth and no "*" handler.
-    let auth = if sio.v2 { "" } else { s.body_text() };
+    let auth = if sio.sio_v2 { "" } else { s.body_text() };
     let mut out = String::new();
-    if sio.v2 {
+    if sio.sio_v2 {
         out.push_str(
             "# A Socket.IO 2.x server takes only python-socketio 4\n\
              # (pip install \"python-socketio[client]<5\").\n",
@@ -2064,7 +2064,7 @@ fn sio_python(s: &Stream) -> String {
     if !auth.is_empty() {
         out.push_str("import json\n\n");
     }
-    let (on, handler) = match sio.v2 {
+    let (on, handler) = match sio.sio_v2 {
         true => ("message", "message(*args):\n    print(\"message\", *args)"),
         false => ("*", "any_event(event, *args):\n    print(event, *args)"),
     };
@@ -2080,8 +2080,8 @@ fn sio_python(s: &Stream) -> String {
         dq(on),
         dq(&server)
     );
-    if !sio.path.trim().is_empty() {
-        let path = sio.handshake_path();
+    if !sio.sio_path.trim().is_empty() {
+        let path = sio.sio_handshake_path();
         let _ = writeln!(out, "    socketio_path={},", dq(path.trim_matches('/')));
     }
     if !s.headers.is_empty() {
@@ -2171,7 +2171,7 @@ fn mqtt_topics(s: &Stream) -> Vec<(&str, u8)> {
 fn mqtt_properties(s: &Stream) -> Vec<(&str, &str)> {
     let m = &s.req.mqtt;
     (m.user_properties.iter())
-        .filter(|p| m.v5 && p.enabled && !p.key.is_empty())
+        .filter(|p| s.req.settings.mqtt_v5 && p.enabled && !p.key.is_empty())
         .map(|p| (p.key.as_str(), p.value.as_str()))
         .collect()
 }
@@ -2179,13 +2179,18 @@ fn mqtt_properties(s: &Stream) -> Vec<(&str, &str)> {
 /// MQTT 5's other publish properties, by their MQTT names.
 fn mqtt_publish_extras(s: &Stream) -> Vec<(&'static str, String)> {
     let m = &s.req.mqtt;
-    mqtt_extras(m.v5, &m.content_type, &m.response_topic, m.expiry_secs)
+    mqtt_extras(
+        s.req.settings.mqtt_v5,
+        &m.content_type,
+        &m.response_topic,
+        m.expiry_secs,
+    )
 }
 
 /// The will's MQTT 5 properties; none without a will.
 fn mqtt_will_extras(s: &Stream) -> Vec<(&'static str, String)> {
     let m = &s.req.mqtt;
-    let v5 = m.v5 && !m.will_topic.trim().is_empty();
+    let v5 = s.req.settings.mqtt_v5 && !m.will_topic.trim().is_empty();
     mqtt_extras(v5, &m.will_content_type, "", m.will_expiry_secs)
 }
 
@@ -2225,7 +2230,7 @@ fn mqtt_mosquitto(s: &Stream) -> String {
             .into();
     }
     let mut common = format!("-h {} -p {}", sh(&b.host), b.port);
-    if m.v5 {
+    if s.req.settings.mqtt_v5 {
         common.push_str(" -V mqttv5");
     }
     if b.tls() {
@@ -2241,11 +2246,11 @@ fn mqtt_mosquitto(s: &Stream) -> String {
         let _ = write!(out, "mosquitto_sub {common} -v");
         if !m.client_id.trim().is_empty() {
             let _ = write!(out, " -i {}", sh(m.client_id.trim()));
-            if !m.clean_session {
+            if !s.req.settings.mqtt_clean_session {
                 out.push_str(" -c");
             }
         }
-        let _ = write!(out, " -k {}", m.keep_alive_secs);
+        let _ = write!(out, " -k {}", s.req.settings.mqtt_keep_alive_secs);
         if !m.will_topic.trim().is_empty() {
             let _ = write!(
                 out,
@@ -2316,15 +2321,19 @@ fn nats_cli(s: &Stream) -> String {
         }
         _ => {}
     }
-    if !n.creds.trim().is_empty() {
-        let _ = write!(common, " --creds {}", sh(n.creds.trim()));
+    if !s.req.settings.nats_creds.trim().is_empty() {
+        let _ = write!(common, " --creds {}", sh(s.req.settings.nats_creds.trim()));
     } else if !n.nkey.trim().is_empty() {
         // The CLI reads the seed from a file; a seed on the command line would end up
         // in the shell's history.
         common.push_str(" --nkey seed.nk");
     }
-    if !n.name.trim().is_empty() {
-        let _ = write!(common, " --connection-name {}", sh(n.name.trim()));
+    if !s.req.settings.nats_name.trim().is_empty() {
+        let _ = write!(
+            common,
+            " --connection-name {}",
+            sh(s.req.settings.nats_name.trim())
+        );
     }
     let mut out = String::new();
     let subjects = n
@@ -2479,11 +2488,15 @@ fn mqtt_python(s: &Stream) -> String {
     if !m.client_id.trim().is_empty() {
         let _ = writeln!(out, "    client_id={},", dq(m.client_id.trim()));
     }
-    match m.v5 {
+    match s.req.settings.mqtt_v5 {
         true => out.push_str("    protocol=mqtt.MQTTv5,\n"),
         // MQTT 5 says clean start at connect instead.
         false => {
-            let clean = if m.clean_session { "True" } else { "False" };
+            let clean = if s.req.settings.mqtt_clean_session {
+                "True"
+            } else {
+                "False"
+            };
             let _ = writeln!(out, "    clean_session={clean},");
         }
     }
@@ -2520,10 +2533,14 @@ fn mqtt_python(s: &Stream) -> String {
          client.connect({}, {}, keepalive={}",
         dq(&b.host),
         b.port,
-        m.keep_alive_secs
+        s.req.settings.mqtt_keep_alive_secs
     );
-    if m.v5 {
-        let clean = if m.clean_session { "True" } else { "False" };
+    if s.req.settings.mqtt_v5 {
+        let clean = if s.req.settings.mqtt_clean_session {
+            "True"
+        } else {
+            "False"
+        };
         let _ = write!(out, ", clean_start={clean}");
     }
     out.push_str(")\nclient.loop_forever()\n");
@@ -2545,9 +2562,9 @@ fn mqtt_node(s: &Stream) -> String {
     let _ = writeln!(
         out,
         "  protocolVersion: {},\n  keepalive: {},\n  clean: {},",
-        if m.v5 { 5 } else { 4 },
-        m.keep_alive_secs,
-        m.clean_session
+        if s.req.settings.mqtt_v5 { 5 } else { 4 },
+        s.req.settings.mqtt_keep_alive_secs,
+        s.req.settings.mqtt_clean_session
     );
     if !m.will_topic.trim().is_empty() {
         let extras: Vec<String> = (mqtt_will_extras(s).iter())
@@ -2608,7 +2625,7 @@ fn mqtt_node(s: &Stream) -> String {
 fn mqtt_go(s: &Stream) -> String {
     let (b, m) = (Broker::of(&s.req.url), &s.req.mqtt);
     let mut out = String::new();
-    if m.v5 {
+    if s.req.settings.mqtt_v5 {
         out.push_str(
             "// paho.mqtt.golang speaks MQTT 3.1.1; for MQTT 5 there is github.com/eclipse/paho.golang.\n",
         );
@@ -2642,7 +2659,7 @@ fn mqtt_go(s: &Stream) -> String {
     let _ = writeln!(
         out,
         "\topts.SetKeepAlive({} * time.Second)\n\topts.SetCleanSession({})",
-        m.keep_alive_secs, m.clean_session
+        s.req.settings.mqtt_keep_alive_secs, s.req.settings.mqtt_clean_session
     );
     if !m.will_topic.trim().is_empty() {
         let _ = writeln!(
@@ -3458,7 +3475,6 @@ mod tests {
         let note = vec![KeyValue::new("X-Note", "it's")];
         let mqtt = crate::model::Mqtt {
             client_id: "probe".into(),
-            v5: true,
             topics: vec![
                 crate::model::Topic {
                     filter: "sensors/+".into(),
@@ -3503,7 +3519,8 @@ mod tests {
             (
                 Request {
                     method: "MQTT".into(), url: "mqtts://broker.test".into(),
-                    auth: Auth::Basic { username: "bob".into(), password: "pw".into() }, mqtt: mqtt.clone(), ..Default::default()
+                    auth: Auth::Basic { username: "bob".into(), password: "pw".into() }, mqtt: mqtt.clone(),
+                    settings: crate::model::Settings { mqtt_v5: true, ..Default::default() }, ..Default::default()
                 },
                 &["broker.test", "8883", "bob", "pw", "sensors/+", "out", "probe", "gone", "trace", "42",
                   "text/csv", "replies/7", "90", "text/x-gone", "600"],
@@ -3544,7 +3561,11 @@ mod tests {
         let req = |v5| Request {
             method: "MQTT".into(),
             url: "mqtt://broker.test".into(),
-            mqtt: crate::model::Mqtt { v5, ..mqtt.clone() },
+            mqtt: mqtt.clone(),
+            settings: crate::model::Settings {
+                mqtt_v5: v5,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let python = generate("Python (paho-mqtt)", req(true)).unwrap();
@@ -3615,9 +3636,10 @@ mod tests {
             body: Body::Json {
                 text: r#"{"room": "a"}"#.into(),
             },
-            socketio: crate::model::SocketIo {
-                path: path.into(),
-                v2,
+            settings: crate::model::Settings {
+                sio_path: path.into(),
+                sio_v2: v2,
+                ..Default::default()
             },
             ..Default::default()
         };

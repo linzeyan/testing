@@ -106,6 +106,41 @@ fn network_settings_take_effect_only_on_apply(cx: &mut TestAppContext) {
     assert_eq!(status, "Network settings not applied: closed without Apply");
 }
 
+/// A timeout out of range is said to be wrong, with what to type, and isn't applied:
+/// it used to be clamped to the nearest one without a word.
+#[gpui_kit::test]
+fn a_timeout_out_of_range_is_called_out(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-range", "https://example.test/users");
+    let (handle, view) = open(ws, cx);
+    press("secondary-,", handle, cx);
+    tab(1, handle, cx);
+    let timeout = field(&view, Field::Timeout, cx);
+    let error =
+        |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.settings_ui.error(Field::Timeout));
+    let wrong = apitool_core::i18n::tf("Enter a whole number from {} to {}", &[&1, &3600]);
+    let retype = |text: &str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(("input", timeout), cx);
+            window.press("secondary-a", cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        settle(handle, cx);
+    };
+    assert_eq!(error(cx), None);
+    retype("99999", cx);
+    assert_eq!(error(cx), Some(wrong));
+    let edited = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.wb.network_editor.as_ref().unwrap().timeout_secs
+        })
+    };
+    assert_eq!(edited(cx), 60);
+    retype("90", cx);
+    assert_eq!(error(cx), None);
+    assert_eq!(edited(cx), 90);
+}
+
 /// The token and the passphrase go to the workspace's sealed store, never into the
 /// window's saved state; Sync now waits for what's missing; a conflict asks first.
 #[gpui_kit::test]

@@ -342,7 +342,7 @@ fn mqtt_5_publishes_user_properties(cx: &mut TestAppContext) {
     retype(content_type, "text/plain", handle, cx);
     assert_eq!(draft(&view, cx).mqtt.content_type, "", "greyed on 3.1.1");
     click("use-mqtt5", handle, cx);
-    assert!(draft(&view, cx).mqtt.v5);
+    assert!(draft(&view, cx).settings.mqtt_v5);
 
     retype(content_type, "text/plain", handle, cx);
     let response = view.read_with(cx, |v, _| v.streams.response_topic.input.entity_id());

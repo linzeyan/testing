@@ -1,4 +1,5 @@
 //! What both editions share: the model, the store, networking, scripts and the runner.
+#![recursion_limit = "256"]
 
 pub mod appearance;
 pub mod auth;

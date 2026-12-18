@@ -460,8 +460,8 @@ pub fn stream(req: &mut Request, v: &Value) -> Vec<String> {
         "socket.io-request" => {
             req.messages = messages.iter().map(socketio_message).collect();
             let s = &v["settings"];
-            req.socketio.path = text(&s["path"]);
-            req.socketio.v2 = text(&s["version"])
+            req.settings.sio_path = text(&s["path"]);
+            req.settings.sio_v2 = text(&s["version"])
                 .trim_start_matches(['v', 'V'])
                 .starts_with('2');
         }
@@ -497,17 +497,17 @@ fn socketio_message(m: &Value) -> String {
 }
 
 fn mqtt(req: &mut Request, v: &Value, messages: &[Value], warnings: &mut Vec<String>) {
+    let s = &v["settings"];
+    req.settings.mqtt_v5 = v["version"] == 5;
+    if let Some(secs) = s["keepAlive"].as_u64() {
+        req.settings.mqtt_keep_alive_secs = secs.min(u16::MAX as u64) as u16;
+    }
+    if let Some(clean) = s["cleanSession"].as_bool() {
+        req.settings.mqtt_clean_session = clean;
+    }
     let m = &mut req.mqtt;
     let qos = |v: &Value| v.as_u64().unwrap_or(0).min(2) as u8;
     m.client_id = text(&v["clientId"]);
-    m.v5 = v["version"] == 5;
-    let s = &v["settings"];
-    if let Some(secs) = s["keepAlive"].as_u64() {
-        m.keep_alive_secs = secs.min(u16::MAX as u64) as u16;
-    }
-    if let Some(clean) = s["cleanSession"].as_bool() {
-        m.clean_session = clean;
-    }
     m.topics = (v["topics"].as_array().into_iter().flatten())
         .map(|t| Topic {
             filter: text(&t["name"]),
@@ -1001,12 +1001,17 @@ messages:
         let io = find(&requests, "D socketio");
         assert_eq!(io.method, "SOCKETIO");
         assert_eq!(io.messages, [r#"["chat",{"a":1},"hi"]"#]);
-        assert_eq!((io.socketio.path.as_str(), io.socketio.v2), ("/io", true));
+        assert_eq!(
+            (io.settings.sio_path.as_str(), io.settings.sio_v2),
+            ("/io", true)
+        );
 
         let mqtt = find(&requests, "E mqtt");
         let m = &mqtt.mqtt;
         assert_eq!(mqtt.method, "MQTT");
-        assert!(m.v5 && !m.clean_session && m.keep_alive_secs == 30 && m.client_id == "me");
+        let s = &mqtt.settings;
+        assert!(s.mqtt_v5 && !s.mqtt_clean_session && s.mqtt_keep_alive_secs == 30);
+        assert_eq!(m.client_id, "me");
         let topics: Vec<_> = m
             .topics
             .iter()

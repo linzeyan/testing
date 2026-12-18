@@ -139,9 +139,12 @@ pub async fn session(
                 async_nats::Event::Disconnected => {
                     connected = false;
                     let every = req.settings.reconnect_every().as_secs_f32();
-                    emit(Event::Info(format!(
-                        "disconnected; reconnecting every {every} s, up to {tries} times"
-                    )));
+                    emit(Event::Info(match tries {
+                        crate::model::RECONNECT_ALWAYS => {
+                            format!("disconnected; reconnecting every {every} s")
+                        }
+                        _ => format!("disconnected; reconnecting every {every} s, up to {tries} times"),
+                    }));
                 }
                 async_nats::Event::ClientError(async_nats::ClientError::MaxReconnects)
                 | async_nats::Event::Closed => {
@@ -171,10 +174,10 @@ async fn connect(
     };
     let every = req.settings.reconnect_every();
     let dialed = std::sync::atomic::AtomicBool::new(false);
-    let name = if n.name.is_empty() {
+    let name = if req.settings.nats_name.is_empty() {
         "apitool"
     } else {
-        &n.name
+        &req.settings.nats_name
     };
     let mut options = ConnectOptions::new()
         .name(name)
@@ -192,7 +195,10 @@ async fn connect(
                 let _ = events.send(event);
             }
         });
-    if req.settings.reconnect_attempts > 0 {
+    if !matches!(
+        req.settings.reconnect_attempts,
+        0 | crate::model::RECONNECT_ALWAYS
+    ) {
         options = options.max_reconnects(req.settings.reconnect_attempts as usize);
     }
     options = match &req.auth {
@@ -209,9 +215,9 @@ async fn connect(
             );
         }
     };
-    if !n.creds.is_empty() {
-        options = (options.credentials_file(&n.creds).await)
-            .map_err(|e| format!("credentials file {}: {e}", n.creds))?;
+    if !req.settings.nats_creds.is_empty() {
+        options = (options.credentials_file(&req.settings.nats_creds).await)
+            .map_err(|e| format!("credentials file {}: {e}", req.settings.nats_creds))?;
     } else if !n.nkey.is_empty() {
         options = options.nkey(n.nkey.clone());
     }

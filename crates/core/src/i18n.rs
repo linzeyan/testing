@@ -1887,6 +1887,25 @@ const ZH_TW: &[(&str, &str)] = &[
         "連線不是按「中斷連線」而結束時，連續嘗試的次數",
     ),
     ("Reconnection interval", "重新連線間隔"),
+    ("Limited", "限定次數"),
+    ("Always", "一直重連"),
+    ("times", "次"),
+    (
+        "A Ping this often, to find a connection that dropped without a word",
+        "每隔這段時間送一次 Ping，找出沒有任何通知就斷掉的連線",
+    ),
+    ("Pong timeout", "Pong 逾時"),
+    ("Same as ping interval", "同 Ping 間隔"),
+    ("Ping interval", "Ping 間隔"),
+    (
+        "A connection whose Pong takes longer has dropped",
+        "Pong 超過這段時間還沒回來，就當作連線已斷",
+    ),
+    (
+        "Enter a whole number from {} to {}",
+        "請輸入 {} 到 {} 的整數",
+    ),
+    ("Whole number, {} to {}", "整數，{} 到 {}"),
     ("Show the secret", "顯示機密內容"),
     (
         "The token has expired; Send gets a new one.",

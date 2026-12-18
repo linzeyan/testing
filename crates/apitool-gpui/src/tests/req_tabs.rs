@@ -1,5 +1,5 @@
 use apitool_core::i18n::t;
-use apitool_core::model::{Example, SocketIo, Topic};
+use apitool_core::model::{Example, Topic};
 use apitool_core::workbench::forms;
 use apitool_core::workbench::tabs::{ReqTab, ScriptTab};
 use gpui_kit::base::Root;
@@ -52,12 +52,14 @@ fn every_kind_of_request_has_the_settings_its_client_uses(cx: &mut TestAppContex
     let (handle, view) = open(ws, cx);
     show(&view, path, handle, cx);
     tab(&view, ReqTab::Settings, handle, cx);
-    const ROWS: [&str; 14] = [
+    const ROWS: [&str; 16] = [
         "http-version",
         "follow-method",
         "verify-tls",
         "cookies",
         "timeout",
+        "ping-interval",
+        "pong-timeout",
         "reconnect-attempts",
         "tls-versions",
         "max-message",
@@ -97,6 +99,8 @@ fn every_kind_of_request_has_the_settings_its_client_uses(cx: &mut TestAppContex
                 "verify-tls",
                 "cookies",
                 "timeout",
+                "ping-interval",
+                "pong-timeout",
                 "reconnect-attempts",
                 "tls-versions",
                 "max-message",
@@ -166,6 +170,51 @@ fn every_kind_of_request_has_the_settings_its_client_uses(cx: &mut TestAppContex
     );
 }
 
+/// Reconnecting is never, a set number of times or always, picked from a menu: a count
+/// field had no way to say always. A number a field doesn't take is said to be wrong
+/// next to it, with what it takes, and the request keeps its last good value: the field
+/// used to drop it or clamp it without a word.
+#[gpui_kit::test]
+fn reconnecting_is_picked_and_a_wrong_number_is_called_out(cx: &mut TestAppContext) {
+    use apitool_core::model::RECONNECT_ALWAYS;
+    let (ws, path) = workspace("reconnect", "ws://127.0.0.1:1/");
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    edit_draft(&view, handle, cx, |d| d.method = "WS".into());
+    tab(&view, ReqTab::Settings, handle, cx);
+    let field = |key: &str, cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| v.settings.read(cx).field_id(key))
+    };
+    assert!(field("reconnect_attempts", cx).is_none());
+    pick("settings-reconnect", 2, handle, cx);
+    assert_eq!(
+        draft(&view, cx).settings.reconnect_attempts,
+        RECONNECT_ALWAYS
+    );
+
+    pick("settings-reconnect", 1, handle, cx);
+    assert_eq!(draft(&view, cx).settings.reconnect_attempts, 3);
+    let error = |key: &str, cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| v.settings.read(cx).error(key))
+    };
+    let count = field("reconnect_attempts", cx).unwrap();
+    retype(count, "500", handle, cx);
+    assert_eq!(draft(&view, cx).settings.reconnect_attempts, 3);
+    let wrong = apitool_core::i18n::tf("Enter a whole number from {} to {}", &[&1, &100]);
+    assert_eq!(error("reconnect_attempts", cx), Some(wrong));
+    retype(count, "7", handle, cx);
+    assert_eq!(draft(&view, cx).settings.reconnect_attempts, 7);
+    assert_eq!(error("reconnect_attempts", cx), None);
+
+    let ping = field("ping_interval_ms", cx).unwrap();
+    retype(ping, "abc", handle, cx);
+    assert_eq!(draft(&view, cx).settings.ping_interval_ms, 0);
+    assert!(error("ping_interval_ms", cx).is_some());
+    retype(ping, "30000", handle, cx);
+    assert_eq!(draft(&view, cx).settings.ping_interval_ms, 30_000);
+    assert_eq!(error("ping_interval_ms", cx), None);
+}
+
 /// A setting changed on the request is marked as its own, and the mark puts it back to
 /// what it would otherwise be.
 #[gpui_kit::test]
@@ -198,12 +247,16 @@ fn mqtt_reset_keeps_the_topics(cx: &mut TestAppContext) {
     });
     tab(&view, ReqTab::Settings, handle, cx);
     pick("settings-mqtt-version", 1, handle, cx);
-    assert!(draft(&view, cx).mqtt.v5);
+    assert!(draft(&view, cx).settings.mqtt_v5);
     assert!(!draft(&view, cx).settings_unchanged());
     scroll_down("client-id", handle, cx);
     click_id("settings-reset", handle, cx);
     let d = draft(&view, cx);
-    assert!(!d.mqtt.v5 && d.mqtt.topics.len() == 1, "{:?}", d.mqtt);
+    assert!(
+        !d.settings.mqtt_v5 && d.mqtt.topics.len() == 1,
+        "{:?}",
+        d.mqtt
+    );
     assert!(d.settings_unchanged());
 }
 
@@ -221,11 +274,8 @@ fn socketio_settings_take_the_path_and_v2(cx: &mut TestAppContext) {
     });
     type_into(field, "/rt", handle, cx);
     pick("settings-sio-version", 1, handle, cx);
-    let want = SocketIo {
-        path: "/rt".into(),
-        v2: true,
-    };
-    assert_eq!(draft(&view, cx).socketio, want);
+    let s = draft(&view, cx).settings;
+    assert_eq!((s.sio_path.as_str(), s.sio_v2), ("/rt", true));
 }
 
 /// The schema snippet adds to what the user wrote, and what it adds passes on the

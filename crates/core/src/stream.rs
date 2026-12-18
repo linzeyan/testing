@@ -159,6 +159,9 @@ pub async fn connect(
                 };
                 emit(Event::Info(reconnecting(why, tried, tries, every)));
                 tokio::time::sleep(every).await;
+                if (ws || sio) && text.is_closed() {
+                    return emit(Event::Closed("disconnected".into()));
+                }
             }
         }
     }
@@ -167,7 +170,12 @@ pub async fn connect(
 /// What the log says between a connection that ended and the next attempt.
 pub fn reconnecting(why: &str, tried: u32, tries: u32, every: std::time::Duration) -> String {
     let secs = every.as_secs_f32();
-    format!("{why}; reconnecting in {secs} s ({tried} of {tries})")
+    match tries {
+        crate::model::RECONNECT_ALWAYS => {
+            format!("{why}; reconnecting in {secs} s (attempt {tried})")
+        }
+        _ => format!("{why}; reconnecting in {secs} s ({tried} of {tries})"),
+    }
 }
 
 /// Reads an event stream until the server ends it; `emit` receives every event, and
@@ -252,6 +260,7 @@ pub async fn websocket(
         return emit(Event::Error(e));
     }
     let config = ws_config(&req.settings);
+    let pings = req.settings.pings();
     let b = match http::build(&client, req) {
         Ok(b) => b,
         Err(e) => return emit(Event::Error(e)),
@@ -266,8 +275,26 @@ pub async fn websocket(
     };
     emit(Event::Open("connected".into()));
     let (mut sink, mut stream) = socket.split();
+    let pong_wait = pings.map(|(_, wait)| wait).unwrap_or_default();
+    let mut ticks = pings.map(|(every, _)| {
+        let mut i = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        i
+    });
+    // When the Pong to the oldest unanswered Ping is due.
+    let mut pong_due: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
+            _ = async { ticks.as_mut().unwrap().tick().await }, if ticks.is_some() => {
+                if let Err(e) = sink.send(Message::Ping(Default::default())).await {
+                    return emit(Event::Error(error_chain(&e)));
+                }
+                pong_due.get_or_insert(tokio::time::Instant::now() + pong_wait);
+            },
+            _ = async { tokio::time::sleep_until(pong_due.unwrap()).await }, if pong_due.is_some() => {
+                let secs = pong_wait.as_secs_f32();
+                return emit(Event::Error(format!("no pong within {secs} s")));
+            },
             out = outgoing.recv() => match out {
                 Some(frame) => {
                     let (message, shown) = match frame {
@@ -290,7 +317,8 @@ pub async fn websocket(
                 Some(Ok(Message::Close { code, reason })) => {
                     return emit(Event::Closed(format!("closed by server ({code:?}) {reason}")));
                 }
-                Some(Ok(_)) => {} // ping/pong are answered by the protocol layer
+                Some(Ok(Message::Pong(_))) => pong_due = None,
+                Some(Ok(_)) => {} // the protocol layer answers the server's pings
                 Some(Err(e)) => return emit(Event::Error(error_chain(&e))),
                 None => return emit(Event::Closed("connection closed".into())),
             },
@@ -442,8 +470,8 @@ pub async fn socketio(
         "" => String::new(),
         p => p.to_owned(),
     };
-    let v2 = req.socketio.v2;
-    url.set_path(&req.socketio.handshake_path());
+    let v2 = req.settings.sio_v2;
+    url.set_path(&req.settings.sio_handshake_path());
     url.query_pairs_mut()
         .append_pair("EIO", if v2 { "3" } else { "4" })
         .append_pair("transport", "websocket");
@@ -986,6 +1014,160 @@ pub mod tests {
                 Event::Closed("disconnected".into()),
             ]
         );
+    }
+
+    /// A link that dies without a FIN or RST (Wi-Fi gone, a NAT forgetting the flow) reads
+    /// as open for ever: only a Ping left unanswered shows it, and that ending is what
+    /// lets reconnection start. The Pong may take the ping interval, or the timeout set; a
+    /// server that answers in time keeps the connection up.
+    #[test]
+    fn websocket_pings_and_drops_a_connection_whose_pong_never_comes() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in silent.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ws = tungstenite::accept(s).unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                });
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = crate::net::Network {
+            proxy: crate::net::ProxyMode::None,
+            ..Default::default()
+        };
+        let client = rt.block_on(crate::net::build_client(net)).unwrap().http;
+        let ws = |addr: std::net::SocketAddr, ping_interval_ms, pong_timeout_ms| Request {
+            method: "WS".into(),
+            url: format!("ws://{addr}/"),
+            settings: crate::model::Settings {
+                ping_interval_ms,
+                pong_timeout_ms,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let run = |req: Request, hang_up_after: std::time::Duration| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
+            let events = std::sync::Mutex::new(Vec::new());
+            rt.block_on(async {
+                let session = websocket(client.clone(), req, &mut rx, |e| {
+                    events.lock().unwrap().push(e)
+                });
+                let hang_up = async {
+                    tokio::time::sleep(hang_up_after).await;
+                    drop(tx);
+                    std::future::pending::<()>().await
+                };
+                tokio::select! {
+                    () = session => {}
+                    () = hang_up => {}
+                }
+            });
+            events.into_inner().unwrap()
+        };
+
+        let long = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let got = run(ws(silent_addr, 50, 0), long);
+        assert_eq!(
+            got,
+            [
+                Event::Open("connected".into()),
+                Event::Error("no pong within 0.05 s".into()),
+            ]
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        let got = run(ws(silent_addr, 300, 20), long);
+        assert_eq!(
+            got,
+            [
+                Event::Open("connected".into()),
+                Event::Error("no pong within 0.02 s".into()),
+            ]
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        let got = run(ws(ws_echo(), 50, 40), std::time::Duration::from_millis(400));
+        assert_eq!(
+            got,
+            [
+                Event::Open("connected".into()),
+                Event::Closed("disconnected".into()),
+            ]
+        );
+    }
+
+    /// Disconnect pressed while waiting to reconnect ends the session there: it used to
+    /// open the connection once more after the wait, then close it.
+    #[test]
+    fn disconnect_while_waiting_to_reconnect_opens_nothing_more() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut ws = tungstenite::accept(s).unwrap();
+                    if n == 0 {
+                        ws.send(tungstenite::Message::text("one")).unwrap();
+                        return;
+                    }
+                    while ws.read().is_ok() {}
+                });
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = crate::net::Network {
+            proxy: crate::net::ProxyMode::None,
+            ..Default::default()
+        };
+        let clients = rt.block_on(crate::net::build_client(net.clone())).unwrap();
+        let req = Request {
+            method: "WS".into(),
+            url: format!("ws://{addr}/"),
+            settings: crate::model::Settings {
+                reconnect_attempts: crate::model::RECONNECT_ALWAYS,
+                reconnect_interval_ms: 200,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::unbounded_channel::<Frame>();
+        let (_mqtt, mqtt_rx) = mpsc::unbounded_channel();
+        let (_nats, nats_rx) = mpsc::unbounded_channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let events = std::sync::Mutex::new(Vec::new());
+        rt.block_on(connect(&clients, net, req, rx, mqtt_rx, nats_rx, |e| {
+            if matches!(e, Event::Info(_)) {
+                drop(tx.lock().unwrap().take());
+            }
+            events.lock().unwrap().push(e);
+        }));
+        let got = events.into_inner().unwrap();
+        assert!(
+            matches!(&got[..], [
+                Event::Open(_),
+                Event::In(one),
+                Event::Info(info),
+                Event::Closed(end),
+            ] if one == "one"
+                && info.ends_with("; reconnecting in 0.2 s (attempt 1)")
+                && end == "disconnected"),
+            "{got:?}"
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Servers behind Cloudflare (wss://sports-api.polymarket.com/ws) offer h2 by ALPN: a
@@ -1642,9 +1824,9 @@ pub mod tests {
             let req = Request {
                 method: "SOCKETIO".into(),
                 url: format!("http://{addr}/chat"),
-                socketio: crate::model::SocketIo {
-                    path: path.into(),
-                    v2: false,
+                settings: crate::model::Settings {
+                    sio_path: path.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -1792,9 +1974,10 @@ pub mod tests {
                 body: Body::Json {
                     text: r#"{"token": "t"}"#.into(),
                 },
-                socketio: crate::model::SocketIo {
-                    path: "/rt".into(),
-                    v2: true,
+                settings: crate::model::Settings {
+                    sio_path: "/rt".into(),
+                    sio_v2: true,
+                    ..Default::default()
                 },
                 ..Default::default()
             };

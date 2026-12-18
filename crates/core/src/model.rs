@@ -17,7 +17,7 @@ pub fn is_streaming(method: &str) -> bool {
 /// One request per file on disk, so field order and `skip_serializing_if` matter:
 /// they keep git diffs minimal.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Request {
     /// As shown in the tree: any text, and not unique (a GET and a POST "users", or two
     /// GETs). What identifies a request is its id, its key's last segment (`store::new_id`).
@@ -69,8 +69,6 @@ pub struct Request {
     pub settings: Settings,
     #[serde(skip_serializing_if = "Mqtt::is_default")]
     pub mqtt: Mqtt,
-    #[serde(skip_serializing_if = "SocketIo::is_default")]
-    pub socketio: SocketIo,
     #[serde(skip_serializing_if = "Nats::is_default")]
     pub nats: Nats,
     /// Messages kept to send again on a stream (WebSocket, Socket.IO, MQTT, gRPC), as
@@ -83,6 +81,63 @@ pub struct Request {
     /// From the folders above; filled in when loaded from the workspace, never saved.
     #[serde(skip)]
     pub inherited: Inherited,
+}
+
+impl Serialize for Request {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Request::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut v = serde_json::Value::deserialize(d)?;
+        lift_connection_settings(&mut v);
+        Request::deserialize(v).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Up to 0.164 a request kept MQTT's, Socket.IO's and NATS's connection settings in
+/// their own sections; they are Settings now, which folders and environments set too.
+fn lift_connection_settings(v: &mut serde_json::Value) {
+    let Some(req) = v.as_object_mut() else {
+        return;
+    };
+    let moves: [(&str, &[(&str, &str)]); 3] = [
+        (
+            "mqtt",
+            &[
+                ("v5", "mqtt_v5"),
+                ("keep_alive_secs", "mqtt_keep_alive_secs"),
+                ("clean_session", "mqtt_clean_session"),
+            ],
+        ),
+        ("socketio", &[("path", "sio_path"), ("v2", "sio_v2")]),
+        ("nats", &[("name", "nats_name"), ("creds", "nats_creds")]),
+    ];
+    let mut lifted = serde_json::Map::new();
+    for (section, fields) in moves {
+        let Some(part) = req.get_mut(section).and_then(|p| p.as_object_mut()) else {
+            continue;
+        };
+        for (old, new) in fields {
+            if let Some(x) = part.remove(*old) {
+                lifted.insert((*new).into(), x);
+            }
+        }
+    }
+    req.remove("socketio");
+    if lifted.is_empty() {
+        return;
+    }
+    let settings = req
+        .entry("settings")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(settings) = settings.as_object_mut() {
+        for (k, x) in lifted {
+            settings.entry(k).or_insert(x);
+        }
+    }
 }
 
 /// How one HTTP request goes out, like Postman's per-request Settings tab. The defaults
@@ -140,12 +195,44 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub import_paths: Vec<String>,
     /// WebSocket, Socket.IO, SSE, MQTT: how many times in a row a connection that ends
-    /// without Disconnect is opened again; 0 never.
+    /// without Disconnect is opened again; 0 never, `RECONNECT_ALWAYS` without end.
     #[serde(skip_serializing_if = "is_zero")]
     pub reconnect_attempts: u32,
     /// The wait before each of those; 0 is 5 s (see `reconnect_every`).
     #[serde(skip_serializing_if = "is_zero")]
     pub reconnect_interval_ms: u32,
+    /// WebSocket: a Ping this often; 0 sends none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ping_interval_ms: u32,
+    /// A connection whose Pong hasn't come back this long after its Ping has dropped; 0
+    /// waits as long as the ping interval.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pong_timeout_ms: u32,
+    /// MQTT 5 instead of 3.1.1: reason codes on refusals and broker hang-ups.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mqtt_v5: bool,
+    /// MQTT: 0 sends no pings.
+    #[serde(skip_serializing_if = "is_default_keep_alive")]
+    pub mqtt_keep_alive_secs: u16,
+    /// MQTT: off, the broker keeps this client ID's subscriptions and queued messages
+    /// between connections.
+    #[serde(skip_serializing_if = "is_true")]
+    pub mqtt_clean_session: bool,
+    /// Socket.IO: where the server mounts it; empty is /socket.io/. The namespace is still
+    /// the URL's path.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sio_path: String,
+    /// Socket.IO: a 2.x server (Engine.IO 3) instead of 3.x/4.x, whose clients speak the
+    /// same protocol.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sio_v2: bool,
+    /// NATS: the connection's name in the server's monitoring; empty is "apitool".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nats_name: String,
+    /// NATS: a .creds file (a user's JWT and NKey seed), as `nats context` and NGS hand
+    /// out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nats_creds: String,
     /// Fields set here at their default, over another value from a folder or environment
     /// above. Any other field at its default is left to them: a value alone can't say
     /// "set to the default", and a request saved before inheritance wrote its first six
@@ -208,6 +295,15 @@ setting_fields!(
     import_paths,
     reconnect_attempts,
     reconnect_interval_ms,
+    ping_interval_ms,
+    pong_timeout_ms,
+    mqtt_v5,
+    mqtt_keep_alive_secs,
+    mqtt_clean_session,
+    sio_path,
+    sio_v2,
+    nats_name,
+    nats_creds,
 );
 
 impl Default for Settings {
@@ -232,6 +328,15 @@ impl Default for Settings {
             import_paths: Vec::new(),
             reconnect_attempts: 0,
             reconnect_interval_ms: 0,
+            ping_interval_ms: 0,
+            pong_timeout_ms: 0,
+            mqtt_v5: false,
+            mqtt_keep_alive_secs: MQTT_KEEP_ALIVE_SECS,
+            mqtt_clean_session: true,
+            sio_path: String::new(),
+            sio_v2: false,
+            nats_name: String::new(),
+            nats_creds: String::new(),
             pinned: Vec::new(),
         }
     }
@@ -239,6 +344,18 @@ impl Default for Settings {
 
 /// The wait between reconnection attempts unless a request sets its own.
 pub const RECONNECT_EVERY_MS: u64 = 5000;
+pub const RECONNECT_ALWAYS: u32 = u32::MAX;
+pub const MQTT_KEEP_ALIVE_SECS: u16 = 60;
+
+fn is_default_keep_alive(secs: &u16) -> bool {
+    *secs == MQTT_KEEP_ALIVE_SECS
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+/// The most a limited count goes to.
+pub const RECONNECT_MAX: u32 = 100;
 
 impl Settings {
     pub fn is_default(&self) -> bool {
@@ -299,6 +416,25 @@ impl Settings {
         })
     }
 
+    /// As socket.io-client and python-socketio spell it: one leading and one trailing
+    /// slash, which servers match on.
+    pub fn sio_handshake_path(&self) -> String {
+        match self.sio_path.trim() {
+            "" => "/socket.io/".into(),
+            p => format!("/{}/", p.trim_matches('/')).replace("//", "/"),
+        }
+    }
+
+    /// How often to ping and how long a Pong may take, when pinging.
+    pub fn pings(&self) -> Option<(std::time::Duration, std::time::Duration)> {
+        let ms = |ms: u32| std::time::Duration::from_millis(ms.into());
+        match (self.ping_interval_ms, self.pong_timeout_ms) {
+            (0, _) => None,
+            (every, 0) => Some((ms(every), ms(every))),
+            (every, wait) => Some((ms(every), ms(wait))),
+        }
+    }
+
     /// reqwest's redirect policy turns a POST into a GET on 301/302 and drops
     /// Authorization on another host, with no way to ask otherwise; for these settings
     /// apitool follows redirects itself (`http::follow`) and the client follows none.
@@ -309,20 +445,13 @@ impl Settings {
 
 /// MQTT only: the connection, what it subscribes to, and where Send publishes, as in
 /// Postman's MQTT request.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct Mqtt {
     /// Empty: a new random one per connection. A broker drops the older of two
     /// connections with the same ID.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub client_id: String,
-    /// MQTT 5 instead of 3.1.1: reason codes on refusals and broker hang-ups.
-    pub v5: bool,
-    /// 0 sends no pings.
-    pub keep_alive_secs: u16,
-    /// Off: the broker keeps this client ID's subscriptions and queued messages between
-    /// connections.
-    pub clean_session: bool,
     /// Subscribed to on Connect, and kept in step while connected.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<Topic>,
@@ -359,31 +488,6 @@ pub struct Mqtt {
     pub will_expiry_secs: u32,
 }
 
-impl Default for Mqtt {
-    fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            v5: false,
-            keep_alive_secs: 60,
-            clean_session: true,
-            topics: Vec::new(),
-            topic: String::new(),
-            qos: 0,
-            retain: false,
-            user_properties: Vec::new(),
-            content_type: String::new(),
-            response_topic: String::new(),
-            expiry_secs: 0,
-            will_topic: String::new(),
-            will_payload: String::new(),
-            will_qos: 0,
-            will_retain: false,
-            will_content_type: String::new(),
-            will_expiry_secs: 0,
-        }
-    }
-}
-
 impl Mqtt {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -406,35 +510,6 @@ impl Mqtt {
     }
 }
 
-/// Socket.IO only: where the server mounts it and which client it expects, as in
-/// Postman's Socket.IO request settings.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
-#[serde(default)]
-pub struct SocketIo {
-    /// Empty: /socket.io/. The namespace is still the URL's path.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub path: String,
-    /// A Socket.IO 2.x server (Engine.IO 3) instead of 3.x/4.x: v3 and v4 clients speak
-    /// the same protocol, v2's differs.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub v2: bool,
-}
-
-impl SocketIo {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// As socket.io-client and python-socketio spell it: one leading and one trailing
-    /// slash, which servers match on.
-    pub fn handshake_path(&self) -> String {
-        match self.path.trim() {
-            "" => "/socket.io/".into(),
-            p => format!("/{}/", p.trim_matches('/')).replace("//", "/"),
-        }
-    }
-}
-
 /// A NATS request: one connection that subscribes to subjects (or reads a JetStream
 /// stream), publishes, asks for a reply, and reads and writes a key-value bucket. The
 /// message's headers are the request's own Headers tab.
@@ -451,12 +526,6 @@ pub struct Nats {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reply: String,
     pub send: NatsSend,
-    /// The connection's name in the server's monitoring; empty: "apitool".
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    /// A .creds file (a user's JWT and NKey seed), as `nats context` and NGS hand out.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub creds: String,
     /// An NKey seed (SU…): signs the server's nonce instead of sending a password.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub nkey: String,
@@ -477,8 +546,6 @@ impl Nats {
     /// A copy with the Settings tab's fields (how it connects) as a new request has them.
     pub fn with_default_connection(&self) -> Nats {
         Nats {
-            name: String::new(),
-            creds: String::new(),
             nkey: String::new(),
             ..self.clone()
         }
@@ -807,7 +874,6 @@ impl Default for Request {
             tests: String::new(),
             settings: Settings::default(),
             mqtt: Mqtt::default(),
-            socketio: SocketIo::default(),
             nats: Nats::default(),
             asserts: Vec::new(),
             response_vars: Vec::new(),
@@ -1677,7 +1743,13 @@ impl Request {
             // Scripts have already run by the time a request is resolved for the wire.
             pre_request: String::new(),
             tests: String::new(),
-            settings: self.effective_settings(),
+            settings: {
+                let mut s = self.effective_settings();
+                s.sio_path = r(&s.sio_path);
+                s.nats_name = r(s.nats_name.trim());
+                s.nats_creds = r(s.nats_creds.trim());
+                s
+            },
             mqtt: Mqtt {
                 client_id: r(&self.mqtt.client_id),
                 topics: (self.mqtt.topics.iter())
@@ -1711,17 +1783,11 @@ impl Request {
                     .collect(),
                 subject: r(self.nats.subject.trim()),
                 reply: r(self.nats.reply.trim()),
-                name: r(self.nats.name.trim()),
-                creds: r(self.nats.creds.trim()),
                 nkey: r(self.nats.nkey.trim()),
                 bucket: r(self.nats.bucket.trim()),
                 key: r(self.nats.key.trim()),
                 value: r(&self.nats.value),
                 send: self.nats.send,
-            },
-            socketio: SocketIo {
-                path: r(&self.socketio.path),
-                ..self.socketio.clone()
             },
             asserts: Vec::new(),
             response_vars: Vec::new(),
@@ -1768,7 +1834,6 @@ impl Request {
             && match self.method.as_str() {
                 "MQTT" => self.mqtt.with_default_connection() == self.mqtt,
                 "NATS" => self.nats.with_default_connection() == self.nats,
-                "SOCKETIO" => self.socketio.is_default(),
                 _ => true,
             }
     }
@@ -1779,7 +1844,6 @@ impl Request {
         match self.method.as_str() {
             "MQTT" => self.mqtt = self.mqtt.with_default_connection(),
             "NATS" => self.nats = self.nats.with_default_connection(),
-            "SOCKETIO" => self.socketio = SocketIo::default(),
             _ => {}
         }
     }
@@ -1809,7 +1873,6 @@ impl Request {
             response_vars,
             settings,
             mqtt,
-            socketio,
             nats,
             messages,
             examples,
@@ -1823,7 +1886,7 @@ impl Request {
             && (headers, pre_request, tests) == (&other.headers, &other.pre_request, &other.tests)
             && (asserts, settings, mqtt) == (&other.asserts, &other.settings, &other.mqtt)
             && (examples, response_vars) == (&other.examples, &other.response_vars)
-            && (messages, socketio) == (&other.messages, &other.socketio)
+            && messages == &other.messages
             && nats == &other.nats
             && (body == &other.body || body.is_empty() && other.body.is_empty())
             && (auth == &other.auth || auth.is_unset() && other.auth.is_unset())
@@ -1905,6 +1968,40 @@ mod tests {
         assert_eq!(
             (s.timeout_ms, s.follow_redirects, s.verify_tls),
             (5000, false, false)
+        );
+    }
+
+    /// A folder's MQTT version, Socket.IO path and NATS credentials reach every request
+    /// inside that doesn't set its own, as it would connect: one broker or server's
+    /// requests shouldn't each repeat them.
+    #[test]
+    fn protocol_settings_set_on_a_folder_reach_its_requests() {
+        let folder = Scope {
+            settings: Settings {
+                mqtt_v5: true,
+                mqtt_keep_alive_secs: 15,
+                sio_path: "/{{mount}}/".into(),
+                nats_creds: " ~/team.creds ".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let above = Inherited::default().under(Source::Folder("api".into()), &folder);
+        let req = Request {
+            inherited: above,
+            settings: Settings {
+                mqtt_keep_alive_secs: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let vars = HashMap::from([("mount".to_string(), "rt".to_string())]);
+        let s = req.resolved(&vars).0.settings;
+        assert!(s.mqtt_v5);
+        assert_eq!(s.mqtt_keep_alive_secs, 30, "the request's own wins");
+        assert_eq!(
+            (s.sio_path.as_str(), s.nats_creds.as_str()),
+            ("/rt/", "~/team.creds")
         );
     }
 
@@ -2381,13 +2478,17 @@ mod tests {
                 http_version: HttpVersion::Http1,
                 follow_redirects: false,
                 timeout_ms: 1500,
+                mqtt_v5: true,
+                mqtt_keep_alive_secs: 0,
+                mqtt_clean_session: false,
+                sio_path: "/{{prefix}}/rt".into(),
+                sio_v2: true,
+                nats_name: "probe".into(),
+                nats_creds: "/tmp/u.creds".into(),
                 ..Default::default()
             },
             mqtt: Mqtt {
                 client_id: "{{device}}".into(),
-                v5: true,
-                keep_alive_secs: 0,
-                clean_session: false,
                 topics: vec![Topic {
                     filter: "sensors/+/temp".into(),
                     qos: 2,
@@ -2407,10 +2508,6 @@ mod tests {
                 will_content_type: "text/plain".into(),
                 will_expiry_secs: 300,
             },
-            socketio: SocketIo {
-                path: "/{{prefix}}/rt".into(),
-                v2: true,
-            },
             nats: Nats {
                 subjects: vec![NatsSubject {
                     subject: "orders.>".into(),
@@ -2422,8 +2519,6 @@ mod tests {
                 subject: "orders.{{id}}".into(),
                 reply: "answers".into(),
                 send: NatsSend::Request,
-                name: "probe".into(),
-                creds: "/tmp/u.creds".into(),
                 nkey: "SUAC".into(),
                 bucket: "config".into(),
                 key: "{{id}}".into(),
@@ -2454,6 +2549,43 @@ mod tests {
         );
     }
 
+    /// Up to 0.164 a request kept MQTT's, Socket.IO's and NATS's connection settings in
+    /// sections of their own. Opened, they're Settings, which folders and environments set
+    /// too, and saved, they're only there: a value left behind would be lost or read twice.
+    #[test]
+    fn connection_settings_from_the_old_sections_open_as_settings() {
+        let old = r#"{"method":"MQTT","url":"mqtt://b",
+            "mqtt":{"client_id":"me","v5":true,"keep_alive_secs":30,"clean_session":false,"qos":0},
+            "socketio":{"path":"/rt","v2":true},
+            "nats":{"name":"probe","creds":"/u.creds","nkey":"SUAC","send":"publish"}}"#;
+        let req: Request = serde_json::from_str(old).unwrap();
+        let s = &req.settings;
+        assert!(s.mqtt_v5 && s.mqtt_keep_alive_secs == 30 && !s.mqtt_clean_session);
+        assert_eq!((s.sio_path.as_str(), s.sio_v2), ("/rt", true));
+        assert_eq!(
+            (s.nats_name.as_str(), s.nats_creds.as_str()),
+            ("probe", "/u.creds")
+        );
+        assert_eq!(
+            (req.mqtt.client_id.as_str(), req.nats.nkey.as_str()),
+            ("me", "SUAC")
+        );
+        let saved: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert!(saved.get("socketio").is_none(), "{saved}");
+        assert!(saved["mqtt"].get("v5").is_none() && saved["nats"].get("name").is_none());
+        assert_eq!(saved["settings"]["mqtt_keep_alive_secs"], 30);
+
+        let toml_old = "method = \"SOCKETIO\"\nurl = \"http://h\"\n\n[socketio]\npath = \"/rt\"\n";
+        let req: Request = toml::from_str(toml_old).unwrap();
+        assert_eq!(req.settings.sio_path, "/rt");
+        let toml_new = toml::to_string_pretty(&req).unwrap();
+        assert_eq!(
+            toml::from_str::<Request>(&toml_new).unwrap(),
+            req,
+            "{toml_new}"
+        );
+    }
+
     /// Every Socket.IO request saved before these settings existed must stay byte for
     /// byte the same, or opening and saving it would show up in git. Set, they're an edit,
     /// take variables, and reach the wire.
@@ -2469,25 +2601,26 @@ mod tests {
             "method = \"SOCKETIO\"\nurl = \"http://h.test:3000/chat\"\n"
         );
         let set = Request {
-            socketio: SocketIo {
-                path: "/{{app}}/rt".into(),
-                v2: true,
+            settings: Settings {
+                sio_path: "/{{app}}/rt".into(),
+                sio_v2: true,
+                ..Default::default()
             },
             ..plain.clone()
         };
         assert!(!set.same_as(&plain));
         let vars = HashMap::from([("app".to_owned(), "shop".to_owned())]);
-        let wire = set.resolved(&vars).0.socketio;
+        let wire = set.resolved(&vars).0.settings;
         assert_eq!(
-            (wire.handshake_path().as_str(), wire.v2),
+            (wire.sio_handshake_path().as_str(), wire.sio_v2),
             ("/shop/rt/", true)
         );
         let path = |p: &str| {
-            SocketIo {
-                path: p.into(),
-                v2: false,
+            Settings {
+                sio_path: p.into(),
+                ..Default::default()
             }
-            .handshake_path()
+            .sio_handshake_path()
         };
         assert_eq!(path(" "), "/socket.io/");
         assert_eq!(path("rt"), "/rt/");

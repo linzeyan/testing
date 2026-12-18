@@ -656,7 +656,7 @@ impl ApiWindow {
             };
             let note = (d.method == "SOCKETIO").then(|| {
                 self.body_note(
-                    match d.socketio.v2 {
+                    match d.effective_settings().sio_v2 {
                         true => t("v2 has no auth payload: a JSON body isn't sent. Put what the server checks in Params; they go on the handshake's query."),
                         false => t("A JSON body is sent as the auth payload when joining the namespace."),
                     },

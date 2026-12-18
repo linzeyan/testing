@@ -223,7 +223,46 @@ pub struct SettingRows {
     pub nats: bool,
 }
 
+/// A number field's text, when it isn't a whole number from `min` to `max`: what to type.
+pub fn number_error(text: &str, min: u64, max: u64) -> Option<String> {
+    match text.trim().parse::<u64>() {
+        Ok(n) if (min..=max).contains(&n) => None,
+        _ => Some(tf("Enter a whole number from {} to {}", &[&min, &max])),
+    }
+}
+
+/// What a number field takes, under its hint.
+pub fn number_range(min: u64, max: u64, unit: &str) -> String {
+    let range = tf("Whole number, {} to {}", &[&min, &max]);
+    match unit {
+        "" => range,
+        unit => format!("{range} {unit}"),
+    }
+}
+
+/// The Reconnection attempts picker's choices; a limited count starts at 3.
+pub fn reconnect_choices() -> [(&'static str, u32); 3] {
+    [
+        (t("Never"), 0),
+        (t("Limited"), 3),
+        (t("Always"), model::RECONNECT_ALWAYS),
+    ]
+}
+
+pub fn reconnect_choice(attempts: u32) -> usize {
+    match attempts {
+        0 => 0,
+        model::RECONNECT_ALWAYS => 2,
+        _ => 1,
+    }
+}
+
 impl SettingRows {
+    /// WebSocket's own ping; Socket.IO and GraphQL have their protocols'.
+    pub fn pings(method: &str) -> bool {
+        matches!(method, "*" | "WS")
+    }
+
     pub fn of(method: &str) -> Self {
         let all = method == "*";
         let (sse, grpc, mqtt) = (method == "SSE", method == "GRPC", method == "MQTT");

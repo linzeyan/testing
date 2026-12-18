@@ -209,7 +209,8 @@ impl StreamSession {
             }
             // An empty message is fine: retained, it clears what the broker keeps.
             Some(Outgoing::Mqtt(tx)) => {
-                let m = &draft.ok_or(t("no request is open"))?.mqtt;
+                let draft = draft.ok_or(t("no request is open"))?;
+                let m = &draft.mqtt;
                 let topic = model::resolve(m.topic.trim(), vars, &mut Vec::new());
                 if topic.is_empty() {
                     return Err(t("Publish needs a topic").into());
@@ -237,7 +238,8 @@ impl StreamSession {
                     || publish.expiry_secs > 0;
                 // ponytail: goes by the request's version now, not the connection's; they
                 // differ only if it's switched while connected.
-                if !m.v5 && (!publish.properties.is_empty() || extras) {
+                if !draft.effective_settings().mqtt_v5 && (!publish.properties.is_empty() || extras)
+                {
                     return Err(t("Message properties need MQTT 5.0 (Settings)").into());
                 }
                 let _ = tx.send(crate::mqtt::Command::Publish(publish));

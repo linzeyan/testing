@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use apitool_core::model::{
     Auth, AwsV4, Body, EdgeGrid, Folder, Grant, Hawk, Jwt, KeyValue, Ntlm, OAuth1, OAuth2, Request,
-    Scope, SocketIo,
+    Scope,
 };
 use apitool_core::stream::Event;
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
@@ -941,11 +941,8 @@ fn socketio_settings_reach_a_v2_server_mounted_elsewhere(cx: &mut TestAppContext
     });
     type_into(field, "/rt", handle, cx);
     pick("settings-sio-version", 1, handle, cx);
-    let want = SocketIo {
-        path: "/rt".into(),
-        v2: true,
-    };
-    assert_eq!(draft(&view, cx).socketio, want);
+    let s = draft(&view, cx).settings;
+    assert_eq!((s.sio_path.as_str(), s.sio_v2), ("/rt", true));
     tab(&view, ReqTab::Body, handle, cx);
     assert!(
         shows("v2 has no auth payload", handle, cx)
@@ -1011,7 +1008,7 @@ fn mqtt_properties_wait_for_5_and_reset_keeps_the_topics(cx: &mut TestAppContext
     type_into(field, "text/plain", handle, cx);
     assert_eq!(draft(&view, cx).mqtt.content_type, "", "not on 3.1.1");
     click("use-mqtt5", handle, cx);
-    assert!(draft(&view, cx).mqtt.v5);
+    assert!(draft(&view, cx).settings.mqtt_v5);
     assert!(!found("mqtt-properties-off", handle, cx));
     type_into(field, "text/plain", handle, cx);
     assert_eq!(draft(&view, cx).mqtt.content_type, "text/plain");
@@ -1025,8 +1022,12 @@ fn mqtt_properties_wait_for_5_and_reset_keeps_the_topics(cx: &mut TestAppContext
     .unwrap();
     settle(handle, cx);
     click_id(id("settings-reset"), handle, cx);
-    let m = draft(&view, cx).mqtt;
-    assert!(!m.v5 && m.topics.len() == 1, "{m:?}");
+    let d = draft(&view, cx);
+    assert!(
+        !d.settings.mqtt_v5 && d.mqtt.topics.len() == 1,
+        "{:?}",
+        d.mqtt
+    );
     assert!(disabled(id("settings-reset"), handle, cx));
 }
 
@@ -1176,7 +1177,7 @@ fn a_folder_page_edits_its_auth_scripts_settings_and_docs(cx: &mut TestAppContex
     let (ws, _) = workspace("folder-forms", "https://example.test/users");
     let api = ws.create_folder(&ws.collections(), "api").unwrap();
     let below = ws.create_request(&api, "below").unwrap();
-    let (handle, view) = open(ws, cx);
+    let (handle, view) = open_sized(ws, size(px(1400.), px(2600.)), cx);
     open_folder(&view, &api, handle, cx);
     let folder_tab = |ix: usize, cx: &mut TestAppContext| click_id(("folder-tab", ix), handle, cx);
 
@@ -1207,6 +1208,24 @@ fn a_folder_page_edits_its_auth_scripts_settings_and_docs(cx: &mut TestAppContex
     );
     assert!(!found(id("folder-settings-reset"), handle, cx));
     click_id(id("folder-settings-verify-tls"), handle, cx);
+    for key in [
+        "heading-mqtt",
+        "mqtt-version",
+        "handshake-path",
+        "credentials-file",
+    ] {
+        let row = crate::req_settings::SettingsForm::row_id("folder-settings", key);
+        assert!(found(row, handle, cx), "{key}");
+    }
+    pick("folder-settings-mqtt-version", 1, handle, cx);
+    let creds = view.read_with(cx, |v, cx| {
+        v.folder_ui
+            .settings
+            .read(cx)
+            .field_id("nats_creds")
+            .unwrap()
+    });
+    type_into(creds, "~/team.creds", handle, cx);
 
     folder_tab(6, cx);
     let docs = view.read_with(cx, |v, cx| v.folder_ui.docs.read(cx).text.entity_id());
@@ -1222,6 +1241,9 @@ fn a_folder_page_edits_its_auth_scripts_settings_and_docs(cx: &mut TestAppContex
     let inherited = draft(&view, cx).inherited;
     assert!(matches!(&inherited.auth, Some((_, Auth::Bearer { token })) if token == "from-api"));
     assert!(!inherited.settings.verify_tls);
+    let s = draft(&view, cx).effective_settings();
+    assert!(s.mqtt_v5);
+    assert_eq!(s.nats_creds, "~/team.creds");
 }
 
 /// A folder's Params and Headers list what it gets from above under its own, and

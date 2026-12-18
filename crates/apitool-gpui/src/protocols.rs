@@ -479,7 +479,7 @@ impl ApiWindow {
         let Some(open) = &self.wb.open else {
             return div().into_any_element();
         };
-        let v5 = open.draft.mqtt.v5;
+        let v5 = open.draft.effective_settings().mqtt_v5;
         let ui = &self.streams;
         let muted = cx.theme().muted_foreground;
         let row = |name: &str, input: AnyElement, hint: &str| {
@@ -527,7 +527,12 @@ impl ApiWindow {
                                 .xsmall()
                                 .label(t("Use MQTT 5.0"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.edit_draft(false, |d| d.mqtt.v5 = true, window, cx)
+                                    this.edit_draft(
+                                        false,
+                                        |d| d.settings.mqtt_v5 = true,
+                                        window,
+                                        cx,
+                                    )
                                 })),
                         ),
                 )

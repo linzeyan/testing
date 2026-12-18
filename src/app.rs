@@ -2520,7 +2520,7 @@ impl App {
                             json_body_editor(ui, &mut open.draft.body, &all_vars);
                             if open.draft.method == "SOCKETIO" {
                                 ui.add_space(8.0);
-                                ui.weak(match open.draft.socketio.v2 {
+                                ui.weak(match open.draft.effective_settings().sio_v2 {
                                     true => t("v2 has no auth payload: a JSON body isn't sent. Put what the server checks in Params; they go on the handshake's query."),
                                     false => t("A JSON body is sent as the auth payload when joining the namespace."),
                                 });
@@ -2573,7 +2573,6 @@ impl App {
                         let reset = match d.method.as_str() {
                             "MQTT" => mqtt_settings(ui, &mut d.mqtt, s, above, at),
                             "NATS" => nats_settings(ui, &mut d.nats, s, above, at),
-                            "SOCKETIO" => socketio_settings(ui, &mut d.socketio, s, above, at),
                             method => {
                                 settings_editor(ui, s, above, method, at.0);
                                 false
@@ -2611,19 +2610,21 @@ impl App {
                         }
                     }
                     ReqTab::Properties => {
-                        let m = &mut open.draft.mqtt;
+                        let d = &mut open.draft;
+                        let v5 = d.effective_settings().mqtt_v5;
                         // Greyed on 3.1.1, with the way out first: editable, they failed
                         // only on Publish, in the status bar.
-                        if !m.v5 {
+                        if !v5 {
                             ui.horizontal(|ui| {
                                 ui.colored_label(ORANGE, t("Message properties need MQTT 5.0."));
                                 if ui.small_button(t("Use MQTT 5.0")).clicked() {
-                                    m.v5 = true;
+                                    d.settings.mqtt_v5 = true;
                                 }
                             });
                             ui.add_space(4.0);
                         }
-                        ui.add_enabled_ui(m.v5, |ui| {
+                        let m = &mut d.mqtt;
+                        ui.add_enabled_ui(v5, |ui| {
                             publish_properties(ui, m);
                             ui.add_space(8.0);
                             kv_table(
@@ -2634,7 +2635,7 @@ impl App {
                                 true,
                             );
                         });
-                        if m.v5 {
+                        if v5 {
                             ui.add_space(8.0);
                             ui.weak(t("Sent with every message you publish."));
                         }
@@ -6636,12 +6637,6 @@ fn code_editor(
     );
 }
 
-/// A Settings row's name and checkbox, the box named after the row for screen readers:
-/// bare, it read as "checkbox" and nothing more.
-fn check_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> egui::Response {
-    setting_check(ui, label, on, &[], &mut |_, _| {})
-}
-
 /// What goes after a settings row's name: where its value comes from (see
 /// `inherited_settings`), given the fields the row edits.
 type Mark<'a> = dyn FnMut(&mut egui::Ui, &[&str]) + 'a;
@@ -7452,36 +7447,16 @@ fn nats_settings(
         .num_columns(3)
         .spacing([16.0, 10.0])
         .show(ui, |ui| {
-            ui.label(t("Connection name"));
-            ui.add(
-                egui::TextEdit::singleline(&mut n.name)
-                    .hint_text("apitool")
-                    .desired_width(240.0),
-            );
-            grid_hint(ui, t("How the server's monitoring lists this client"));
-            ui.end_row();
-
-            ui.label(t("Credentials file"));
-            // A cell of its own width: `horizontal` in a middle column takes all that's
-            // left, and the hint beside it then wraps differently every frame.
-            let (side, gap) = (button_height(ui), ui.spacing().item_spacing.x);
-            let cell = egui::vec2(240.0 + 2.0 * ui.spacing().button_padding.x, side);
-            let across = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(cell, across, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut n.creds)
-                        .hint_text("~/.nkeys/creds/user.creds")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(240.0 - side - gap),
-                );
-                browse(ui, &mut n.creds, &[("NATS credentials", &["creds"])], false);
+            inherited_settings(ui, s, inherited, |ui, s, mark| {
+                protocol_rows(ui, s, "NATS", mark)
             });
-            grid_hint(ui, t("A .creds file: the user's JWT and NKey seed"));
-            ui.end_row();
 
             ui.label(t("NKey seed"));
             ui.add_enabled(
-                n.creds.trim().is_empty(),
+                s.in_effect(&inherited.settings)
+                    .nats_creds
+                    .trim()
+                    .is_empty(),
                 egui::TextEdit::singleline(&mut n.nkey)
                     .hint_text("SUAC…")
                     .password(true)
@@ -7516,19 +7491,9 @@ fn mqtt_settings(
         .num_columns(3)
         .spacing([16.0, 10.0])
         .show(ui, |ui| {
-            ui.label(t("Version"));
-            combo("mqtt-version")
-                .width(80.0)
-                .selected_text(if m.v5 { "5.0" } else { "3.1.1" })
-                .show_ui(ui, |ui| {
-                    selectable_value(ui, &mut m.v5, false, "3.1.1");
-                    selectable_value(ui, &mut m.v5, true, "5.0");
-                });
-            grid_hint(
-                ui,
-                t("5.0 says why a broker refuses or hangs up, and has user properties"),
-            );
-            ui.end_row();
+            inherited_settings(ui, s, inherited, |ui, s, mark| {
+                protocol_rows(ui, s, "MQTT", mark)
+            });
 
             ui.label(t("Client ID"));
             ui.add(
@@ -7539,22 +7504,6 @@ fn mqtt_settings(
             grid_hint(
                 ui,
                 t("A broker drops the older of two connections with the same ID"),
-            );
-            ui.end_row();
-
-            ui.label(t("Keep alive"));
-            ui.add(
-                egui::DragValue::new(&mut m.keep_alive_secs)
-                    .range(0..=3600)
-                    .suffix(" s"),
-            );
-            grid_hint(ui, t("0 sends no pings"));
-            ui.end_row();
-
-            check_row(ui, t("Clean session"), &mut m.clean_session);
-            grid_hint(
-                ui,
-                t("Off: the broker keeps subscriptions and queued messages for this client ID"),
             );
             ui.end_row();
 
@@ -7652,58 +7601,6 @@ fn publish_properties(ui: &mut egui::Ui, m: &mut model::Mqtt) {
         });
 }
 
-/// As `nats_settings`.
-fn socketio_settings(
-    ui: &mut egui::Ui,
-    s: &mut model::SocketIo,
-    settings: &mut model::Settings,
-    inherited: &Inherited,
-    (default_timeout_secs, unchanged): (u64, bool),
-) -> bool {
-    egui::Grid::new("socketio-settings")
-        .num_columns(3)
-        .spacing([16.0, 10.0])
-        .show(ui, |ui| {
-            ui.label(t("Handshake path"));
-            // A grid column is as wide as last frame's widest cell: with only the version
-            // box beside it, a desired width alone shrank the field to that box.
-            ui.add(
-                egui::TextEdit::singleline(&mut s.path)
-                    .hint_text("/socket.io/")
-                    .font(egui::TextStyle::Monospace)
-                    .min_size(egui::vec2(240.0, 0.0)),
-            );
-            grid_hint(
-                ui,
-                t("Where the server mounts Socket.IO; the URL's path is still the namespace"),
-            );
-            ui.end_row();
-
-            ui.label(t("Client version"));
-            // v3 and v4 clients speak the same protocol (Engine.IO 4, Socket.IO 5).
-            combo("socketio-version")
-                .width(80.0)
-                .selected_text(if s.v2 { "v2" } else { "v3, v4" })
-                .show_ui(ui, |ui| {
-                    selectable_value(ui, &mut s.v2, false, "v3, v4");
-                    selectable_value(ui, &mut s.v2, true, "v2");
-                });
-            grid_hint(
-                ui,
-                match s.v2 {
-                    true => t("Socket.IO 2.x servers"),
-                    false => t("Socket.IO 3.x and 4.x servers"),
-                },
-            );
-            ui.end_row();
-
-            inherited_settings(ui, settings, inherited, |ui, s, mark| {
-                connection_rows(ui, s, "SOCKETIO", default_timeout_secs, mark)
-            });
-        });
-    reset_button(ui, unchanged, inherited)
-}
-
 /// For a request, a folder or an environment ("*").
 fn settings_editor(
     ui: &mut egui::Ui,
@@ -7717,7 +7614,14 @@ fn settings_editor(
         .spacing([16.0, 10.0])
         .show(ui, |ui| {
             inherited_settings(ui, s, inherited, |ui, s, mark| {
-                connection_rows(ui, s, method, default_timeout_secs, mark)
+                // A folder's protocol rows last, under headings: most requests are HTTP.
+                if method != "*" {
+                    protocol_rows(ui, s, method, mark);
+                }
+                connection_rows(ui, s, method, default_timeout_secs, mark);
+                if method == "*" {
+                    protocol_rows(ui, s, method, mark);
+                }
             })
         });
     if reset_button(ui, s.is_default(), inherited) {
@@ -7783,6 +7687,143 @@ fn grid_hint(ui: &mut egui::Ui, text: &str) -> egui::Response {
     }
 }
 
+/// MQTT's, Socket.IO's and NATS's own Settings rows for `method`; "*" has all three, each
+/// under its name.
+fn protocol_rows(ui: &mut egui::Ui, s: &mut model::Settings, method: &str, mark: &mut Mark) {
+    let all = method == "*";
+    let heading = |ui: &mut egui::Ui, name: &str| {
+        if all {
+            ui.end_row();
+            ui.strong(name);
+            ui.end_row();
+        }
+    };
+    if all || method == "MQTT" {
+        heading(ui, "MQTT");
+        setting_label(ui, t("Version"), &["mqtt_v5"], mark);
+        combo("mqtt-version")
+            .width(80.0)
+            .selected_text(if s.mqtt_v5 { "5.0" } else { "3.1.1" })
+            .show_ui(ui, |ui| {
+                selectable_value(ui, &mut s.mqtt_v5, false, "3.1.1");
+                selectable_value(ui, &mut s.mqtt_v5, true, "5.0");
+            });
+        grid_hint(
+            ui,
+            t("5.0 says why a broker refuses or hangs up, and has user properties"),
+        );
+        ui.end_row();
+
+        setting_label(ui, t("Keep alive"), &["mqtt_keep_alive_secs"], mark);
+        ui.add(
+            egui::DragValue::new(&mut s.mqtt_keep_alive_secs)
+                .range(0..=3600)
+                .suffix(" s"),
+        );
+        number_hint(ui, Some(t("0 sends no pings")), 0, 3600, "s");
+        ui.end_row();
+
+        let fields = &["mqtt_clean_session"];
+        setting_check(
+            ui,
+            t("Clean session"),
+            &mut s.mqtt_clean_session,
+            fields,
+            mark,
+        );
+        grid_hint(
+            ui,
+            t("Off: the broker keeps subscriptions and queued messages for this client ID"),
+        );
+        ui.end_row();
+    }
+    if all || method == "SOCKETIO" {
+        heading(ui, "Socket.IO");
+        setting_label(ui, t("Handshake path"), &["sio_path"], mark);
+        // A grid column is as wide as last frame's widest cell: with only the version box
+        // beside it, a desired width alone shrank the field to that box.
+        ui.add(
+            egui::TextEdit::singleline(&mut s.sio_path)
+                .hint_text("/socket.io/")
+                .font(egui::TextStyle::Monospace)
+                .min_size(egui::vec2(240.0, 0.0)),
+        );
+        grid_hint(
+            ui,
+            t("Where the server mounts Socket.IO; the URL's path is still the namespace"),
+        );
+        ui.end_row();
+
+        setting_label(ui, t("Client version"), &["sio_v2"], mark);
+        // v3 and v4 clients speak the same protocol (Engine.IO 4, Socket.IO 5).
+        combo("socketio-version")
+            .width(80.0)
+            .selected_text(if s.sio_v2 { "v2" } else { "v3, v4" })
+            .show_ui(ui, |ui| {
+                selectable_value(ui, &mut s.sio_v2, false, "v3, v4");
+                selectable_value(ui, &mut s.sio_v2, true, "v2");
+            });
+        grid_hint(
+            ui,
+            match s.sio_v2 {
+                true => t("Socket.IO 2.x servers"),
+                false => t("Socket.IO 3.x and 4.x servers"),
+            },
+        );
+        ui.end_row();
+    }
+    if all || method == "NATS" {
+        heading(ui, "NATS");
+        setting_label(ui, t("Connection name"), &["nats_name"], mark);
+        ui.add(
+            egui::TextEdit::singleline(&mut s.nats_name)
+                .hint_text("apitool")
+                .desired_width(240.0),
+        );
+        grid_hint(ui, t("How the server's monitoring lists this client"));
+        ui.end_row();
+
+        setting_label(ui, t("Credentials file"), &["nats_creds"], mark);
+        // A cell of its own width: `horizontal` in a middle column takes all that's left,
+        // and the hint beside it then wraps differently every frame.
+        let (side, gap) = (button_height(ui), ui.spacing().item_spacing.x);
+        let cell = egui::vec2(240.0 + 2.0 * ui.spacing().button_padding.x, side);
+        let across = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(cell, across, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut s.nats_creds)
+                    .hint_text("~/.nkeys/creds/user.creds")
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(240.0 - side - gap),
+            );
+            browse(
+                ui,
+                &mut s.nats_creds,
+                &[("NATS credentials", &["creds"])],
+                false,
+            );
+        });
+        grid_hint(ui, t("A .creds file: the user's JWT and NKey seed"));
+        ui.end_row();
+    }
+}
+
+/// A number row's hint with what the field takes under it: a drag value keeps a number
+/// in range without saying which.
+fn number_hint(
+    ui: &mut egui::Ui,
+    about: Option<&str>,
+    min: u64,
+    max: u64,
+    unit: &str,
+) -> egui::Response {
+    let range = forms::number_range(min, max, unit);
+    match about {
+        Some(about) => grid_hint(ui, &format!("{about}\n{range}")),
+        None => grid_hint(ui, &range),
+    }
+}
+
 /// The Settings tab's rows for how a `method` request connects, in a 3-column grid: each
 /// kind gets what its client uses and no more.
 /// `method` "*" has every kind's rows, for a folder or an environment. `mark` goes after
@@ -7838,6 +7879,7 @@ fn connection_rows(
             s.follow_redirects,
             egui::DragValue::new(&mut s.max_redirects).range(1..=50),
         );
+        number_hint(ui, None, 1, 50, "");
         ui.end_row();
     }
 
@@ -7921,8 +7963,53 @@ fn connection_rows(
             })
             .custom_parser(|t| t.trim().trim_end_matches("ms").trim().parse().ok()),
     );
-    grid_hint(ui, hint);
+    number_hint(ui, Some(hint), 0, 3_600_000, "ms");
     ui.end_row();
+
+    if SettingRows::pings(method) {
+        setting_label(ui, t("Ping interval"), &["ping_interval_ms"], mark);
+        ui.add(
+            egui::DragValue::new(&mut s.ping_interval_ms)
+                .range(0..=3_600_000)
+                .speed(100)
+                .custom_formatter(|v, _| match v {
+                    0.0 => t("Off").to_owned(),
+                    v => format!("{v} ms"),
+                })
+                .custom_parser(|t| t.trim().trim_end_matches("ms").trim().parse().ok()),
+        );
+        number_hint(
+            ui,
+            Some(t(
+                "A Ping this often, to find a connection that dropped without a word",
+            )),
+            0,
+            3_600_000,
+            "ms",
+        );
+        ui.end_row();
+
+        setting_label(ui, t("Pong timeout"), &["pong_timeout_ms"], mark);
+        ui.add_enabled(
+            s.ping_interval_ms > 0,
+            egui::DragValue::new(&mut s.pong_timeout_ms)
+                .range(0..=3_600_000)
+                .speed(100)
+                .custom_formatter(|v, _| match v {
+                    0.0 => t("Same as ping interval").to_owned(),
+                    v => format!("{v} ms"),
+                })
+                .custom_parser(|t| t.trim().trim_end_matches("ms").trim().parse().ok()),
+        );
+        number_hint(
+            ui,
+            Some(t("A connection whose Pong takes longer has dropped")),
+            0,
+            3_600_000,
+            "ms",
+        );
+        ui.end_row();
+    }
 
     // A connection that stays open, which a request/response or a gRPC call doesn't.
     if ws || sse || mqtt {
@@ -7932,18 +8019,32 @@ fn connection_rows(
             &["reconnect_attempts"],
             mark,
         );
-        ui.add(
-            egui::DragValue::new(&mut s.reconnect_attempts)
-                .range(0..=100)
-                .custom_formatter(|v, _| match v {
-                    0.0 => t("Never").to_owned(),
-                    v => v.to_string(),
-                }),
-        );
-        grid_hint(
-            ui,
-            t("In a row, when the connection ends without Disconnect"),
-        );
+        let choices = forms::reconnect_choices();
+        let at = forms::reconnect_choice(s.reconnect_attempts);
+        let limited = at == 1;
+        ui.horizontal(|ui| {
+            combo("reconnect")
+                .selected_text(choices[at].0)
+                .show_ui(ui, |ui| {
+                    for (ix, (name, n)) in choices.into_iter().enumerate() {
+                        if ui.selectable_label(ix == at, name).clicked() && ix != at {
+                            s.reconnect_attempts = n;
+                        }
+                    }
+                });
+            if limited {
+                ui.add(
+                    egui::DragValue::new(&mut s.reconnect_attempts)
+                        .range(1..=model::RECONNECT_MAX)
+                        .suffix(format!(" {}", t("times"))),
+                );
+            }
+        });
+        let about = t("In a row, when the connection ends without Disconnect");
+        match limited {
+            true => number_hint(ui, Some(about), 1, model::RECONNECT_MAX.into(), ""),
+            false => grid_hint(ui, about),
+        };
         ui.end_row();
 
         setting_label(
@@ -7964,6 +8065,7 @@ fn connection_rows(
                 })
                 .custom_parser(|t| t.trim().trim_end_matches("ms").trim().parse().ok()),
         );
+        number_hint(ui, None, 0, 600_000, "ms");
         ui.end_row();
     }
 
@@ -8035,7 +8137,13 @@ fn connection_rows(
                 })
                 .custom_parser(|t| t.trim().trim_end_matches("MB").trim().parse().ok()),
         );
-        grid_hint(ui, t("A larger message received is an error"));
+        number_hint(
+            ui,
+            Some(t("A larger message received is an error")),
+            0,
+            256,
+            "MB",
+        );
         ui.end_row();
     }
 
@@ -13089,7 +13197,7 @@ mod ui_tests {
         assert!(field(&h).accesskit_node().is_disabled());
         h.get_by_label("Use MQTT 5.0").click();
         h.run();
-        assert!(draft(&h).mqtt.v5 && !field(&h).accesskit_node().is_disabled());
+        assert!(draft(&h).settings.mqtt_v5 && !field(&h).accesskit_node().is_disabled());
         // As wide as asked: the grid once squeezed it to 40 px.
         assert!(field(&h).rect().width() >= 240.0, "{:?}", field(&h).rect());
 
@@ -13102,8 +13210,12 @@ mod ui_tests {
         // Below the fold of a long tab: by accessibility rather than a pointer.
         h.get_by_label("Reset to defaults").click_accesskit();
         h.run();
-        let m = &draft(&h).mqtt;
-        assert!(!m.v5 && m.topics.len() == 1, "{m:?}");
+        let d = draft(&h);
+        assert!(
+            !d.settings.mqtt_v5 && d.mqtt.topics.len() == 1,
+            "{:?}",
+            d.mqtt
+        );
         assert!(
             button(&h, "Reset to defaults")
                 .accesskit_node()
@@ -16027,11 +16139,8 @@ mod ui_tests {
         h.run();
         h.get_by_label("v2").click();
         h.run();
-        let want = model::SocketIo {
-            path: "/rt".into(),
-            v2: true,
-        };
-        assert_eq!(draft(&h).socketio, want);
+        let s = &draft(&h).settings;
+        assert_eq!((s.sio_path.as_str(), s.sio_v2), ("/rt", true));
         shot(&mut h, "68-socketio-settings");
         // Where the payload is typed, it says v2 sends none.
         h.get_by_label("Auth payload").click();
@@ -16484,8 +16593,10 @@ mod ui_tests {
     #[test]
     fn mqtt_5_publishes_user_properties() {
         let mut h = mqtt_request("mqtt5", apitool_core::mqtt::tests::broker_v5());
-        let m = &mut h.state_mut().wb.open.as_mut().unwrap().draft.mqtt;
-        (m.client_id, m.v5, m.topic) = ("tester".into(), true, "cmd".into());
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        d.settings.mqtt_v5 = true;
+        let m = &mut d.mqtt;
+        (m.client_id, m.topic) = ("tester".into(), "cmd".into());
         let mut off = KeyValue::new("off", "x");
         off.enabled = false;
         m.user_properties = vec![KeyValue::new("from", "{{device}}"), off];

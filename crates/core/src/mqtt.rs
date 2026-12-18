@@ -453,7 +453,7 @@ fn connect(req: &Request, net: &Network, route: &Route) -> Result<(Client, Event
         return Err("+ and # are for subscribing; a last will goes to one topic".into());
     }
     let will_extras = !m.will_content_type.is_empty() || m.will_expiry_secs > 0;
-    if !m.v5 && !will.is_empty() && will_extras {
+    if !req.settings.mqtt_v5 && !will.is_empty() && will_extras {
         return Err("the will's content type and expiry need MQTT 5.0".into());
     }
     let transport = match wire {
@@ -462,7 +462,7 @@ fn connect(req: &Request, net: &Network, route: &Route) -> Result<(Client, Event
         Wire::Ws => Transport::Ws,
         Wire::Wss => Transport::wss_with_config(tls(&req.url)?),
     };
-    let keep_alive = Duration::from_secs(m.keep_alive_secs.into());
+    let keep_alive = Duration::from_secs(req.settings.mqtt_keep_alive_secs.into());
     let max = req.settings.max_message(MAX_PACKET);
     // As for an HTTP request: its own timeout, else the network settings'. rumqttc counts
     // whole seconds.
@@ -470,10 +470,10 @@ fn connect(req: &Request, net: &Network, route: &Route) -> Result<(Client, Event
         0 => net.timeout_secs.max(1),
         ms => ms.div_ceil(1000),
     };
-    if m.v5 {
+    if req.settings.mqtt_v5 {
         let mut o = v5::MqttOptions::new(id, address, port);
         o.set_keep_alive(keep_alive)
-            .set_clean_start(m.clean_session)
+            .set_clean_start(req.settings.mqtt_clean_session)
             .set_max_packet_size(Some(u32::try_from(max).unwrap_or(u32::MAX)))
             .set_connection_timeout(wait)
             .set_transport(transport);
@@ -497,7 +497,7 @@ fn connect(req: &Request, net: &Network, route: &Route) -> Result<(Client, Event
         }
         // In v5 a session ends with the connection unless it's given a lifetime; "keep
         // the session" means what it does in 3.1.1: until the broker forgets it.
-        if !m.clean_session {
+        if !req.settings.mqtt_clean_session {
             o.set_session_expiry_interval(Some(u32::MAX));
         }
         if let Some((user, password)) = login {
@@ -508,7 +508,7 @@ fn connect(req: &Request, net: &Network, route: &Route) -> Result<(Client, Event
     }
     let mut o = rumqttc::MqttOptions::new(id, address, port);
     o.set_keep_alive(keep_alive)
-        .set_clean_session(m.clean_session)
+        .set_clean_session(req.settings.mqtt_clean_session)
         .set_max_packet_size(max, max)
         .set_transport(transport);
     if let Some(p) = proxy {
@@ -998,9 +998,12 @@ pub mod tests {
                 username: "u".into(),
                 password: "p".into(),
             },
+            settings: crate::model::Settings {
+                mqtt_v5: v5,
+                ..Default::default()
+            },
             mqtt: Mqtt {
                 client_id: "tester".into(),
-                v5,
                 topics: vec![
                     Topic {
                         filter: "a/#".into(),
@@ -1041,7 +1044,7 @@ pub mod tests {
             .block_on(crate::net::build_client(net.clone()))
             .unwrap()
             .route;
-        let v5 = req.mqtt.v5;
+        let v5 = req.settings.mqtt_v5;
         let properties = match v5 {
             true => vec![("unit".to_owned(), "°C".to_owned())],
             false => Vec::new(),
