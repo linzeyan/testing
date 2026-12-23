@@ -76,6 +76,34 @@ pub(crate) fn named(
         .test_support()
 }
 
+/// A cell for a number that grows, as wide as the widest of `most` whatever the digits
+/// (some fonts' differ in width), so what follows it stays where it is.
+pub(crate) fn steady(most: &[&str]) -> Div {
+    let digit = |c: char| c.is_ascii_digit();
+    let widths = (most.iter())
+        .flat_map(|text| (0..=9).map(move |d| text.replace(digit, &d.to_string())))
+        .map(|text| div().h_0().overflow_hidden().invisible().child(text));
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .whitespace_nowrap()
+        .children(widths)
+}
+
+/// A dot over the last letter of the label it's a child of (which is `relative`): beside
+/// the text it widened a tab as it came, and moved the ones after it. The tab bar clips
+/// each tab to its text's width and 2 px above it.
+pub(crate) fn corner_dot(color: gpui_kit::Hsla) -> Div {
+    div()
+        .absolute()
+        .top(px(-2.))
+        .right_0()
+        .size(px(5.))
+        .rounded_full()
+        .bg(color)
+}
+
 /// A hover note, its text named for what reads it out.
 pub(crate) fn tip(
     text: impl Into<SharedString>,

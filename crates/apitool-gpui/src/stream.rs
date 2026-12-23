@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use apitool_core::http::{minify_json, pretty_json};
@@ -8,17 +9,19 @@ use apitool_core::stream::event_with;
 use apitool_core::workbench::editor::{composes, streams};
 use apitool_core::workbench::palette::{ORANGE, event_badge};
 use apitool_core::workbench::text::{UTC_OFFSET, clock, human_size, pretty_event};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv::KvTable;
+use crate::response::{named, steady};
 use crate::theme;
 use crate::window::{ApiWindow, Bench};
 
@@ -579,12 +582,15 @@ impl ApiWindow {
                 .items_center()
                 .gap_1()
                 .child(div().size(px(8.)).rounded_full().bg(cx.theme().success))
-                .child(tf("Connected {} s", &[&secs])),
+                .child(
+                    steady(&[&tf("Connected {} s", &[&"0000"])])
+                        .child(tf("Connected {} s", &[&secs])),
+                ),
             false => div().text_color(muted).child(t("Not connected").to_owned()),
         };
         let counted = match filtered {
-            true => tf("· {} of {} events", &[&shown, &total]),
-            false => tf("· {} events", &[&total]),
+            true => tf("{} of {} events", &[&shown, &total]),
+            false => tf("{} events", &[&total]),
         };
         let direction = |id: &'static str, dir: bool, icon: IconName, label: &'static str| {
             let on = received == Some(dir);
@@ -607,7 +613,13 @@ impl ApiWindow {
             .gap_2()
             .text_sm()
             .child(state)
-            .child(div().text_color(muted).child(counted))
+            .child(
+                named("stream-count", counted)
+                    .flex_1()
+                    .min_w(px(86.))
+                    .truncate()
+                    .text_color(muted),
+            )
             .child(
                 Button::new("stream-clear")
                     .ghost()
@@ -621,7 +633,6 @@ impl ApiWindow {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1())
             .child(direction(
                 "sent-only",
                 false,
@@ -637,12 +648,14 @@ impl ApiWindow {
             .child(
                 div()
                     .w(px(160.))
+                    .min_w(px(90.))
                     .child(Input::new(&self.streams.filter.input).small()),
             );
 
         let this = cx.entity().downgrade();
         let picked = selected.as_ref().map(|(n, _)| *n);
         let mono = cx.theme().mono_font_family.clone();
+        let even_digits = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
         let list = uniform_list("stream-log", count, move |range, _, cx| {
             let log = log.lock().unwrap();
             let muted = cx.theme().muted_foreground;
@@ -683,6 +696,7 @@ impl ApiWindow {
                                 div()
                                     .id(("stream-at", n as usize))
                                     .flex_none()
+                                    .font_features(even_digits.clone())
                                     .text_color(muted)
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tf("+{} s after connecting", &[&since]))
@@ -968,7 +982,36 @@ impl ApiWindow {
                     }),
             );
         }
-        side = side.child(self.saved_messages(cx));
+        // Greyed until it looks like JSON rather than on a row that came and went: the log
+        // under it moved as a message was typed.
+        let json = c.text.trim_start().starts_with(['{', '[']);
+        let tool = |id: &'static str, icon: Lucide, name: &'static str, pretty: bool| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip(name)
+                .disabled(!json)
+                .on_click(cx.listener(move |this, _, window, cx| this.reformat(pretty, window, cx)))
+        };
+        side = side.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(tool(
+                    "compose-beautify",
+                    Lucide::WandSparkles,
+                    t("Beautify"),
+                    true,
+                ))
+                .child(tool(
+                    "compose-minify",
+                    Lucide::Minimize2,
+                    t("Minify"),
+                    false,
+                ))
+                .child(self.saved_messages(cx)),
+        );
         let reading = (self.wb.stream.as_ref()).is_some_and(|s| s.selected.is_some());
         let tall = if reading { 44. } else { 88. };
         col = col.child(
@@ -983,31 +1026,6 @@ impl ApiWindow {
                 )
                 .child(side),
         );
-        if c.text.trim_start().starts_with(['{', '[']) {
-            col = col.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("compose-beautify")
-                            .ghost()
-                            .xsmall()
-                            .label(t("Beautify"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reformat(true, window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("compose-minify")
-                            .ghost()
-                            .xsmall()
-                            .label(t("Minify"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reformat(false, window, cx)),
-                            ),
-                    ),
-            );
-        }
         if !c.error.is_empty() {
             col = col.child(
                 div()

@@ -18,6 +18,7 @@ use crate::auth::{AuthEvent, AuthForm};
 use crate::docs_tab::{DocsEvent, DocsForm};
 use crate::kv::{KvEvent, KvTable};
 use crate::req_settings::{SettingsEvent, SettingsForm};
+use crate::response::corner_dot;
 use crate::scripts::{ScriptsEvent, ScriptsForm};
 use crate::theme;
 use crate::window::ApiWindow;
@@ -220,9 +221,6 @@ impl ApiWindow {
             div()
                 .id(id)
                 .role(Role::Button)
-                .flex()
-                .items_center()
-                .gap_1()
                 .px_2()
                 .py_1()
                 .rounded(cx.theme().radius)
@@ -230,10 +228,12 @@ impl ApiWindow {
                 .cursor_pointer()
                 .when(lit, |c| c.bg(cx.theme().secondary).font_semibold())
                 .when(!lit, |c| c.text_color(muted))
-                .child(label)
-                .when(unsaved, |c| {
-                    c.child(div().size(px(6.)).rounded_full().bg(theme::color(ORANGE)))
-                })
+                .child(
+                    div()
+                        .relative()
+                        .child(label)
+                        .when(unsaved, |c| c.child(corner_dot(theme::color(ORANGE)))),
+                )
         };
         let folders = self.wb.folders.iter().enumerate().map(|(i, ed)| {
             let label = match ed.dir.parent() == Some(&collections) {

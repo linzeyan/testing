@@ -1,6 +1,6 @@
 use apitool_core::i18n::{t, tf};
 use apitool_core::workbench::palette::{ORANGE, RED};
-use apitool_core::workbench::response::{LIVE_FILTER_MAX, remember};
+use apitool_core::workbench::response::{LIVE_FILTER_MAX, count_room, remember};
 use apitool_core::workbench::tabs::RespTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::*;
 
-use crate::response::{View, named, tip, view, view_mut};
+use crate::response::{View, named, steady, tip, view, view_mut};
 use crate::theme;
 use crate::window::ApiWindow;
 
@@ -326,7 +326,7 @@ impl ApiWindow {
                     2,
                     cx,
                 ))
-                .children(count)
+                .child(steady(&[&count_room(f.hits.len()), t("bad pattern")]).children(count))
                 .child(prev)
                 .child(next)
                 .child(

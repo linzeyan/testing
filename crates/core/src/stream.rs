@@ -2,6 +2,8 @@
 //! Both go through the shared reqwest client, so proxy/PAC/CA/client-certificate
 //! settings apply as for plain HTTP.
 
+use std::time::{Duration, Instant};
+
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::ACCEPT;
 use reqwest_websocket::{CloseCode, Message, Upgrade};
@@ -108,10 +110,8 @@ pub async fn connect(
                     return emit(Event::Error(crate::i18n::tf("Network settings: {}", &[&e])));
                 }
             };
-            let (tries, every) = (
-                req.settings.reconnect_attempts,
-                req.settings.reconnect_every(),
-            );
+            let tries = req.settings.reconnect_attempts;
+            let waits = std::sync::Mutex::new(Waits::new(&req.settings));
             let (mut text, mut tried, mut last_id) = (text, 0, String::new());
             loop {
                 // How it ended waits until it's known whether the connection opens again:
@@ -123,6 +123,7 @@ pub async fn connect(
                     e => {
                         if matches!(e, Event::Open(_)) {
                             opened.store(true, std::sync::atomic::Ordering::Relaxed);
+                            waits.lock().unwrap().opened();
                         }
                         emit(e)
                     }
@@ -157,8 +158,9 @@ pub async fn connect(
                     Event::Closed(why) | Event::Error(why) => why.as_str(),
                     _ => "",
                 };
-                emit(Event::Info(reconnecting(why, tried, tries, every)));
-                tokio::time::sleep(every).await;
+                let wait = waits.lock().unwrap().again();
+                emit(Event::Info(reconnecting(why, tried, tries, wait)));
+                tokio::time::sleep(wait).await;
                 if (ws || sio) && text.is_closed() {
                     return emit(Event::Closed("disconnected".into()));
                 }
@@ -167,9 +169,60 @@ pub async fn connect(
     }
 }
 
+/// How long one session waits before each time it connects again.
+pub struct Waits {
+    every: Duration,
+    most: Duration,
+    backoff: bool,
+    /// How many times in a row the wait has doubled.
+    grown: u32,
+    last: Duration,
+    opened: Option<Instant>,
+}
+
+impl Waits {
+    pub fn new(s: &crate::model::Settings) -> Self {
+        Self {
+            every: s.reconnect_every(),
+            most: s.reconnect_most(),
+            backoff: s.reconnect_backoff,
+            grown: 0,
+            last: Duration::ZERO,
+            opened: None,
+        }
+    }
+
+    /// A connection opened. That alone doesn't start the waits over: a server that takes
+    /// connections only to drop them is in trouble too. One that outlasts the wait before
+    /// it does.
+    pub fn opened(&mut self) {
+        self.opened = Some(Instant::now());
+    }
+
+    /// How long to wait this time.
+    pub fn again(&mut self) -> Duration {
+        if !self.backoff {
+            return self.every;
+        }
+        if (self.opened.take()).is_some_and(|at| at.elapsed() >= self.last) {
+            self.grown = 0;
+        }
+        self.last = backed_off(self.every, self.most, self.grown, crate::fake::below(501));
+        self.grown += 1;
+        self.last
+    }
+}
+
+/// `every` doubled `grown` times, `most` at most, less `cut` thousandths of it.
+fn backed_off(every: Duration, most: Duration, grown: u32, cut: u64) -> Duration {
+    let full = every.saturating_mul(1 << grown.min(20)).min(most);
+    let ms = full.as_millis() as u64;
+    Duration::from_millis(ms - ms * cut / 1000)
+}
+
 /// What the log says between a connection that ended and the next attempt.
-pub fn reconnecting(why: &str, tried: u32, tries: u32, every: std::time::Duration) -> String {
-    let secs = every.as_secs_f32();
+pub fn reconnecting(why: &str, tried: u32, tries: u32, wait: Duration) -> String {
+    let secs = wait.as_secs_f32();
     match tries {
         crate::model::RECONNECT_ALWAYS => {
             format!("{why}; reconnecting in {secs} s (attempt {tried})")
@@ -1102,6 +1155,102 @@ pub mod tests {
                 Event::Closed("disconnected".into()),
             ]
         );
+    }
+
+    /// 0.164.1 feedback: 「reconnect 嘗試 還要可以選有 jitter的 避免服務器有問題 短時間一直做
+    /// 無效的重連」. The wait doubles to a minute, or stays at an interval longer than
+    /// that, and the random cut takes at most half: never next to no wait at all.
+    #[test]
+    fn regression_fb20261223c_backing_off_doubles_to_a_minute_and_keeps_half() {
+        let secs = |every: u32, cut: u64| {
+            let s = crate::model::Settings {
+                reconnect_interval_ms: every * 1000,
+                ..Default::default()
+            };
+            let wait = |grown| backed_off(s.reconnect_every(), s.reconnect_most(), grown, cut);
+            [0, 1, 2, 3, 4, 40].map(|grown| wait(grown).as_secs_f32())
+        };
+        assert_eq!(secs(5, 0), [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]);
+        assert_eq!(secs(5, 500), [2.5, 5.0, 10.0, 20.0, 30.0, 30.0]);
+        assert_eq!(secs(90, 0), [90.0; 6]);
+    }
+
+    /// The same feedback: a server in trouble may well take connections, only to drop
+    /// them. Those don't start the waits over, or it would be asked again every interval;
+    /// a connection that lasted does.
+    #[test]
+    fn regression_fb20261223c_a_connection_dropped_at_once_does_not_start_the_waits_over() {
+        let every = Duration::from_secs(8);
+        let mut waits = Waits::new(&crate::model::Settings {
+            reconnect_interval_ms: 8000,
+            reconnect_backoff: true,
+            ..Default::default()
+        });
+        for full in [every, every * 2, every * 4] {
+            waits.opened();
+            let wait = waits.again();
+            assert!(wait >= full / 2 && wait <= full, "{wait:?} of {full:?}");
+        }
+        waits.opened = Instant::now().checked_sub(waits.last);
+        assert!(waits.again() <= every);
+
+        let mut same = Waits::new(&crate::model::Settings::default());
+        assert_eq!([same.again(), same.again()], [Duration::from_secs(5); 2]);
+    }
+
+    /// The waits a stream's log names, in ms, of a server that isn't there.
+    fn waits_logged(method: &str, url: String) -> Vec<f32> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = crate::net::Network {
+            proxy: crate::net::ProxyMode::None,
+            ..Default::default()
+        };
+        let clients = rt.block_on(crate::net::build_client(net.clone())).unwrap();
+        let req = Request {
+            method: method.into(),
+            url,
+            settings: crate::model::Settings {
+                reconnect_attempts: 3,
+                reconnect_interval_ms: 40,
+                reconnect_backoff: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_tx, rx) = mpsc::unbounded_channel::<Frame>();
+        let (_mqtt, mqtt_rx) = mpsc::unbounded_channel();
+        let (_nats, nats_rx) = mpsc::unbounded_channel();
+        let waits = std::sync::Mutex::new(Vec::new());
+        rt.block_on(connect(&clients, net, req, rx, mqtt_rx, nats_rx, |e| {
+            if let Event::Info(text) = e {
+                let secs = text.rsplit("reconnecting in ").next().unwrap();
+                let secs: f32 = secs.split(' ').next().unwrap().parse().unwrap();
+                waits.lock().unwrap().push(secs * 1000.0);
+            }
+        }));
+        waits.into_inner().unwrap()
+    }
+
+    /// The same feedback, on the connections themselves: each says how long it waits.
+    #[test]
+    fn regression_fb20261223c_streams_and_mqtt_back_off_when_the_server_is_gone() {
+        let port = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap().port()
+        };
+        for (method, scheme) in [("WS", "ws"), ("SSE", "http"), ("MQTT", "mqtt")] {
+            let waits = waits_logged(method, format!("{scheme}://127.0.0.1:{port}"));
+            assert_eq!(waits.len(), 3, "{method}: {waits:?}");
+            for (wait, full) in waits.iter().zip([40.0, 80.0, 160.0]) {
+                assert!(
+                    (full / 2.0..=full).contains(wait),
+                    "{method}: {waits:?}, {wait} of {full}"
+                );
+            }
+        }
     }
 
     /// Disconnect pressed while waiting to reconnect ends the session there: it used to

@@ -764,6 +764,13 @@ impl SettingsForm {
             let label = self.label(t("Reconnection interval"), &["reconnect_interval_ms"], cx);
             let h = self.number_hint("reconnect_interval_ms", None, cx);
             rows.push(self.row("reconnect-interval", label, field, h));
+
+            let on = s.reconnect_backoff;
+            let set = |this: &mut Self, on| this.edit(|s| s.reconnect_backoff = on);
+            let field = self.check("reconnect-backoff", on, off, set, cx);
+            let label = self.label(t("Back off with jitter"), &["reconnect_backoff"], cx);
+            let h = hint(&forms::backoff_hint(&s), cx);
+            rows.push(self.row("reconnect-backoff", label, field, h));
         }
 
         // MQTT's TLS is the network settings' as they are.

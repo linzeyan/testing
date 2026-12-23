@@ -175,8 +175,8 @@ MQTT：
   與加密套件；WebSocket 與 Socket.IO 的交握逾時；SSE 等待串流開始的時間；gRPC 的期限（也以
   `grpc-timeout` 告知伺服器）與在回應中列出預設值欄位；MQTT 的連線逾時；以及 WebSocket、
   Socket.IO、gRPC、MQTT 可接收的訊息大小上限。WebSocket、Socket.IO、SSE、MQTT 的連線若不是按
-  「中斷連線」而結束，可依設定的次數與間隔連續重新連線：SSE 會以 `Last-Event-ID` 送出最後的事件
-  ID，MQTT 會重新訂閱主題。
+  「中斷連線」而結束，可依設定的次數與間隔連續重新連線，也可以改成每次把間隔加倍並加上
+  jitter：SSE 會以 `Last-Event-ID` 送出最後的事件 ID，MQTT 會重新訂閱主題。
 - 每種請求只顯示用得到的分頁；開啟另一種請求時，會從它的第一個分頁開始，而不是停在上一個請求所在的分頁。
   GraphQL 一開就是查詢（Query）；WebSocket 與 SSE 沒有 Body
   （交握只是一般的 GET），且與 Socket.IO、MQTT 一樣沒有腳本、Vars、Asserts（串流不會執行它們）；

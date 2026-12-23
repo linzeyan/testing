@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::response::named;
+use crate::response::{corner_dot, named};
 use crate::stream::{Field, slot};
 use crate::theme;
 use crate::window::ApiWindow;
@@ -361,9 +361,6 @@ impl ApiWindow {
                     div()
                         .id("capture-chip")
                         .role(Role::Button)
-                        .flex()
-                        .items_center()
-                        .gap_1()
                         .px_2()
                         .py_1()
                         .rounded(cx.theme().radius)
@@ -371,8 +368,12 @@ impl ApiWindow {
                         .cursor_pointer()
                         .when(lit, |c| c.bg(cx.theme().secondary).font_semibold())
                         .when(!lit, |c| c.text_color(muted))
-                        .when(live, |c| c.child(dot(GREEN)))
-                        .child(t("Capture"))
+                        .child(
+                            div()
+                                .relative()
+                                .child(t("Capture"))
+                                .when(live, |c| c.child(corner_dot(theme::color(GREEN)))),
+                        )
                         .on_click(cx.listener(|this, _, w, cx| this.show_capture(w, cx)))
                         .test_support(),
                 )
@@ -1087,21 +1088,21 @@ impl ApiWindow {
             .child(pick("capture-conns", t("Connections"), true).tooltip(t(
                 "Every TCP and UDP connection the OS lists, by process: no proxy needed, no byte counts",
             )));
-        bar = match conns {
-            true => {
-                let listed = view.conns.list.as_ref().and_then(|l| l.as_ref().ok());
-                bar.child(
-                    div()
-                        .text_color(muted)
-                        .child(tf("{} connections", &[&listed.map_or(0, Vec::len)])),
-                )
-            }
-            false => bar
-                .child(
-                    div()
-                        .text_color(muted)
-                        .child(tf("{} flows", &[&view.flows.with(<[_]>::len)])),
-                )
+        let listed = view.conns.list.as_ref().and_then(|l| l.as_ref().ok());
+        let count = match conns {
+            true => tf("{} connections", &[&listed.map_or(0, Vec::len)]),
+            false => tf("{} flows", &[&view.flows.with(<[_]>::len)]),
+        };
+        bar = bar.child(
+            div()
+                .flex_1()
+                .min_w(px(86.))
+                .truncate()
+                .text_color(muted)
+                .child(count),
+        );
+        if !conns {
+            bar = bar
                 .child(
                     Button::new("capture-clear")
                         .ghost()
@@ -1124,11 +1125,12 @@ impl ApiWindow {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.ask_export_har(window, cx)),
                         ),
-                ),
-        };
-        bar = bar.child(div().flex_1()).child(
+                );
+        }
+        bar = bar.child(
             div()
                 .w(px(200.))
+                .min_w(px(90.))
                 .child(Input::new(&self.capture_ui.filter.input).small()),
         );
         let list = match conns {

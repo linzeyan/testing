@@ -216,23 +216,27 @@ impl ApiWindow {
         let secs = view.secs;
         let s = stats.lock().unwrap();
         let elapsed = s.elapsed().as_secs_f64();
-        if on {
-            let done = (elapsed / secs as f64).clamp(0., 1.) as f32;
-            pane = pane.child(
-                div()
-                    .h(px(6.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(done))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    ),
-            );
-        }
+        // Kept once done: gone, the numbers under it jumped up as they were read.
+        let done = match on {
+            true => (elapsed / secs as f64).clamp(0., 1.) as f32,
+            false => 1.,
+        };
+        pane = pane.child(
+            div()
+                .id("load-progress")
+                .flex_none()
+                .h(px(6.))
+                .w_full()
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(done))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                ),
+        );
         let errors = s.error_count();
         let mut rows = vec![
             (t("Requests").to_owned(), s.count.to_string()),

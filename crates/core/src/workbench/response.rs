@@ -98,11 +98,21 @@ impl Find {
         if self.error.is_some() || self.query.is_empty() {
             return None;
         }
-        let n = self.hits.len();
-        let more = if n == MAX_HITS { "+" } else { "" };
-        let at = if n == 0 { 0 } else { self.current + 1 };
-        Some(format!("{at}/{n}{more}"))
+        Some(hit_count(self.current, self.hits.len()))
     }
+}
+
+/// "2/3" for the second of three hits, "0/0" for none, "1/10000+" past `MAX_HITS`.
+pub fn hit_count(current: usize, hits: usize) -> String {
+    let more = if hits == MAX_HITS { "+" } else { "" };
+    format!("{}/{hits}{more}", (current + 1).min(hits))
+}
+
+/// As long as `hit_count` gets while stepping through so many hits, or through a few
+/// thousand: with this much room kept, the buttons after it stay where they are.
+pub fn count_room(hits: usize) -> String {
+    let more = if hits == MAX_HITS { "+" } else { "" };
+    format!("{hits:0>4}/{hits:0>4}{more}")
 }
 
 /// Enough to step through: one letter in a 16 MiB body would otherwise keep millions of

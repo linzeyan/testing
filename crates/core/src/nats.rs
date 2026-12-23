@@ -6,6 +6,7 @@
 //! settings don't apply, as they do for MQTT. TLS is the network settings' as for https.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer, kv};
@@ -139,12 +140,15 @@ pub async fn session(
                 async_nats::Event::Disconnected => {
                     connected = false;
                     let every = req.settings.reconnect_every().as_secs_f32();
-                    emit(Event::Info(match tries {
-                        crate::model::RECONNECT_ALWAYS => {
-                            format!("disconnected; reconnecting every {every} s")
-                        }
-                        _ => format!("disconnected; reconnecting every {every} s, up to {tries} times"),
-                    }));
+                    let wait = match req.settings.reconnect_backoff {
+                        true => format!("in up to {every} s, then less and less often"),
+                        false => format!("every {every} s"),
+                    };
+                    let most = match tries {
+                        crate::model::RECONNECT_ALWAYS => String::new(),
+                        _ => format!(", up to {tries} times"),
+                    };
+                    emit(Event::Info(format!("disconnected; reconnecting {wait}{most}")));
                 }
                 async_nats::Event::ClientError(async_nats::ClientError::MaxReconnects)
                 | async_nats::Event::Closed => {
@@ -172,7 +176,8 @@ async fn connect(
         0 => Duration::from_secs(net.timeout_secs.max(1)),
         ms => Duration::from_millis(ms),
     };
-    let every = req.settings.reconnect_every();
+    let waits = Arc::new(Mutex::new(crate::stream::Waits::new(&req.settings)));
+    let opens = waits.clone();
     let dialed = std::sync::atomic::AtomicBool::new(false);
     let name = if req.settings.nats_name.is_empty() {
         "apitool"
@@ -185,11 +190,14 @@ async fn connect(
         .request_timeout(Some(wait))
         .reconnect_delay_callback(move |_| {
             match dialed.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                true => every,
+                true => waits.lock().unwrap().again(),
                 false => Duration::ZERO,
             }
         })
         .event_callback(move |event| {
+            if let async_nats::Event::Connected = event {
+                opens.lock().unwrap().opened();
+            }
             let events = events.clone();
             async move {
                 let _ = events.send(event);
@@ -998,6 +1006,49 @@ pub mod tests {
         let (_tx, events) = start(req);
         let open = events.recv_timeout(Duration::from_secs(3));
         assert!(matches!(open, Ok(Event::Open(_))), "{open:?}");
+    }
+
+    /// 0.164.1 feedback: 「reconnect 嘗試 還要可以選有 jitter的」. async-nats asks for each
+    /// wait itself; a server that takes the connection and drops it is asked less and
+    /// less often too.
+    #[test]
+    fn regression_fb20261223c_reconnecting_backs_off() {
+        use std::time::Instant;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (dialed_tx, dialed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, mut s) in listener.incoming().flatten().enumerate() {
+                let _ = dialed_tx.send(Instant::now());
+                if n > 0 {
+                    continue;
+                }
+                let info = r#"INFO {"server_id":"T","server_name":"t","version":"2.12.0","host":"127.0.0.1","port":4222,"max_payload":1048576,"proto":1}"#;
+                write!(s, "{info}\r\n").unwrap();
+                let mut input = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while !line.starts_with("PING") {
+                    line.clear();
+                    input.read_line(&mut line).unwrap();
+                }
+                s.write_all(b"PONG\r\n").unwrap();
+            }
+        });
+        let mut req = request(port, &[]);
+        let s = &mut req.settings;
+        (s.reconnect_attempts, s.reconnect_interval_ms) = (crate::model::RECONNECT_ALWAYS, 200);
+        s.reconnect_backoff = true;
+        let (_tx, events) = start(req);
+        assert!(matches!(next(&events), Event::Open(_)));
+        let said = "disconnected; reconnecting in up to 0.2 s, then less and less often";
+        assert_eq!(next(&events), Event::Info(said.into()));
+        let at: Vec<Instant> = (0..5)
+            .map(|_| dialed.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, full) in gaps.iter().zip([200, 400, 800, 1600]) {
+            assert!(*gap >= Duration::from_millis(full / 2), "{gaps:?}");
+        }
     }
 
     /// A request waits for its reply and shows it under what was asked, not the inbox.

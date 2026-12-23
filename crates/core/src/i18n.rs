@@ -1663,8 +1663,8 @@ const ZH_TW: &[(&str, &str)] = &[
         "{}Waiting (TTFB) {} ms{}\nDownload {} ms",
         "{}等待（TTFB）{} ms{}\n下載 {} ms",
     ),
-    ("· {} events", "· {} 個事件"),
-    ("· {} of {} events", "· {} 個事件（共 {} 個）"),
+    ("{} events", "{} 個事件"),
+    ("{} of {} events", "{} 個事件（共 {} 個）"),
     ("… and {} more", "…還有 {} 個"),
     ("Start", "開始"),
     // Zoom and shortcut help
@@ -1887,6 +1887,11 @@ const ZH_TW: &[(&str, &str)] = &[
         "連線不是按「中斷連線」而結束時，連續嘗試的次數",
     ),
     ("Reconnection interval", "重新連線間隔"),
+    ("Back off with jitter", "逐次拉長間隔，加上 jitter"),
+    (
+        "Doubles the interval each time in a row, up to {} s, then cuts it at random by up to half: a server in trouble isn't hit again and again",
+        "連續重連時，每次把間隔加倍，最長 {} 秒，再隨機縮短最多一半，伺服器出問題時才不會短時間內一直重連",
+    ),
     ("Limited", "限定次數"),
     ("Always", "一直重連"),
     ("times", "次"),

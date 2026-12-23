@@ -10,7 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::response::{View, named, view_mut};
+use crate::response::{View, named, steady, view_mut};
 use crate::window::ApiWindow;
 
 /// The most pixels a side of a preview gets: GPUI keeps pictures in a texture atlas.
@@ -88,7 +88,8 @@ impl ApiWindow {
                 )
                 .child({
                     let label = tf("Page {} of {}", &[&(page + 1), &pages]);
-                    named("page-label", label)
+                    steady(&[&tf("Page {} of {}", &[&pages, &pages])])
+                        .child(named("page-label", label))
                 })
                 .child(
                     Button::new("page-next")

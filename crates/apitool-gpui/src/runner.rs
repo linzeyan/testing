@@ -15,6 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::response::steady;
 use crate::theme;
 use crate::window::ApiWindow;
 
@@ -598,6 +599,7 @@ impl ApiWindow {
                     )
                 })
             })
+            .child(div().flex_1())
             .child(
                 Checkbox::new("run-failures-only")
                     .label(t("Failures only"))
@@ -609,7 +611,6 @@ impl ApiWindow {
                         this.runner_changed(window, cx);
                     })),
             )
-            .child(div().flex_1())
             .child(
                 Button::new("run-export")
                     .ghost()
@@ -643,10 +644,13 @@ impl ApiWindow {
                     .items_center()
                     .gap_3()
                     .text_sm()
-                    .child(format!("{done}/{}", run.total))
-                    .child(format!("{:.1} s", elapsed.as_secs_f32()))
                     .child(
-                        div()
+                        steady(&[&format!("{0}/{0}", run.total)])
+                            .child(format!("{done}/{}", run.total)),
+                    )
+                    .child(steady(&["000.0 s"]).child(format!("{:.1} s", elapsed.as_secs_f32())))
+                    .child(
+                        steady(&[&tf("{} failed requests", &[&run.total])])
                             .text_color(if failed == 0 { green } else { red })
                             .child(match failed {
                                 1 => t("1 failed request").to_owned(),

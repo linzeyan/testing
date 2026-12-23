@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use apitool_core::appearance::Theme as Look;
 use apitool_core::http::Response;
 use apitool_core::logfile::Level;
+use apitool_core::model::{Body, KeyValue};
 use apitool_core::net::ProxyMode;
 use apitool_core::stream::Event;
 use apitool_core::workbench::dialogs::Dialog;
@@ -840,6 +841,143 @@ fn a_message_open(view: &Entity<ApiWindow>, handle: Handle, cx: &mut TestAppCont
         });
     });
     settle(handle, cx);
+}
+
+/// 0.164.1 feedback: 「websocket 訂閱時 有Connected x s. x events icon，icon 會因為event
+/// 數量已經連線秒數變動而改位置」. Whatever follows a number that changes by itself, or by a
+/// button beside it, stays where it is; so do a tab's neighbours when it gets its dot.
+#[gpui_kit::test]
+fn regression_fb20261223a_what_follows_a_changing_number_stays_put(cx: &mut TestAppContext) {
+    let (handle, view, _) = opened("steady", 1200., 800., cx);
+    a_message_open(&view, handle, cx);
+    let bar = |secs: u64, events: usize, cx: &mut TestAppContext| {
+        update(&view, handle, cx, |v| {
+            let s = v.wb.stream.as_mut().unwrap();
+            s.started = Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap();
+            let mut log = s.log.lock().unwrap();
+            while log.events.len() < events {
+                log.push(Duration::ZERO, Event::In("tick".into()));
+            }
+        });
+        let count = at("stream-count", handle, cx).left();
+        let buttons = ["stream-clear", "sent-only", "received-only"];
+        (count, buttons.map(|id| at(id, handle, cx)))
+    };
+    let before = bar(1, 31, cx);
+    for (secs, events) in [(8, 99), (10, 100), (111, 999), (1000, 1000)] {
+        let now = bar(secs, events, cx);
+        assert_eq!(now, before, "connected {secs} s, {events} events");
+    }
+    update(&view, handle, cx, |v| {
+        v.wb.stream = None;
+        let d = &mut v.wb.open.as_mut().unwrap().draft;
+        (d.method, d.url) = ("GET".into(), "https://example.test/users".into());
+    });
+
+    let steps = |cx: &mut TestAppContext| ["find-prev", "find-next"].map(|id| at(id, handle, cx));
+    put_head(&view, head("text/plain", "a\n".repeat(120)), handle, cx);
+    press("secondary-f", handle, cx);
+    let before = steps(cx);
+    cx.update_window(handle.into(), |_, window, cx| window.input("a", cx))
+        .unwrap();
+    settle(handle, cx);
+    assert_eq!(label("find-count", handle, cx).as_deref(), Some("1/120"));
+    assert_eq!(steps(cx), before, "matches counted");
+    for _ in 0..100 {
+        click("find-next", handle, cx);
+    }
+    assert_eq!(label("find-count", handle, cx).as_deref(), Some("101/120"));
+    assert_eq!(steps(cx), before, "at a longer number");
+
+    let pdf = super::response::pdf_of(&["1 0 0"; 10]);
+    put_head(&view, bytes_head("application/pdf", pdf), handle, cx);
+    let before = at("page-next", handle, cx);
+    for _ in 0..9 {
+        click("page-next", handle, cx);
+    }
+    assert_eq!(at("page-next", handle, cx), before);
+
+    let tabs = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| {
+            (window.elements().into_iter())
+                .filter(|e| e.role() == Some(Role::Tab))
+                .map(|e| e.bounds())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    let before = (tabs(cx), at("request-name", handle, cx));
+    assert!(before.0.len() > 8, "{before:?}");
+    update(&view, handle, cx, |v| {
+        v.wb.open.as_mut().unwrap().draft.pre_request = "f();".into()
+    });
+    assert!(view.read_with(cx, |v, _| v.wb.tab_dirty(0)));
+    let now = (tabs(cx), at("request-name", handle, cx));
+    assert_eq!(now, before, "a tab got its dot");
+    let dot = at(("req-tab-dot", 4usize), handle, cx);
+    let shown = |tab: &Bounds<Pixels>| tab.intersect(&dot) == dot;
+    assert!(now.0.iter().any(shown), "{dot:?} is cut off: {now:?}");
+}
+
+/// 0.164.1 feedback: 「request body如果是很大的JSON 往下捲動 body類型跟 beautify,minify
+/// 會看不到」. The body's type and tools stay in view however far down it one reads. A
+/// form's rows are all reached: the ones past the pane's end were cut off, with nothing
+/// to scroll.
+#[gpui_kit::test]
+fn regression_fb20261223b_the_bodys_type_stays_in_view_down_a_long_body(cx: &mut TestAppContext) {
+    let (handle, view, _) = opened("pinned-tools", 1200., 800., cx);
+    let window = window_rect(1200., 800.);
+    let show = |body: Body, cx: &mut TestAppContext| {
+        update(&view, handle, cx, |v| {
+            v.wb.req_tab = ReqTab::Body;
+            let d = &mut v.wb.open.as_mut().unwrap().draft;
+            (d.method, d.body) = ("POST".into(), body);
+        });
+        settle(handle, cx);
+    };
+    let scroll = |id: ElementId, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.scroll(id, ScrollDelta::Pixels(point(px(0.), px(-100_000.))), cx)
+        })
+        .unwrap();
+        settle(handle, cx);
+    };
+    let kinds = |cx: &mut TestAppContext| at(("body-kind", 0usize), handle, cx);
+
+    let text = format!("[\n{}  0\n]", "  1,\n".repeat(3000));
+    show(Body::Json { text }, cx);
+    let tools =
+        |cx: &mut TestAppContext| ["body-beautify", "body-minify"].map(|id| at(id, handle, cx));
+    let before = (kinds(cx), tools(cx));
+    let editor = view.read_with(cx, |v, _| v.body.text.entity_id());
+    scroll(("input", editor).into(), cx);
+    assert_eq!((kinds(cx), tools(cx)), before);
+
+    let row = |i: usize| KeyValue::new(format!("k{i}"), "v");
+    let fields: Vec<_> = (0..100).map(row).collect();
+    let parts = fields.clone();
+    for body in [Body::Form { fields }, Body::Multipart { parts }] {
+        let form = matches!(body, Body::Form { .. });
+        show(body, cx);
+        let rows = ("body-rows", if form { 3usize } else { 4 });
+        let before = kinds(cx);
+        let last = view.read_with(cx, |v, cx| {
+            let table = if form {
+                &v.body.form
+            } else {
+                &v.body.multipart
+            };
+            table.read(cx).field(Some(99), 0)
+        });
+        assert!(!inside(window, at(("input", last), handle, cx)));
+        scroll(rows.into(), cx);
+        let pane = at(rows, handle, cx);
+        let now = at(("input", last), handle, cx);
+        assert!(inside(pane, now), "{now:?} in {pane:?}");
+        assert_eq!(kinds(cx), before);
+    }
 }
 
 /// 0.163.2 feedback: 「在視窗不夠大的狀況下 點開nats 訊息 會發生重疊」. The opened message

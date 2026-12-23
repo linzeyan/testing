@@ -74,7 +74,10 @@ gpui_kit::assets::icon_assets!(
         Send,
         Rss,
         Waypoints,
-        SquareFunction
+        SquareFunction,
+        WandSparkles,
+        Minimize2,
+        X
     ]
 );
 

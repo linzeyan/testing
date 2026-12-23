@@ -37,8 +37,8 @@ use crate::workbench::envs::ENV_COLORS;
 use crate::workbench::forms::{self, SettingMark, SettingRows};
 use crate::workbench::mcp::{MCP_CLIENTS, mcp_setup};
 use crate::workbench::response::{
-    LIVE_FILTER_MAX, Row, external_type, fold_end, hidden_ranges, json_path_at, remember,
-    time_details, unhide, wrap_rows,
+    LIVE_FILTER_MAX, Row, count_room, external_type, fold_end, hidden_ranges, json_path_at,
+    remember, time_details, unhide, wrap_rows,
 };
 use crate::workbench::runner::RunState;
 use crate::workbench::sidebar::{DropAt, TabMenu, TreeRow, can_drop, drop_at};
@@ -1064,37 +1064,39 @@ impl App {
                     (self.wb.capture_shown, self.wb.runner_shown, self.wb.folder_shown) = (true, false, false);
                 }
                 ui.separator();
-                // Before the path, which pushed it out of sight. A message fades; an error
-                // stays, red, until dismissed or replaced.
-                let (failed, left) = self.wb.status_now();
-                if !self.wb.status.is_empty() && !failed {
-                    ui.label(&self.wb.status);
-                    ui.ctx().request_repaint_after(left);
-                    ui.separator();
-                }
                 if let Some(m) = memory_stats::memory_stats() {
-                    ui.weak(format!("RAM {:.0} MB", mb(m.physical_mem)))
-                        .on_hover_text(format!(
-                            "private {:.0} MB\n{}",
-                            mb(m.virtual_mem),
-                            self.renderer
-                        ));
+                    steady(ui, &["RAM 0000 MB"], |ui| {
+                        ui.weak(format!("RAM {:.0} MB", mb(m.physical_mem)))
+                            .on_hover_text(format!(
+                                "private {:.0} MB\n{}",
+                                mb(m.virtual_mem),
+                                self.renderer
+                            ))
+                    });
                     ui.separator();
                 }
-                // An error has a cell of its own at the right end: beside RAM it read as
-                // part of it. Laid out from the right so it keeps its room and the path
-                // gives way, cut short, instead.
+                // What was done or went wrong has a cell of its own at the right end:
+                // beside RAM an error read as part of it, and a message moved it. Laid out
+                // from the right so it keeps its room and the path gives way, cut short,
+                // instead. A message fades; an error stays, red, until dismissed or replaced.
+                let (failed, left) = self.wb.status_now();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if failed {
-                        if icon_button(ui, icon::X, t("Dismiss"), None)
-                            .on_hover_text(t("Dismiss"))
-                            .clicked()
-                        {
-                            self.wb.status.clear();
+                    if !self.wb.status.is_empty() {
+                        let mut text = RichText::new(&self.wb.status);
+                        let mut dismiss = false;
+                        if failed {
+                            text = text.color(RED);
+                            dismiss = icon_button(ui, icon::X, t("Dismiss"), None)
+                                .on_hover_text(t("Dismiss"))
+                                .clicked();
+                        } else {
+                            ui.ctx().request_repaint_after(left);
                         }
-                        let text = RichText::new(&self.wb.status).color(RED);
                         ui.add(egui::Label::new(text).truncate());
                         ui.separator();
+                        if dismiss {
+                            self.wb.status.clear();
+                        }
                     }
                     let root = self.wb.ws.root.display().to_string();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1633,31 +1635,37 @@ impl App {
                         "Every TCP and UDP connection the OS lists, by process: no proxy needed, no byte counts",
                     ));
                 ui.separator();
-                if *conns_shown {
+                let count = if *conns_shown {
                     let listed = conns.list.as_ref().and_then(|l| l.as_ref().ok());
-                    ui.weak(tf("{} connections", &[&listed.map_or(0, Vec::len)]));
+                    tf("{} connections", &[&listed.map_or(0, Vec::len)])
                 } else {
-                    ui.weak(tf("{} flows", &[&flows.with(<[_]>::len)]));
+                    tf("{} flows", &[&flows.with(<[_]>::len)])
+                };
+                let hint = match *conns_shown {
+                    true => t("Filter by process, address or state"),
+                    false => t("Filter by URL or method"),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let room = ui.available_width() - 160.0;
+                    ui.add(
+                        egui::TextEdit::singleline(filter)
+                            .hint_text(hint)
+                            .desired_width(room.clamp(90.0, 200.0)),
+                    );
+                    if *conns_shown {
+                        count_beside(ui, count);
+                        return;
+                    }
+                    export = icon_button(ui, icon::EXPORT, t("Export as HAR…"), None)
+                        .on_hover_text(t("Export as HAR…"))
+                        .clicked();
                     if icon_button(ui, icon::ERASER, t("Clear"), None)
                         .on_hover_text(t("Clear"))
                         .clicked()
                     {
                         flows.clear();
                     }
-                    export = icon_button(ui, icon::EXPORT, t("Export as HAR…"), None)
-                        .on_hover_text(t("Export as HAR…"))
-                        .clicked();
-                }
-                let hint = match *conns_shown {
-                    true => t("Filter by process, address or state"),
-                    false => t("Filter by URL or method"),
-                };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(filter)
-                            .hint_text(hint)
-                            .desired_width(200.0),
-                    );
+                    count_beside(ui, count);
                 });
             });
             ui.separator();
@@ -1827,22 +1835,20 @@ impl App {
                             ui.separator();
                         }
                         if self.wb.capture_shown || self.wb.capture.is_some() {
-                            if self.wb.capture.as_ref().is_some_and(|c| c.server.is_some()) {
-                                dot(ui, GREEN);
-                            }
+                            let on = self.wb.capture.as_ref().is_some_and(|c| c.server.is_some());
+                            let on = on.then_some(GREEN);
                             show_capture =
-                                tab_label(ui, self.wb.capture_shown, t("Capture"), None).clicked();
+                                tab_label(ui, self.wb.capture_shown, t("Capture"), on).clicked();
                             close_capture = tab_close(ui, t("Close the capture"))
                                 .on_hover_text(t("Stops capturing and drops what it captured"))
                                 .clicked();
                             ui.separator();
                         }
                         if let Some(view) = &self.wb.runner {
-                            if view.run.as_ref().is_some_and(RunState::running) {
-                                ui.spinner();
-                            }
+                            let on = view.run.as_ref().is_some_and(RunState::running);
                             let text = tf("Run: {}", &[&view.title]);
-                            show_runner = tab_label(ui, runner, text, None).clicked();
+                            show_runner =
+                                tab_label(ui, runner, text, on.then_some(GREEN)).clicked();
                             close_runner = tab_close(ui, t("Close the runner"))
                                 .on_hover_text(t("Close the runner"))
                                 .clicked();
@@ -2300,15 +2306,19 @@ impl App {
                             }
                             ui.weak("›");
                         }
-                        if open.dirty() {
-                            dot(ui, ORANGE).on_hover_text(t("Unsaved changes"));
-                        }
+                        // With room for the dot after it: before it, the name moved with
+                        // the first edit.
+                        let gap = 2.0 * DOT + ui.spacing().item_spacing.x;
+                        ui.set_max_width(ui.available_width() - gap);
                         let name = RichText::new(open.name()).strong();
                         let label = egui::Label::new(name)
                             .truncate()
                             .sense(egui::Sense::click());
                         let hover = format!("{}\n{}", open.name(), t("Double-click to rename"));
                         rename = ui.add(label).on_hover_text(hover).double_clicked();
+                        if open.dirty() {
+                            dot(ui, ORANGE).on_hover_text(t("Unsaved changes"));
+                        }
                     });
                 });
             });
@@ -2466,6 +2476,10 @@ impl App {
                 }
             });
             ui.separator();
+            let stash = egui::Id::new(("body-stash", &open.path));
+            if self.wb.req_tab == ReqTab::Body && picks_body(&open.draft) {
+                body_kinds(ui, &mut open.draft.body, stash);
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| match self.wb.req_tab {
@@ -2517,14 +2531,13 @@ impl App {
                             return;
                         }
                         if let "GRPC" | "SOCKETIO" = open.draft.method.as_str() {
-                            json_body_editor(ui, &mut open.draft.body, &all_vars);
                             if open.draft.method == "SOCKETIO" {
-                                ui.add_space(8.0);
                                 ui.weak(match open.draft.effective_settings().sio_v2 {
                                     true => t("v2 has no auth payload: a JSON body isn't sent. Put what the server checks in Params; they go on the handshake's query."),
                                     false => t("A JSON body is sent as the auth payload when joining the namespace."),
                                 });
                             }
+                            json_body_editor(ui, &mut open.draft.body, &all_vars);
                             return;
                         }
                         fetch_schema |= body_editor(
@@ -2534,7 +2547,6 @@ impl App {
                             &mut open.draft.headers,
                             &all_vars,
                             &mut self.wb.explorer,
-                            egui::Id::new(("body-stash", &open.path)),
                         );
                     }
                     ReqTab::Auth => {
@@ -3954,7 +3966,6 @@ impl App {
                         .clicked();
                 }
             }
-            ui.checkbox(&mut view.only_failures, t("Failures only"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let done = view
                     .run
@@ -3971,6 +3982,7 @@ impl App {
                     let xml = [(t("JUnit XML"), &["xml"][..])];
                     export = pick_file("apitool-run.xml", &xml, true);
                 }
+                ui.checkbox(&mut view.only_failures, t("Failures only"));
             });
         });
         ui.separator();
@@ -3997,15 +4009,19 @@ impl App {
                     .text(format!("{done}/{}", run.total)),
             );
             ui.horizontal(|ui| {
-                ui.label(format!("{:.1} s", elapsed.as_secs_f32()));
+                steady(ui, &["000.0 s"], |ui| {
+                    ui.label(format!("{:.1} s", elapsed.as_secs_f32()))
+                });
                 ui.separator();
-                ui.colored_label(
-                    if failed == 0 { GREEN } else { RED },
-                    match failed {
-                        1 => t("1 failed request").to_owned(),
-                        n => tf("{} failed requests", &[&n]),
-                    },
-                );
+                steady(ui, &[&tf("{} failed requests", &[&run.total])], |ui| {
+                    ui.colored_label(
+                        if failed == 0 { GREEN } else { RED },
+                        match failed {
+                            1 => t("1 failed request").to_owned(),
+                            n => tf("{} failed requests", &[&n]),
+                        },
+                    )
+                });
                 ui.separator();
                 let color = if tests_passed == tests_total {
                     GREEN
@@ -5608,13 +5624,15 @@ fn kv_table(
             if from_bulk(text, rows) != *rows {
                 *text = to_bulk(rows);
             }
-            let edited = ui.add(
-                egui::TextEdit::multiline(text)
-                    .code_editor()
-                    .hint_text(t(BULK_HINT))
-                    .desired_rows(8)
-                    .desired_width(f32::INFINITY),
-            );
+            let edited = in_view(ui, bulk_id, 8, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .code_editor()
+                        .hint_text(t(BULK_HINT))
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY),
+                )
+            });
             if edited.changed() {
                 *rows = from_bulk(text, rows);
             }
@@ -5876,16 +5894,19 @@ fn json_body_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, S
     }
 }
 
-/// Returns true when the GraphQL explorer asked to fetch the schema.
-fn body_editor(
-    ui: &mut egui::Ui,
-    body: &mut Body,
-    operation: &mut String,
-    headers: &mut Vec<KeyValue>,
-    vars: &HashMap<String, String>,
-    explorer: &mut Explorer,
-    stash: egui::Id,
-) -> bool {
+/// Whether the Body tab has a type to pick: a call's message and a Socket.IO auth payload
+/// are JSON, a GRAPHQL request a query.
+fn picks_body(d: &Request) -> bool {
+    match d.method.as_str() {
+        "GRPC" | "SOCKETIO" => false,
+        "GRAPHQL" => !matches!(d.body, Body::GraphQL { .. }),
+        _ => true,
+    }
+}
+
+/// The body's type, over the part of the tab that scrolls. `stash` keeps what was typed
+/// as another.
+fn body_kinds(ui: &mut egui::Ui, body: &mut Body, stash: egui::Id) {
     segmented(ui, |ui| {
         let now = body_kind(body);
         let mut chosen = None;
@@ -5906,6 +5927,17 @@ fn body_editor(
         }
     });
     ui.add_space(4.0);
+}
+
+/// Returns true when the GraphQL explorer asked to fetch the schema.
+fn body_editor(
+    ui: &mut egui::Ui,
+    body: &mut Body,
+    operation: &mut String,
+    headers: &mut Vec<KeyValue>,
+    vars: &HashMap<String, String>,
+    explorer: &mut Explorer,
+) -> bool {
     match body {
         Body::None => {
             ui.weak(t("This request has no body."));
@@ -5986,19 +6018,40 @@ fn body_editor(
 /// Binary: a file's bytes, or bytes typed as Base64 or hex. Switching between the two
 /// writes the same bytes the other way.
 fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, String>) {
-    let mut pick = None;
     ui.horizontal(|ui| {
+        let mut pick = None;
         for (which, label) in BINARY_KINDS.into_iter().enumerate() {
             let current = binary_kind(body) == Some(which);
             if selectable_label(ui, current, t(label)).clicked() && !current {
                 pick = Some(which);
             }
         }
+        if let Some(which) = pick {
+            *body = binary_switched(body, which);
+        }
+        // Here rather than under the text, which takes the rest of the pane.
+        let (Body::Base64 { text } | Body::Hex { text }) = &*body else {
+            return;
+        };
+        let weak = ui.visuals().weak_text_color();
+        let (note, color) = match body.typed_bytes() {
+            _ if text.contains("{{") => (
+                t("Decoded when sent, once its variables are filled in.").to_owned(),
+                weak,
+            ),
+            Some(Ok(bytes)) => (
+                tf(
+                    "{} as sent · application/octet-stream unless set under Headers",
+                    &[&human_size(bytes.len())],
+                ),
+                weak,
+            ),
+            Some(Err(e)) => (e, ORANGE),
+            None => return,
+        };
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(RichText::new(note).color(color)).truncate());
     });
-    if let Some(which) = pick {
-        *body = binary_switched(body, which);
-    }
-    let decoded = body.typed_bytes();
     let base64 = matches!(body, Body::Base64 { .. });
     match body {
         Body::File { path } => {
@@ -6040,36 +6093,24 @@ fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, Stri
                 true => "SGVsbG8sIHdvcmxk",
                 false => "48 65 6c 6c 6f  or  0x48,0x65",
             };
-            var_edit(
-                ui,
-                egui::Id::new("body-bytes"),
-                text,
-                vars,
-                egui::TextStyle::Monospace,
-                true,
-                None,
-                Complete::None,
-                |e| {
-                    e.hint_text(hint)
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY)
-                },
-            );
-            match decoded {
-                _ if text.contains("{{") => {
-                    ui.weak(t("Decoded when sent, once its variables are filled in."));
-                }
-                Some(Ok(bytes)) => {
-                    ui.weak(tf(
-                        "{} as sent · application/octet-stream unless set under Headers",
-                        &[&human_size(bytes.len())],
-                    ));
-                }
-                Some(Err(e)) => {
-                    ui.colored_label(ORANGE, e);
-                }
-                None => {}
-            }
+            let rows = fill_rows(ui, egui::TextStyle::Monospace);
+            in_view(ui, "body-bytes-scroll", 4, |ui| {
+                var_edit(
+                    ui,
+                    egui::Id::new("body-bytes"),
+                    text,
+                    vars,
+                    egui::TextStyle::Monospace,
+                    true,
+                    None,
+                    Complete::None,
+                    |e| {
+                        e.hint_text(hint)
+                            .desired_rows(rows)
+                            .desired_width(f32::INFINITY)
+                    },
+                )
+            });
         }
         _ => {}
     }
@@ -6620,21 +6661,23 @@ fn code_editor(
     lang: Option<Lang>,
 ) {
     let rows = fill_rows(ui, egui::TextStyle::Monospace);
-    var_edit(
-        ui,
-        egui::Id::new(id),
-        text,
-        vars,
-        egui::TextStyle::Monospace,
-        true,
-        lang,
-        Complete::None,
-        |e| {
-            e.code_editor()
-                .desired_rows(rows)
-                .desired_width(f32::INFINITY)
-        },
-    );
+    in_view(ui, (id, "scroll"), 4, |ui| {
+        var_edit(
+            ui,
+            egui::Id::new(id),
+            text,
+            vars,
+            egui::TextStyle::Monospace,
+            true,
+            lang,
+            Complete::None,
+            |e| {
+                e.code_editor()
+                    .desired_rows(rows)
+                    .desired_width(f32::INFINITY)
+            },
+        )
+    });
 }
 
 /// What goes after a settings row's name: where its value comes from (see
@@ -7185,11 +7228,14 @@ fn docs_editor(ui: &mut egui::Ui, description: &mut String) {
             });
         return;
     }
-    ui.add(
-        egui::TextEdit::multiline(description)
-            .desired_rows(fill_rows(ui, egui::TextStyle::Body))
-            .desired_width(f32::INFINITY),
-    );
+    let rows = fill_rows(ui, egui::TextStyle::Body);
+    in_view(ui, "docs-scroll", 4, |ui| {
+        ui.add(
+            egui::TextEdit::multiline(description)
+                .desired_rows(rows)
+                .desired_width(f32::INFINITY),
+        )
+    });
 }
 
 /// True when a QoS was picked.
@@ -8067,6 +8113,23 @@ fn connection_rows(
         );
         number_hint(ui, None, 0, 600_000, "ms");
         ui.end_row();
+
+        let label = t("Back off with jitter");
+        ui.horizontal(|ui| {
+            ui.label(label);
+            mark(ui, &["reconnect_backoff"]);
+        });
+        let reconnects = s.reconnect_attempts > 0;
+        let r = ui.add_enabled(
+            reconnects,
+            egui::Checkbox::new(&mut s.reconnect_backoff, ""),
+        );
+        let ticked = s.reconnect_backoff;
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, reconnects, ticked, label)
+        });
+        grid_hint(ui, &forms::backoff_hint(s));
+        ui.end_row();
     }
 
     // MQTT's TLS is the network settings' as they are.
@@ -8566,14 +8629,17 @@ fn scripts_editor(
             job
         })
     };
-    let output = egui::TextEdit::multiline(text)
-        .id(id)
-        .code_editor()
-        .layouter(&mut layouter)
-        .desired_rows(fill_rows(ui, egui::TextStyle::Monospace))
-        .desired_width(f32::INFINITY)
-        .show(ui);
-    crate::codeedit::after(ui, id, text, &output);
+    let rows = fill_rows(ui, egui::TextStyle::Monospace);
+    in_view(ui, (id, "scroll"), 4, |ui| {
+        let output = egui::TextEdit::multiline(text)
+            .id(id)
+            .code_editor()
+            .layouter(&mut layouter)
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        crate::codeedit::after(ui, id, text, &output);
+    });
 }
 
 const GREEN: Color32 = Color32::from_rgb(40, 150, 70);
@@ -8740,12 +8806,20 @@ fn load_ui(ui: &mut egui::Ui, view: &mut LoadView) -> (bool, bool) {
     };
     let s = stats.lock().unwrap();
     let elapsed = s.elapsed().as_secs_f64();
+    // Kept once done: gone, the numbers under it jumped up as they were read.
+    let done = if running {
+        elapsed / view.secs as f64
+    } else {
+        1.0
+    };
+    ui.add(egui::ProgressBar::new(done as f32).show_percentage());
     if running {
-        ui.add(egui::ProgressBar::new((elapsed / view.secs as f64) as f32).show_percentage());
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
     let errors = s.error_count();
-    egui::Grid::new("load-stats").striped(true).show(ui, |ui| {
+    let stats = egui::Grid::new("load-stats").striped(true);
+    // The stripes are as wide as the longest number, or this.
+    stats.min_col_width(120.0).show(ui, |ui| {
         let mut row = |k: &str, v: String| {
             ui.label(k);
             ui.monospace(v);
@@ -8788,7 +8862,7 @@ fn load_ui(ui: &mut egui::Ui, view: &mut LoadView) -> (bool, bool) {
         ui.strong(t("Errors"));
         for (msg, n) in &s.errors {
             ui.horizontal(|ui| {
-                ui.monospace(n.to_string());
+                ui.monospace(format!("{n:>6}"));
                 ui.colored_label(RED, msg.lines().next().unwrap_or_default())
                     .on_hover_text(msg.as_str());
             });
@@ -9279,28 +9353,24 @@ fn stream_ui(
             // A spinner here drew every frame for as long as the connection lasted.
             dot(ui, GREEN);
             let secs = format!("{:.0}", s.started.elapsed().as_secs_f32());
-            ui.label(tf("Connected {} s", &[&secs]));
+            steady(ui, &[&tf("Connected {} s", &[&"0000"])], |ui| {
+                ui.label(tf("Connected {} s", &[&secs]))
+            });
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         } else {
             ui.weak(t("Not connected"));
         }
-        match s.filter.active() {
-            true => ui.weak(tf("· {} of {} events", &[&shown, &total])),
-            false => ui.weak(tf("· {} events", &[&total])),
+        let count = match s.filter.active() {
+            true => tf("{} of {} events", &[&shown, &total]),
+            false => tf("{} events", &[&total]),
         };
-        if icon_button(ui, icon::ERASER, t("Clear"), None)
-            .on_hover_text(t("Clear"))
-            .clicked()
-        {
-            s.log.lock().unwrap().clear();
-            s.selected = None;
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let f = &mut s.filter;
+            let room = ui.available_width() - 210.0;
             ui.add(
                 egui::TextEdit::singleline(&mut f.text)
                     .hint_text(t("Filter messages"))
-                    .desired_width(160.0),
+                    .desired_width(room.clamp(90.0, 160.0)),
             );
             for (dir, glyph, label) in [
                 (false, icon::ARROW_UP, t("Sent only")),
@@ -9314,6 +9384,14 @@ fn stream_ui(
                     f.received = (!on).then_some(dir);
                 }
             }
+            if icon_button(ui, icon::ERASER, t("Clear"), None)
+                .on_hover_text(t("Clear"))
+                .clicked()
+            {
+                s.log.lock().unwrap().clear();
+                s.selected = None;
+            }
+            count_beside(ui, count);
         });
     });
     if composes && composer(ui, c, draft, s.outgoing.is_some()) {
@@ -9518,7 +9596,9 @@ fn composer(ui: &mut egui::Ui, c: &mut Compose, draft: &mut Request, can_send: b
     let named = socketio && !c.event.trim().is_empty();
     let mut send = false;
     ui.horizontal(|ui| {
-        let send_w = 70.0;
+        // As wide as the four tools under it.
+        let gap = 4.0;
+        let send_w = 4.0 * button_height(ui) + 3.0 * gap;
         let id = egui::Id::new("compose");
         let hint = match (method, c.encoding) {
             ("GRPC", _) => t("Message (JSON)"),
@@ -9566,35 +9646,39 @@ fn composer(ui: &mut egui::Ui, c: &mut Compose, draft: &mut Request, can_send: b
                     .show_index(ui, &mut c.encoding, names.len(), |i| names[i])
                     .on_hover_text(t("Base64 and hex are decoded and sent as a binary message"));
             }
-            ui.horizontal(|ui| match named {
-                // Kept whole, name and argument; one picked from the list names itself.
-                true => {
-                    let whole = stream::event_with(c.event.trim(), &c.text);
-                    let mut picked = whole.clone();
-                    saved_messages(ui, &mut picked, saved);
-                    if picked != whole {
-                        (c.text, c.event) = (picked, String::new());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                // Greyed until it looks like JSON (parsing a big message every frame to
+                // know costs) rather than on a row that came and went: the log under it
+                // moved as a message was typed.
+                let json = c.text.trim_start().starts_with(['{', '[']);
+                ui.add_enabled_ui(json, |ui| {
+                    if beautify(ui).clicked()
+                        && let Some(pretty) = http::pretty_json(&c.text)
+                    {
+                        c.text = pretty;
                     }
+                    if minify(ui).clicked()
+                        && let Some(one) = http::minify_json(&c.text)
+                    {
+                        c.text = one;
+                    }
+                });
+                match named {
+                    // Kept whole, name and argument; one picked from the list names itself.
+                    true => {
+                        let whole = stream::event_with(c.event.trim(), &c.text);
+                        let mut picked = whole.clone();
+                        saved_messages(ui, &mut picked, saved);
+                        if picked != whole {
+                            (c.text, c.event) = (picked, String::new());
+                        }
+                    }
+                    false => saved_messages(ui, &mut c.text, saved),
                 }
-                false => saved_messages(ui, &mut c.text, saved),
             });
         });
     });
-    // Only for what looks like JSON: parsing a big message every frame to know costs.
-    if c.text.trim_start().starts_with(['{', '[']) {
-        ui.horizontal(|ui| {
-            if beautify(ui).clicked()
-                && let Some(pretty) = http::pretty_json(&c.text)
-            {
-                c.text = pretty;
-            }
-            if minify(ui).clicked()
-                && let Some(one) = http::minify_json(&c.text)
-            {
-                c.text = one;
-            }
-        });
-    }
     if !c.error.is_empty() {
         ui.colored_label(RED, c.error.as_str());
     }
@@ -10368,13 +10452,15 @@ fn examples_editor(ui: &mut egui::Ui, examples: &mut Vec<Example>) {
                 // Saved from a response, so up to 16 MiB.
                 let id = egui::Id::new(("example-body", i));
                 if crate::varedit::too_big(ui, id, &mut ex.body).is_none() {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut ex.body)
-                            .id(id)
-                            .code_editor()
-                            .desired_rows(8)
-                            .desired_width(f32::INFINITY),
-                    );
+                    in_view(ui, (id, "scroll"), 8, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ex.body)
+                                .id(id)
+                                .code_editor()
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY),
+                        )
+                    });
                 }
             });
     }
@@ -10401,11 +10487,11 @@ fn find_bar(ui: &mut egui::Ui, view: &mut ResponseView) {
     }
     find_options(ui, &mut find.case, &mut find.word, &mut find.regex);
     find.search(text);
-    if let Some(e) = &find.error {
-        ui.colored_label(RED, t("bad pattern")).on_hover_text(e);
-    } else if let Some(count) = find.count() {
-        ui.weak(count);
-    }
+    let most = count_room(find.hits.len());
+    steady(ui, &[&most, t("bad pattern")], |ui| match &find.error {
+        Some(e) => ui.colored_label(RED, t("bad pattern")).on_hover_text(e),
+        None => ui.weak(find.count().unwrap_or_default()),
+    });
     let prev = icon_button(ui, icon::ARROW_UP, t("Prev"), None)
         .on_hover_text(tf("Previous match ({})", &[&"Shift+Enter"]))
         .clicked();
@@ -10441,7 +10527,9 @@ fn binary_body(ui: &mut egui::Ui, view: &mut ResponseView, save_file: &mut bool)
             if back.on_hover_text(t("Previous page")).clicked() {
                 (view.page, view.image) = (page - 1, None);
             }
-            ui.label(tf("Page {} of {}", &[&(page + 1), &pages]));
+            steady(ui, &[&tf("Page {} of {}", &[&pages, &pages])], |ui| {
+                ui.label(tf("Page {} of {}", &[&(page + 1), &pages]))
+            });
             let next = (ui.add_enabled_ui(page + 1 < pages, |ui| {
                 icon_button(ui, icon::CHEVRON_RIGHT, t("Next page"), None)
             }))
@@ -10765,6 +10853,52 @@ fn icon_label(ui: &mut egui::Ui, icon: Icon, color: Option<Color32>) -> egui::Re
     r
 }
 
+/// What `add` shows, in room for the widest of `most`: a number that grows leaves what
+/// follows it where it is. Digits differ in width, so each of `most`'s takes the widest's.
+pub(crate) fn steady(
+    ui: &mut egui::Ui,
+    most: &[&str],
+    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let digit = ui.fonts_mut(|f| {
+        let mut width = |c| f.glyph_width(&font, c);
+        ('0'..='9').fold('0', |a, b| if width(b) > width(a) { b } else { a })
+    });
+    let width = |text: &&str| {
+        let text = text.replace(|c: char| c.is_ascii_digit(), &digit.to_string());
+        let galley = (ui.painter()).layout_no_wrap(text, font.clone(), Color32::PLACEHOLDER);
+        galley.size().x
+    };
+    let room = most.iter().map(width).fold(0.0, f32::max);
+    let used = add(ui).rect.width();
+    ui.add_space((room - used).max(0.0));
+}
+
+/// A count at the left of what a bar's tools at its right end leave, cut where they start.
+fn count_beside(ui: &mut egui::Ui, count: String) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(RichText::new(count).weak()).truncate());
+    });
+}
+
+/// A long text scrolls in itself, down to the pane's end and at least `rows` tall: grown
+/// with the pane, it took the tools above it out of view.
+fn in_view<R>(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    rows: usize,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let row = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .min_scrolled_height(rows as f32 * row)
+        .show(ui, add)
+        .inner
+}
+
 /// Radius of a status dot: drawn, not a "●" glyph, which a CJK font makes big.
 const DOT: f32 = 3.0;
 
@@ -10775,8 +10909,9 @@ fn dot(ui: &mut egui::Ui, color: Color32) -> egui::Response {
     r
 }
 
-/// A tab heading, as `selectable_label` draws one, with an optional dot after the text:
-/// ORANGE for unsaved edits, BLUE for something set inside.
+/// A tab heading, as `selectable_label` draws one, with an optional dot at its corner:
+/// ORANGE for unsaved edits, BLUE for something set inside, GREEN for running. In the
+/// padding, so the tab is as wide without it and its neighbours stay put.
 fn tab_label(
     ui: &mut egui::Ui,
     selected: bool,
@@ -10788,8 +10923,7 @@ fn tab_label(
     let galley = text
         .into()
         .into_galley(ui, wrap, f32::INFINITY, egui::TextStyle::Button);
-    let dotted = dot.map_or(0.0, |_| 2.0 * DOT + pad.x);
-    let width = galley.size().x + dotted + 2.0 * pad.x;
+    let width = galley.size().x + 2.0 * pad.x;
     let size = egui::vec2(width, button_height(ui));
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
     let label = galley.text().to_owned();
@@ -10814,8 +10948,8 @@ fn tab_label(
         ui.painter()
             .galley(egui::pos2(rect.left() + pad.x, top), galley, color);
         if let Some(c) = dot {
-            let center = egui::pos2(rect.right() - pad.x - DOT, rect.center().y);
-            ui.painter().circle_filled(center, DOT, c);
+            let center = rect.right_top() + egui::vec2(-pad.x / 2.0, pad.x / 2.0 + 1.0);
+            ui.painter().circle_filled(center, 2.5, c);
         }
     }
     r
@@ -20165,6 +20299,223 @@ mod ui_tests {
         }
     }
 
+    /// Where the last frame painted the text starting with `start`.
+    fn painted_at<S>(h: &Harness<'_, S>, start: &str) -> egui::Rect {
+        let texts = painted_texts(h);
+        let found = texts.iter().find(|(s, ..)| s.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start:?}")).1
+    }
+
+    /// 0.164.1 feedback: 「websocket 訂閱時 有Connected x s. x events icon，icon 會因為event
+    /// 數量已經連線秒數變動而改位置」. Whatever follows a number that changes by itself, or
+    /// by a button beside it, stays where it is: a button that moves is missed, and each
+    /// move is drawn again.
+    #[test]
+    fn regression_fb20261223a_what_follows_a_changing_number_stays_put() {
+        let mut h = with_request("steady-stream");
+        stream_with_a_message_open(&mut h, "WS");
+        let bar = |h: &mut Harness<'_, App>, secs: u64, events: usize| {
+            let s = h.state_mut().wb.stream.as_mut().unwrap();
+            s.started = Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap();
+            let mut log = s.log.lock().unwrap();
+            while log.events.len() < events {
+                log.push(Duration::ZERO, Event::In("tick".into()));
+            }
+            drop(log);
+            h.run_steps(2);
+            let count = painted_at(h, &format!("{events} events"));
+            let button = |label: &str| h.get_all_by_label(label).last().unwrap().rect();
+            let buttons = ["Clear", "Sent only", "Received only"].map(button);
+            assert!(count.right() <= buttons[0].left(), "{count:?} under Clear");
+            (count.left(), buttons)
+        };
+        let before = bar(&mut h, 1, 31);
+        for (secs, events) in [(8, 99), (10, 100), (111, 999), (1000, 1000)] {
+            let now = bar(&mut h, secs, events);
+            assert_eq!(now, before, "connected {secs} s, {events} events");
+        }
+
+        // JSON's tools are there before it is typed, so the log stays put too.
+        let s = |h: &Harness<'_, App>| painted_at(h, "1000 events").top();
+        let (bar_at, tool) = (s(&h), h.get_by_label("Beautify").rect());
+        assert!(h.get_by_label("Beautify").accesskit_node().is_disabled());
+        h.state_mut().wb.compose.text = r#"{"a":1}"#.into();
+        h.run_steps(2);
+        assert_eq!(h.get_by_label("Beautify").rect(), tool);
+        assert_eq!(s(&h), bar_at);
+        h.get_by_label("Beautify").click();
+        h.run_steps(2);
+        assert_eq!(h.state().wb.compose.text, "{\n  \"a\": 1\n}");
+        h.set_size(egui::vec2(720.0, 480.0));
+        h.run_steps(3);
+        bar(&mut h, 1000, 1000);
+
+        let shown = |kind: &str, body: String, bytes: Option<Vec<u8>>| Shown {
+            result: Ok(into_view(http::Response {
+                status: 200,
+                reason: "OK".into(),
+                version: "HTTP/1.1".into(),
+                elapsed: Duration::ZERO,
+                headers: vec![("content-type".into(), kind.into())],
+                body,
+                bytes,
+                truncated: false,
+                sent: Default::default(),
+            })),
+            tests: Vec::new(),
+            logs: Vec::new(),
+            past: None,
+        };
+        let buttons =
+            |h: &Harness<'_, App>, labels: [&str; 2]| labels.map(|l| h.get_by_label(l).rect());
+        let mut h = with_request("steady-find");
+        h.state_mut().wb.response = Some(shown("text/plain", "a\n".repeat(120), None));
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        h.run();
+        let before = buttons(&h, ["Prev", "Next"]);
+        h.event(egui::Event::Text("a".into()));
+        h.run();
+        painted_at(&h, "1/120");
+        assert_eq!(buttons(&h, ["Prev", "Next"]), before, "matches counted");
+        for _ in 0..100 {
+            h.get_by_label("Next").click();
+            h.run();
+        }
+        painted_at(&h, "101/120");
+        assert_eq!(buttons(&h, ["Prev", "Next"]), before, "at a longer number");
+
+        let mut h = with_request("steady-pages");
+        let pdf = pdf_of(&["1 0 0"; 10]);
+        h.state_mut().wb.response = Some(shown("application/pdf", String::new(), Some(pdf)));
+        h.run();
+        let before = h.get_by_label("Next page").rect();
+        for _ in 0..9 {
+            h.get_by_label("Next page").click();
+            h.run();
+        }
+        painted_at(&h, "Page 10 of 10");
+        assert_eq!(h.get_by_label("Next page").rect(), before);
+
+        // A tab's dot, for an edit not saved or something set inside, is in its padding.
+        let mut h = with_request("steady-tabs");
+        let at = |h: &Harness<'_, App>| {
+            let tabs = ["Scripts", "Settings", "Docs", "Close tab"];
+            let tabs = tabs.map(|l| h.get_by_label(l).rect());
+            let names: Vec<_> = (painted_texts(h).into_iter())
+                .filter_map(|(text, rect, _)| (text == "r").then_some(rect))
+                .collect();
+            (tabs, names)
+        };
+        let before = at(&h);
+        assert_eq!(
+            before.1.len(),
+            3,
+            "in the tree, on its tab, and as the title"
+        );
+        h.state_mut().wb.open.as_mut().unwrap().draft.pre_request = "f();".into();
+        h.run();
+        assert!(h.state().wb.open.as_ref().unwrap().dirty());
+        assert_eq!(at(&h), before, "a tab got its dot");
+    }
+
+    /// 0.164.1 feedback: 「reconnect 嘗試 還要可以選有 jitter的」. A choice of its own beside
+    /// the interval, greyed while nothing reconnects, that says where the waits stop.
+    #[test]
+    fn regression_fb20261223c_backing_off_is_picked_under_the_interval() {
+        let mut h = with_request("backoff");
+        h.state_mut().wb.open.as_mut().unwrap().draft.method = "WS".into();
+        h.run();
+        h.get_by_label("Settings").click();
+        h.run();
+        let tick = |h: &Harness<'_, App>| {
+            let label = "Back off with jitter";
+            let node = h.get_by_role_and_label(Role::CheckBox, label);
+            (node.accesskit_node().is_disabled(), node.rect())
+        };
+        assert!(tick(&h).0, "nothing reconnects yet");
+        let s = &mut h.state_mut().wb.open.as_mut().unwrap().draft.settings;
+        (s.reconnect_attempts, s.reconnect_interval_ms) = (model::RECONNECT_ALWAYS, 90_000);
+        h.run();
+        assert!(!tick(&h).0);
+        h.get_by_label_contains("up to 90 s");
+        h.get_by_role_and_label(Role::CheckBox, "Back off with jitter")
+            .click();
+        h.run();
+        assert!(draft(&h).settings.reconnect_backoff);
+        shot(&mut h, "98-ws-settings");
+    }
+
+    /// 0.164.1 feedback: 「request body如果是很大的JSON 往下捲動 body類型跟 beautify,minify
+    /// 會看不到」. The tools of a long text are for the whole of it: they stay in view
+    /// wherever in it one reads, in every editor of the request that has some.
+    #[test]
+    fn regression_fb20261223b_an_editors_tools_stay_in_view_down_a_long_text() {
+        let mut h = with_request("pinned-tools");
+        let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
+        let json = format!("[\n{}  0\n]", "  1,\n".repeat(3000));
+        let form = (0..200)
+            .map(|i| KeyValue::new(format!("k{i}"), "v"))
+            .collect();
+        let bodies = [
+            (
+                Body::Json { text: json },
+                vec!["JSON", "Beautify", "Minify"],
+            ),
+            (
+                Body::Text { text: lines(3000) },
+                vec!["Text", "Content-Type"],
+            ),
+            (Body::Form { fields: form }, vec!["Form"]),
+            (
+                Body::Hex {
+                    text: "de ad be ef\n".repeat(3000),
+                },
+                vec!["Binary", "Hex"],
+            ),
+        ];
+        let check = |h: &mut Harness<'_, App>, what: &str, tools: &[&str]| {
+            h.run();
+            let at = |h: &Harness<'_, App>| {
+                let rect = |label: &&str| h.get_all_by_label(label).last().unwrap().rect();
+                tools.iter().map(rect).collect::<Vec<_>>()
+            };
+            let before = at(h);
+            let texts = painted_texts(h);
+            h.hover_at(before[0].center() + egui::vec2(60.0, 120.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            });
+            // Scrolling is animated.
+            for _ in 0..60 {
+                h.step();
+            }
+            assert!(painted_texts(h) != texts, "{what} didn't scroll");
+            assert_eq!(at(h), before, "{what}: {tools:?}");
+        };
+        for (body, tools) in bodies {
+            let app = h.state_mut();
+            app.wb.req_tab = ReqTab::Body;
+            let d = &mut app.wb.open.as_mut().unwrap().draft;
+            (d.method, d.body) = ("POST".into(), body);
+            check(&mut h, tools[0], &tools);
+        }
+        let app = h.state_mut();
+        app.wb.req_tab = ReqTab::Scripts;
+        app.wb.script_tab = ScriptTab::Pre;
+        app.wb.open.as_mut().unwrap().draft.pre_request = "f();\n".repeat(3000);
+        check(&mut h, "script", &["Pre-request", "Snippets"]);
+        let app = h.state_mut();
+        app.wb.req_tab = ReqTab::Docs;
+        app.wb.open.as_mut().unwrap().draft.description = lines(3000);
+        check(&mut h, "docs", &["Write", "Preview"]);
+    }
+
     /// 0.163.2 feedback: 「游標在程式畫面上移動 cpu會飆很高」. eframe draws every frame it
     /// runs and runs one for every pointer move; on the VDI the renderer is the CPU (WARP),
     /// so the whole window was rasterised again for each, on every core, for as long as
@@ -20735,17 +21086,25 @@ mod ui_tests {
     }
 
     /// A status message fades and an error stays until dismissed: they never cleared, so
-    /// an old "Saved" read as news. A message sits before the workspace path, which a long
-    /// path pushed it past; an error in a cell of its own at the right end, past RAM and
-    /// the path, as beside RAM it read as part of it.
+    /// an old "Saved" read as news. Both have a cell of their own at the right end, which
+    /// keeps its room while a long path is cut short: beside RAM an error read as part of
+    /// it, and a message coming and going moved RAM and the path.
     #[test]
     fn a_message_fades_and_an_error_stays_until_dismissed() {
         let mut h = with_request("status");
         let path = h.state().wb.ws.root.display().to_string();
+        let ram = |h: &Harness<'_, App>| h.get_by_label_contains("RAM ").rect().left();
+        let before = (ram(&h), h.get_by_label(&path).rect().left());
         h.state_mut().wb.status = "Saved r".into();
         h.run();
         let at = h.get_by_label("Saved r").rect();
-        assert!(at.right() <= h.get_by_label(&path).rect().left());
+        let (after, root) = (ram(&h), h.get_by_label(&path).rect());
+        assert!(root.right() <= at.left());
+        assert_eq!(
+            (after, root.left()),
+            before,
+            "nothing moved for the message"
+        );
         let age = |h: &mut Harness<'_, App>| {
             let since = &mut h.state_mut().wb.status_since.1;
             *since = since

@@ -17,6 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _}
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::response::corner_dot;
 use crate::window::{
     CopyLinesDown, CopyLinesUp, DeleteLines, FormatCode, MoveLinesDown, MoveLinesUp,
     ToggleBlockComment, ToggleComment,
@@ -242,13 +243,9 @@ impl ScriptsForm {
             .selected(self.tab == tab)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .relative()
                     .child(label.to_owned())
-                    .when(set, |b| {
-                        b.child(div().size(px(5.)).rounded_full().bg(accent))
-                    }),
+                    .when(set, |b| b.child(corner_dot(accent))),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = tab;

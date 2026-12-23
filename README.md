@@ -214,8 +214,9 @@ take effect on Apply (or Enter); closing Settings without it drops them.
   (also sent as `grpc-timeout`) and replies that list the fields at their default values;
   MQTT's connect timeout; and the largest message a WebSocket, Socket.IO, gRPC or MQTT
   connection takes in. A WebSocket, Socket.IO, SSE or MQTT connection that ends without
-  Disconnect can open again, up to a set number of times in a row at a set interval: SSE
-  sends the last event ID as `Last-Event-ID`, and MQTT subscribes to its topics again.
+  Disconnect can open again, up to a set number of times in a row at a set interval, or
+  with a backoff that doubles the wait each time and adds jitter: SSE sends the last event
+  ID as `Last-Event-ID`, and MQTT subscribes to its topics again.
 - Each kind shows only the tabs it uses, and opening a request of another kind starts on its
   first tab instead of the one the last request was on. GraphQL opens on its Query;
   WebSocket and SSE have no Body (the handshake is a plain GET) and, like Socket.IO and

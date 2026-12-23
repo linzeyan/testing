@@ -25,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv::{KvEvent, KvTable};
+use crate::response::corner_dot;
 use crate::theme;
 use crate::window::ApiWindow;
 
@@ -260,9 +261,6 @@ impl ApiWindow {
                     .gap_1()
                     .overflow_hidden()
                     .children(trail)
-                    .when(dirty, |row| {
-                        row.child(div().size(px(6.)).rounded_full().bg(theme::color(ORANGE)))
-                    })
                     .child(
                         div()
                             .id("request-name")
@@ -278,7 +276,12 @@ impl ApiWindow {
                                 }
                             }))
                             .test_support(),
-                    ),
+                    )
+                    // After the name: before it, the name moved with the first edit.
+                    .when(dirty, |row| {
+                        let color = theme::color(ORANGE);
+                        row.child(div().flex_none().size(px(6.)).rounded_full().bg(color))
+                    }),
             )
             .when(!self.streaming(), |row| row.child(self.load_toggle(cx)))
             .child(
@@ -433,18 +436,15 @@ impl ApiWindow {
         let current = ReqTab::fit(self.wb.req_tab, d);
         let selected = shown.iter().position(|k| *k == current).unwrap_or(0);
         let accent = cx.theme().primary;
-        let tabs = shown.iter().map(|kind| {
+        let tabs = shown.iter().enumerate().map(|(ix, kind)| {
             let (label, set) = kind.label(d);
+            let dot = corner_dot(accent).id(("req-tab-dot", ix));
             Tab::new().child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .relative()
                     .test_text(label.clone())
                     .child(label)
-                    .when(set, |tab| {
-                        tab.child(div().size(px(5.)).rounded_full().bg(accent))
-                    }),
+                    .when(set, |tab| tab.child(dot.test_support())),
             )
         });
         let bar = TabBar::new("req-tabs")

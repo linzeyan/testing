@@ -31,7 +31,7 @@ use crate::graphql::GqlFields;
 use crate::import::ImportFields;
 use crate::kv::KvTable;
 use crate::req_settings::SettingsForm;
-use crate::response::ResponsePane;
+use crate::response::{ResponsePane, corner_dot};
 use crate::runner::RunnerFields;
 use crate::scripts::ScriptsForm;
 use crate::settings::SettingsFields;
@@ -571,17 +571,10 @@ impl ApiWindow {
                 .prefix(div().pl_2().child(Self::method_label(&method, px(0.))))
                 .suffix(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
+                        .relative()
                         .when(dirty, |row| {
-                            row.child(
-                                div()
-                                    .id(("dirty", ix))
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::color(ORANGE)),
-                            )
+                            let dot = corner_dot(theme::color(ORANGE));
+                            row.child(dot.right_auto().left(px(-3.)).id(("dirty", ix)))
                         })
                         .child(close),
                 )

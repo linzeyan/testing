@@ -15,11 +15,11 @@ use eframe::egui::{
     self, Color32, Event, Id, Key, Modifiers, text::CCursor, text::CCursorRange, text::LayoutJob,
 };
 
-use crate::app::{find_options, icon_button};
+use crate::app::{find_options, icon_button, steady};
 use crate::i18n::{t, tf};
 use crate::icons as icon;
 use crate::workbench::codeedit::*;
-use crate::workbench::response::{MAX_HITS, hits, pattern};
+use crate::workbench::response::{count_room, hit_count, hits, pattern};
 use crate::workbench::syntax::Lang;
 
 /// A key the editor acts on, kept from `take_keys` until it draws.
@@ -416,19 +416,14 @@ pub fn after(
                     if find_options(ui, &mut find.case, &mut find.word, &mut find.regex) {
                         (find.current, find.show) = (0, true);
                     }
-                    match &re {
-                        Err(e) if !find.query.is_empty() => {
-                            ui.colored_label(Color32::from_rgb(200, 60, 60), t("bad pattern"))
-                                .on_hover_text(e.to_string());
-                        }
-                        _ if find.query.is_empty() => {}
-                        _ => {
-                            let n = found.len();
-                            let more = if n == MAX_HITS { "+" } else { "" };
-                            let at = if n == 0 { 0 } else { find.current + 1 };
-                            ui.weak(format!("{at}/{n}{more}"));
-                        }
-                    }
+                    let most = count_room(found.len());
+                    steady(ui, &[&most, t("bad pattern")], |ui| match &re {
+                        _ if find.query.is_empty() => ui.weak(""),
+                        Err(e) => ui
+                            .colored_label(Color32::from_rgb(200, 60, 60), t("bad pattern"))
+                            .on_hover_text(e.to_string()),
+                        _ => ui.weak(hit_count(find.current, found.len())),
+                    });
                     let prev = icon_button(ui, icon::ARROW_UP, t("Prev"), None)
                         .on_hover_text(tf("Previous match ({})", &[&"Shift+Enter"]));
                     let next = icon_button(ui, icon::ARROW_DOWN, t("Next"), None)

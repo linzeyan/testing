@@ -113,14 +113,12 @@ pub async fn session(
         client.disconnect().await;
         std::future::pending().await
     };
-    let (tries, every) = (
-        req.settings.reconnect_attempts,
-        req.settings.reconnect_every(),
-    );
+    let tries = req.settings.reconnect_attempts;
     let gives_up = |tried| asked.load(std::sync::atomic::Ordering::Relaxed) || tried >= tries;
     let receive = async {
         // In a row: a connection that opens starts the count over.
         let (mut tried, mut reconnected) = (0, false);
+        let mut waits = crate::stream::Waits::new(&req.settings);
         loop {
             match events.poll().await {
                 Ok(Got::Connected) => {
@@ -128,6 +126,7 @@ pub async fn session(
                         resubscribe.notify_one();
                     }
                     tried = 0;
+                    waits.opened();
                     emit(Event::Open("connected".into()))
                 }
                 Ok(Got::Message(text)) => emit(Event::In(text)),
@@ -147,10 +146,11 @@ pub async fn session(
                 Err(e) if gives_up(tried) => return emit(Event::Error(e)),
                 Ok(Got::Gone(why)) | Err(why) => {
                     tried += 1;
+                    let wait = waits.again();
                     emit(Event::Info(crate::stream::reconnecting(
-                        &why, tried, tries, every,
+                        &why, tried, tries, wait,
                     )));
-                    tokio::time::sleep(every).await;
+                    tokio::time::sleep(wait).await;
                     reconnected = true;
                 }
             }

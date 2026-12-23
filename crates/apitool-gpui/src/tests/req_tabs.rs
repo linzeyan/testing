@@ -9,7 +9,7 @@ use gpui_kit::{AppContext as _, EntityId, TestAppContext, WindowHandle};
 use crate::req_settings::SettingsForm;
 
 use super::auth::{edit_draft, found, pick, send, tab};
-use super::{click_id, draft, open, settle, show, type_into, workspace};
+use super::{click, click_id, draft, open, settle, show, type_into, workspace};
 
 /// Whether text containing `needle` was painted in the last frame.
 fn shows_text(needle: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext) -> bool {
@@ -23,8 +23,15 @@ fn shows_text(needle: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext)
 /// the fold of a long tab can't be clicked.
 /// Scrolls the request pane to its end, where `_below` (a row out of sight) is.
 fn scroll_down(_below: &str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
-    let down =
-        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-3000.)));
+    scroll_by(-3000., handle, cx);
+}
+
+fn scroll_up(handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+    scroll_by(3000., handle, cx);
+}
+
+fn scroll_by(dy: f32, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+    let down = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(dy)));
     cx.update_window(handle.into(), |_, window, cx| {
         window.scroll("request-pane", down, cx)
     })
@@ -186,11 +193,20 @@ fn reconnecting_is_picked_and_a_wrong_number_is_called_out(cx: &mut TestAppConte
         view.read_with(cx, |v, cx| v.settings.read(cx).field_id(key))
     };
     assert!(field("reconnect_attempts", cx).is_none());
+    // Nothing to back off from until it reconnects.
+    let back_off = |cx: &mut TestAppContext| {
+        scroll_down("reconnect-backoff", handle, cx);
+        click("settings-reconnect-backoff", handle, cx);
+        scroll_up(handle, cx);
+        draft(&view, cx).settings.reconnect_backoff
+    };
+    assert!(!back_off(cx));
     pick("settings-reconnect", 2, handle, cx);
     assert_eq!(
         draft(&view, cx).settings.reconnect_attempts,
         RECONNECT_ALWAYS
     );
+    assert!(back_off(cx));
 
     pick("settings-reconnect", 1, handle, cx);
     assert_eq!(draft(&view, cx).settings.reconnect_attempts, 3);

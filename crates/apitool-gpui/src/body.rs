@@ -463,7 +463,10 @@ impl ApiWindow {
                                 this.reshape_body(false, window, cx)
                             })),
                     )
-                    .children(error.map(|e| Self::warning(tf("Not valid JSON: {}", &[&e])))),
+                    .children(error.map(|e| {
+                        let note = Self::warning(tf("Not valid JSON: {}", &[&e]));
+                        div().min_w_0().truncate().child(note)
+                    })),
             )
             .child(self.text_editor(text, cx))
     }
@@ -695,8 +698,24 @@ impl ApiWindow {
             }
             Body::GraphQL { .. } => div(),
         };
-        root.child(div().flex().gap_1().children(kinds))
-            .child(div().flex_1().flex().flex_col().child(editor))
-            .into_any_element()
+        let kinds = div().flex().flex_none().gap_1().children(kinds);
+        // Rows scroll under the type; a text scrolls in its own editor.
+        let editor = match &d.body {
+            Body::Form { .. } | Body::Multipart { .. } => div()
+                .id(("body-rows", now))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(editor)
+                .test_support()
+                .into_any_element(),
+            _ => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(editor)
+                .into_any_element(),
+        };
+        root.child(kinds).child(editor).into_any_element()
     }
 }

@@ -11,10 +11,12 @@ use apitool_core::workbench::dialogs::{Dialog, Doomed, NameKind};
 use apitool_core::workbench::tabs::{SettingsTab, Update};
 use apitool_core::workbench::tasks::Msg;
 use gpui_kit::base::Root;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, Entity, MenuItem, Pixels, TestAppContext, VisualTestContext, WindowBounds,
-    WindowHandle, point, px, size,
+    AssetSource as _, Bounds, Context, Entity, MenuItem, Pixels, TestAppContext, VisualTestContext,
+    Window, WindowBounds, WindowHandle, div, point, px, size,
 };
 
 use super::*;
@@ -455,14 +457,17 @@ fn a_newer_release_shows_in_the_status_bar_and_settings(cx: &mut TestAppContext)
     assert!(!found("status-update", handle, cx));
 }
 
-/// A message fades and sits before the workspace path; an error stays, in a cell of its
-/// own past RAM and the path, until dismissed.
+/// A message fades; an error stays until dismissed. Both sit in a cell of their own past
+/// RAM and the path, which a message coming and going used to move.
 #[gpui_kit::test]
 fn a_message_fades_and_an_error_stays_until_dismissed(cx: &mut TestAppContext) {
     let (handle, view, _) = with_request("status", cx);
+    let before = ["status-ram", "status-path"].map(|id| bounds(id, handle, cx).left());
     edit(&view, handle, cx, |v| v.wb.status = "Saved r".into());
+    let after = ["status-ram", "status-path"].map(|id| bounds(id, handle, cx).left());
+    assert_eq!(after, before, "nothing moved for the message");
     let path = bounds("status-path", handle, cx);
-    assert!(bounds("status-message", handle, cx).right() <= path.left());
+    assert!(bounds("status-message", handle, cx).left() >= path.right());
     let age = |cx: &mut TestAppContext| {
         edit(&view, handle, cx, |v| {
             let since = &mut v.wb.status_since.1;
@@ -1297,22 +1302,65 @@ fn cmd_e_opens_the_active_environment_on_screen(cx: &mut TestAppContext) {
 /// does, or the status bar twitches while nothing was touched.
 #[gpui_kit::test]
 fn the_ram_reading_keeps_its_width_as_it_grows(cx: &mut TestAppContext) {
-    let (handle, _) = open(fresh("ram"), cx);
-    let widths: Vec<Pixels> = cx
+    struct Readings;
+    impl Render for Readings {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cell = |(ix, mb)| {
+                let cell = crate::chrome::ram_cell(mb).id(("ram", ix));
+                div().flex().child(cell.test_support())
+            };
+            div().children([9., 99., 100., 1000.].into_iter().enumerate().map(cell))
+        }
+    }
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(400.), px(300.)), |window, cx| {
+        let readings = cx.new(|_| Readings);
+        Root::new(readings, window, cx)
+    });
+    settle(handle, cx);
+    let widths = cx
         .update_window(handle.into(), |_, window, _| {
-            let style = window.text_style();
-            [9., 99., 100., 1000.]
-                .map(|mb| {
-                    let text = crate::chrome::ram_text(mb);
-                    let run = style.to_run(text.len());
-                    (window.text_system())
-                        .shape_line(text.into(), px(12.), &[run], None)
-                        .width
-                })
-                .to_vec()
+            [0usize, 1, 2, 3].map(|ix| window.find(("ram", ix)).bounds().size.width)
         })
         .unwrap();
-    assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}");
+    assert!(widths[0] > px(40.), "{widths:?}");
+    assert_eq!(widths, [widths[0]; 4]);
+}
+
+/// An icon that isn't in the assets is drawn as nothing, with no error: its button is
+/// there, blank.
+#[test]
+fn every_icon_the_window_uses_is_in_its_assets() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut missing = std::collections::BTreeSet::new();
+    let mut found = 0;
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for used in text.split("Lucide::").skip(1) {
+            let name = used.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+            let mut file = String::new();
+            for c in name.chars() {
+                let digit = c.is_ascii_digit() && !file.ends_with(|c: char| c.is_ascii_digit());
+                if !file.is_empty() && (c.is_uppercase() || digit) {
+                    file.push('-');
+                }
+                file.push(c.to_ascii_lowercase());
+            }
+            found += 1;
+            if !matches!(
+                crate::Assets.load(&format!("icons/{file}.svg")),
+                Ok(Some(_))
+            ) {
+                missing.insert(name.to_owned());
+            }
+        }
+    }
+    assert!(found > 40, "{found}");
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 /// A stream's or RPC's kind is an icon with its name, as in the egui edition: its name

@@ -249,6 +249,14 @@ pub fn reconnect_choices() -> [(&'static str, u32); 3] {
     ]
 }
 
+/// What backing off does, with where these settings stop it.
+pub fn backoff_hint(s: &model::Settings) -> String {
+    tf(
+        "Doubles the interval each time in a row, up to {} s, then cuts it at random by up to half: a server in trouble isn't hit again and again",
+        &[&s.reconnect_most().as_secs()],
+    )
+}
+
 pub fn reconnect_choice(attempts: u32) -> usize {
     match attempts {
         0 => 0,

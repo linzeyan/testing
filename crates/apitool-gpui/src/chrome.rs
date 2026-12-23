@@ -18,6 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::response::steady;
 use crate::theme;
 use crate::window::{
     ApiWindow, CloseTab, Duplicate, FindInResponse, ImportAny, NewRequest, OpenSettings, ReopenTab,
@@ -725,11 +726,21 @@ impl ApiWindow {
             .disabled(self.narrow);
         let message = (!self.wb.status.is_empty() && !failed).then(|| {
             div()
-                .id("status-message")
-                .aria_label(self.wb.status.clone())
-                .test_support()
+                .flex()
                 .flex_none()
-                .child(self.wb.status.clone())
+                .max_w(px(480.))
+                .items_center()
+                .gap_1()
+                .child(sep())
+                .child(
+                    div()
+                        .id("status-message")
+                        .aria_label(self.wb.status.clone())
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.wb.status.clone()),
+                )
         });
         let ram = memory_stats::memory_stats().map(|m| {
             let mb = m.physical_mem as f64 / 1_048_576.0;
@@ -739,7 +750,7 @@ impl ApiWindow {
                 .test_support()
                 .flex_none()
                 .text_color(muted)
-                .child(ram_text(mb))
+                .child(ram_cell(mb))
         });
         let root = self.wb.ws.root.display().to_string();
         let path = div()
@@ -804,15 +815,6 @@ impl ApiWindow {
             .child(sep())
             .child(capture)
             .child(sep())
-            .children(message.map(|m| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(m)
-                    .child(sep())
-            }))
             .children(ram.map(|r| {
                 div()
                     .flex()
@@ -823,14 +825,11 @@ impl ApiWindow {
                     .child(sep())
             }))
             .child(path)
+            .children(message)
             .children(error)
     }
 }
 
-pub(crate) fn ram_text(mb: f64) -> String {
-    let digits = format!("{mb:.0}").len();
-    format!(
-        "RAM {mb:.0} MB{}",
-        "\u{2007}".repeat(4usize.saturating_sub(digits))
-    )
+pub(crate) fn ram_cell(mb: f64) -> Div {
+    steady(&["RAM 0000 MB"]).child(format!("RAM {mb:.0} MB"))
 }

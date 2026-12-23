@@ -1185,6 +1185,7 @@ fn tools(window: bool) -> Value {
                     "import_paths": { "type": "array", "items": { "type": "string" }, "description": "gRPC: folders the .proto's imports are looked for in, after its own folder and the workspace; relative to the workspace" },
                     "reconnect_attempts": { "type": "integer", "default": 0, "description": "WebSocket, Socket.IO, SSE, MQTT: times in a row a connection that ends unasked is opened again (SSE sends Last-Event-ID); 0 = never, 4294967295 = always" },
                     "reconnect_interval_ms": { "type": "integer", "default": 0, "description": "The wait before each reconnection; 0 = 5000" },
+                    "reconnect_backoff": { "type": "boolean", "default": false, "description": "Double that wait each time in a row, up to 60000 ms (or the interval, if longer), less a random cut of up to half (jitter)" },
                     "ping_interval_ms": { "type": "integer", "default": 0, "description": "WebSocket: send a Ping this often; 0 = no pings" },
                     "pong_timeout_ms": { "type": "integer", "default": 0, "description": "WebSocket: a Pong that hasn't come back this long after its Ping means the connection dropped; 0 = the ping interval" },
                     "mqtt_v5": { "type": "boolean", "default": false, "description": "MQTT 5 instead of 3.1.1" },

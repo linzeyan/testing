@@ -201,6 +201,10 @@ pub struct Settings {
     /// The wait before each of those; 0 is 5 s (see `reconnect_every`).
     #[serde(skip_serializing_if = "is_zero")]
     pub reconnect_interval_ms: u32,
+    /// Doubles that wait each time in a row, to `reconnect_most`, and cuts it at random by
+    /// up to half (see `stream::Waits`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reconnect_backoff: bool,
     /// WebSocket: a Ping this often; 0 sends none.
     #[serde(skip_serializing_if = "is_zero")]
     pub ping_interval_ms: u32,
@@ -295,6 +299,7 @@ setting_fields!(
     import_paths,
     reconnect_attempts,
     reconnect_interval_ms,
+    reconnect_backoff,
     ping_interval_ms,
     pong_timeout_ms,
     mqtt_v5,
@@ -328,6 +333,7 @@ impl Default for Settings {
             import_paths: Vec::new(),
             reconnect_attempts: 0,
             reconnect_interval_ms: 0,
+            reconnect_backoff: false,
             ping_interval_ms: 0,
             pong_timeout_ms: 0,
             mqtt_v5: false,
@@ -344,6 +350,8 @@ impl Default for Settings {
 
 /// The wait between reconnection attempts unless a request sets its own.
 pub const RECONNECT_EVERY_MS: u64 = 5000;
+/// Where backing off stops doubling it.
+pub const RECONNECT_MOST_MS: u64 = 60_000;
 pub const RECONNECT_ALWAYS: u32 = u32::MAX;
 pub const MQTT_KEEP_ALIVE_SECS: u16 = 60;
 
@@ -414,6 +422,11 @@ impl Settings {
             0 => RECONNECT_EVERY_MS,
             ms => ms.into(),
         })
+    }
+
+    /// The longest backing off waits: a minute, or the interval when that is longer.
+    pub fn reconnect_most(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(RECONNECT_MOST_MS).max(self.reconnect_every())
     }
 
     /// As socket.io-client and python-socketio spell it: one leading and one trailing
