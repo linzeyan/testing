@@ -15,6 +15,7 @@ mod graphql;
 mod req_tabs;
 mod response;
 mod stream;
+mod stress;
 mod tabs;
 mod tree;
 mod vars;

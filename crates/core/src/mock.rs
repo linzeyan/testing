@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,15 +15,17 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::model::{Example, Request, path_var};
 use crate::store::Workspace;
 
-/// Calls handled at once. Each loads every request in scope, so a burst (a load test aimed
-/// at the mock) mustn't multiply that without limit; the rest wait to be accepted.
+/// Calls handled at once; the rest wait to be accepted.
 const MAX_CONNECTIONS: usize = 16;
 /// A client that connects and says nothing would otherwise keep its slot for good.
 /// Shorter in tests, which wait it out.
 const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
-/// Serves until the task is dropped. Requests are re-read from disk for every call, so a
-/// saved edit (a new example) is live at once. `log` gets one line per call.
+/// The requests in scope with examples to answer with, as of a `Workspace::version`.
+type Mocked = Arc<Mutex<Option<((i64, u64), Arc<Vec<(String, Request)>>)>>>;
+
+/// Serves until the task is dropped. Requests are read again once anything was saved, so
+/// an edit (a new example) is live at once. `log` gets one line per call.
 pub async fn serve(
     ws: Workspace,
     scope: PathBuf,
@@ -31,20 +33,52 @@ pub async fn serve(
     log: impl Fn(String) + Clone + Send + 'static,
 ) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mocked = Mocked::default();
     while let Ok(slot) = slots.clone().acquire_owned().await
         && let Ok((stream, _)) = listener.accept().await
     {
         let (ws, scope, log) = (ws.clone(), scope.clone(), log.clone());
+        let mocked = mocked.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Some(line) = handle(&ws, &scope, stream).await {
+            if let Some(line) = handle(&ws, &scope, &mocked, stream).await {
                 log(line);
             }
         });
     }
 }
 
-async fn handle(ws: &Workspace, scope: &std::path::Path, mut stream: TcpStream) -> Option<String> {
+/// What to answer with now, only what `find` reads of each.
+fn mocked(ws: &Workspace, scope: &std::path::Path, kept: &Mocked) -> Arc<Vec<(String, Request)>> {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    let now = ws.version();
+    if let Some((_, requests)) = kept.as_ref().filter(|(of, _)| *of == now) {
+        return requests.clone();
+    }
+    let all = ws.load_requests_in(scope, None).unwrap_or_default();
+    let with = all.into_iter().filter(|(_, r)| !r.examples.is_empty());
+    let requests = Arc::new(
+        with.map(|(name, r)| {
+            let r = Request {
+                method: r.method,
+                url: r.url,
+                examples: r.examples,
+                ..Default::default()
+            };
+            (name, r)
+        })
+        .collect::<Vec<_>>(),
+    );
+    *kept = Some((now, requests.clone()));
+    requests
+}
+
+async fn handle(
+    ws: &Workspace,
+    scope: &std::path::Path,
+    kept: &Mocked,
+    mut stream: TcpStream,
+) -> Option<String> {
     let read = tokio::time::timeout(READ_TIMEOUT, read_head(&mut stream));
     let (method, target, headers) = read.await.ok()??;
     let header = |name: &str| headers.get(name).map(String::as_str);
@@ -58,7 +92,7 @@ async fn handle(ws: &Workspace, scope: &std::path::Path, mut stream: TcpStream) 
                 "CORS preflight".to_owned(),
             )
         } else {
-            let requests = ws.load_requests_in(scope, None).unwrap_or_default();
+            let requests = mocked(ws, scope, kept);
             let want = header("x-mock-response-name").or(header("x-mock-response-code"));
             match find(&requests, &method, path, want) {
                 Some((name, ex)) => {
@@ -70,7 +104,6 @@ async fn handle(ws: &Workspace, scope: &std::path::Path, mut stream: TcpStream) 
                 None => {
                     let known: Vec<String> = requests
                         .iter()
-                        .filter(|(_, r)| !r.examples.is_empty())
                         .map(|(_, r)| format!("{} {}", r.method, r.url))
                         .collect();
                     let error = match want {
@@ -325,6 +358,15 @@ mod tests {
                 body.len() == 46 && !body.contains("{{"),
                 "fresh guid: {body}"
             );
+            // What's saved while it serves, here or by another process, answers the next call.
+            user.examples[0].body = r#"{"id": "saved"}"#.into();
+            Workspace::open(root.clone())
+                .unwrap()
+                .save_request(&ws.collections().join("user.toml"), &user)
+                .unwrap();
+            let resp = client.get(format!("http://{addr}/users/7")).send().await;
+            let body = resp.unwrap().text().await.unwrap();
+            assert_eq!(body, r#"{"id": "saved"}"#);
             let preflight = client
                 .request(reqwest::Method::OPTIONS, format!("http://{addr}/users/7"))
                 .header("origin", "http://localhost:5173")

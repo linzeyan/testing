@@ -194,6 +194,8 @@ pub struct App {
     window: Option<WindowSettings>,
     /// The system's fonts for the pickers, read when Settings first opens.
     font_families: Option<Vec<(String, bool)>>,
+    /// The tree as filtered, and the `tree_changes` and filter it's of.
+    found: Option<((u64, String), Vec<Node>)>,
     /// Focus to move to on the next frame, once the target widget exists.
     focus_request: Option<egui::Id>,
     /// The request the editor showed last frame.
@@ -227,6 +229,7 @@ impl App {
             fitted: false,
             window: None,
             font_families: None,
+            found: None,
             focus_request: None,
             editing: None,
             edited: Vec::new(),
@@ -1292,13 +1295,13 @@ impl App {
         let mut rows = Rows::default();
         let open = self.wb.open.as_ref().map(|o| o.path.clone());
         let query = self.wb.tree_filter.trim().to_lowercase();
-        let found;
-        let nodes = if query.is_empty() {
-            &self.wb.tree
-        } else {
-            found = filtered(&self.wb.tree, &query);
-            &found
-        };
+        let of = (self.wb.tree_changes, query.clone());
+        if query.is_empty() {
+            self.found = None;
+        } else if self.found.as_ref().is_none_or(|(was, _)| *was != of) {
+            self.found = Some((of, filtered(&self.wb.tree, &query)));
+        }
+        let nodes = (self.found.as_ref()).map_or(&self.wb.tree, |(_, found)| found);
         let reveal = self.wb.reveal.take();
         let expand =
             |p: &Path| !query.is_empty() || reveal.as_ref().is_some_and(|r| r.starts_with(p));
@@ -1875,7 +1878,7 @@ impl App {
                             }
                             let unsaved = open.is_some_and(Open::dirty).then_some(ORANGE);
                             let label = tab_label(ui, is_active, text, unsaved)
-                                .on_hover_text(self.wb.ws.display_name(&tab.path));
+                                .on_hover_text(self.wb.full_name(&tab.path));
                             if label.clicked() {
                                 show = Some(tab.path.clone());
                             }
@@ -2657,8 +2660,6 @@ impl App {
                 });
         });
 
-        // ponytail: read from SQLite every frame (an indexed query for at most
-        // MAX_RESPONSES rows); cache it per request if it ever shows up in a profile.
         let mut past = Past {
             list: self.wb.ws.responses(&open.path),
             pick: None,
@@ -3580,12 +3581,13 @@ impl App {
                     .min_scrolled_height(room)
                     .show(ui, |ui| {
                         let mut domain = "";
+                        let mut list = LongList::new(ui, "cookies");
                         for (i, r) in rows.iter().enumerate() {
                             if r.domain != domain {
                                 ui.strong(&r.domain);
                                 domain = &r.domain;
                             }
-                            ui.horizontal(|ui| {
+                            list.row(ui, i, |ui| {
                                 if icon_button(ui, icon::TRASH, t("Delete"), None)
                                     .on_hover_text(t("Delete"))
                                     .clicked()
@@ -3877,7 +3879,7 @@ impl App {
     fn runner_ui(&mut self, ui: &mut egui::Ui) {
         let (mut start, mut close, mut export) = (false, false, None);
         let (mut again, mut toggled, mut cancel) = (false, None, false);
-        let tree = self.wb.refresh_run_order();
+        self.wb.refresh_run_order();
         let Some(view) = &mut self.wb.runner else {
             return;
         };
@@ -3995,7 +3997,7 @@ impl App {
             .size_range(180.0..=most);
         let order_changed = held(ui, "runner-order", panel, |ui| {
             ui.add_enabled_ui(!running, |ui| {
-                run_order_ui(ui, &mut view.order, &tree, &self.wb.ws)
+                run_order_ui(ui, &mut view.order, &view.tree, &view.shown)
             })
             .inner
         })
@@ -4054,11 +4056,25 @@ impl App {
                 .auto_shrink(false)
                 .stick_to_bottom(running)
                 .show(ui, |ui| {
+                    let mut line = None;
                     for (i, item) in (run.items.iter().enumerate())
                         .filter(|(_, i)| !view.only_failures || i.failed())
                     {
+                        // One line of its own height: nothing under it.
+                        let plain = !item.failed() && run.open != Some(i);
+                        if let Some(size) =
+                            line.filter(|s: &egui::Vec2| plain && !in_reach(ui, s.y))
+                        {
+                            ui.allocate_space(size);
+                            continue;
+                        }
+                        let top = ui.cursor().top();
                         if run_item_ui(ui, item, run.open == Some(i)) {
                             toggled = Some(i);
+                        }
+                        if plain && line.is_none() {
+                            let gap = ui.spacing().item_spacing.y;
+                            line = Some(egui::vec2(0.0, ui.cursor().top() - top - gap));
                         }
                     }
                 });
@@ -4778,8 +4794,8 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
 fn run_order_ui(
     ui: &mut egui::Ui,
     order: &mut Vec<(PathBuf, bool)>,
-    tree: &[(PathBuf, String)],
-    ws: &Workspace,
+    tree: &[PathBuf],
+    shown: &HashMap<PathBuf, (String, String)>,
 ) -> bool {
     let mut changed = false;
     let ticked = order.iter().filter(|(_, on)| *on).count();
@@ -4800,43 +4816,149 @@ fn run_order_ui(
                 .on_hover_text(reset)
                 .clicked()
             {
-                *order = tree.iter().map(|(p, _)| (p.clone(), true)).collect();
+                *order = tree.iter().map(|p| (p.clone(), true)).collect();
                 changed = true;
             }
         });
     });
     ui.separator();
-    let methods: HashMap<&PathBuf, &str> = tree.iter().map(|(p, m)| (p, m.as_str())).collect();
     let (mut rows, mut dragged, mut dropped) = (Vec::with_capacity(order.len()), None, None);
     egui::ScrollArea::vertical()
         .id_salt("runner-order")
         .auto_shrink(false)
         .show(ui, |ui| {
+            let mut list = LongList::new(ui, "runner-order");
             for (i, (path, on)) in order.iter_mut().enumerate() {
-                let row = ui.horizontal(|ui| {
+                let (rect, grip) = list.row(ui, i, |ui| {
                     let grip = drag_grip(ui);
-                    let name = ws.display_name(path);
+                    let (method, name) = (shown.get(path)).map_or(("", ""), |(m, n)| (m, n));
                     let r = ui.checkbox(on, "");
                     let (enabled, ticked) = (r.enabled(), *on);
                     r.widget_info(|| {
                         let kind = egui::WidgetType::Checkbox;
-                        egui::WidgetInfo::selected(kind, enabled, ticked, &name)
+                        egui::WidgetInfo::selected(kind, enabled, ticked, name)
                     });
                     changed |= r.changed();
-                    method_badge(ui, methods.get(path).copied().unwrap_or_default(), 5);
+                    method_badge(ui, method, 5);
                     ui.add(egui::Label::new(name).truncate());
                     grip
                 });
-                if row.inner.dragged() {
+                if grip.as_ref().is_some_and(egui::Response::dragged) {
                     dragged = Some(i);
-                } else if row.inner.drag_stopped() {
+                } else if grip.is_some_and(|g| g.drag_stopped()) {
                     dropped = Some(i);
                 }
-                rows.push(row.response.rect);
+                rows.push(rect);
             }
             changed |= drag_reorder(ui, order, &rows, dragged, dropped);
         });
     changed
+}
+
+/// How many rows past the edges of the view are still laid out: Tab has a next field to
+/// move to, which then scrolls into view.
+const ROWS_AHEAD: f32 = 4.0;
+
+/// The rows of a list too long to lay out whole each frame: those out of view only keep
+/// their room, except the one with the focus or being dragged. Each is as tall as the
+/// first, which is always laid out.
+struct LongList {
+    id: egui::Id,
+    size: Option<egui::Vec2>,
+    /// What has the focus or is dragged, and the row it was last in.
+    held: [Option<egui::Id>; 2],
+    held_row: Option<usize>,
+}
+
+impl LongList {
+    fn new(ui: &egui::Ui, id: &str) -> Self {
+        let id = egui::Id::new((id, "held-row"));
+        Self {
+            id,
+            size: None,
+            held: [ui.memory(|m| m.focused()), ui.ctx().dragged_id()],
+            held_row: ui.data(|d| d.get_temp(id)),
+        }
+    }
+
+    /// Row `i`: where it is, and what `add` returned if it was laid out.
+    fn row<R>(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> (egui::Rect, Option<R>) {
+        if let Some(size) = self.size.filter(|_| self.held_row != Some(i))
+            && !in_reach(ui, size.y)
+        {
+            return (ui.allocate_space(size).1, None);
+        }
+        let row = ui.horizontal(add);
+        let rect = row.response.rect;
+        self.size.get_or_insert(rect.size());
+        // Not `read_response`: read while the pointer is pressed, it takes the focus away.
+        let here = ui.ctx().viewport(|v| {
+            let at = |id: &egui::Id| Some(v.this_pass.widgets.get(*id)?.rect.center());
+            (self.held.iter().flatten().filter_map(at)).any(|at| rect.contains(at))
+        });
+        if here {
+            ui.data_mut(|d| d.insert_temp(self.id, i));
+        }
+        (rect, Some(row.inner))
+    }
+}
+
+/// Whether the next row, `height` tall, is in view or less than `ROWS_AHEAD` rows from it.
+fn in_reach(ui: &egui::Ui, height: f32) -> bool {
+    let (top, view) = (ui.cursor().top(), ui.clip_rect().y_range());
+    view.expand(ROWS_AHEAD * height)
+        .intersects(egui::Rangef::new(top, top + height))
+}
+
+/// More text than this in a log is laid out only where it's in view: a layout takes about
+/// 200 bytes a character, and a script's full log 800 MB.
+const LAID_OUT: usize = 256 << 10;
+
+/// A script's log, each line wrapped. A line not seen yet has the room its length asks for.
+fn log_lines(ui: &mut egui::Ui, lines: &[String]) {
+    let mono = |line: &str| egui::Label::new(RichText::new(line).monospace()).selectable(true);
+    let text: usize = lines.iter().map(String::len).sum();
+    if text <= LAID_OUT {
+        for line in lines {
+            ui.add(mono(line));
+        }
+        return;
+    }
+    type Heights = Arc<Vec<f32>>;
+    let id = ui.id().with("log-heights");
+    let width = ui.available_width();
+    let of = (lines.len(), text, width.to_bits());
+    let kept = ui.data(|d| d.get_temp::<((usize, usize, u32), Heights)>(id));
+    let mut heights = match kept {
+        Some((was, heights)) if was == of => heights,
+        _ => {
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let (across, row) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+            let columns = (width / across).floor().max(1.0) as usize;
+            let rows = |line: &String| -> usize {
+                (line.split('\n'))
+                    .map(|l| l.chars().count().div_ceil(columns).max(1))
+                    .sum()
+            };
+            Arc::new(lines.iter().map(|l| rows(l) as f32 * row).collect())
+        }
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if !in_reach(ui, heights[i]) {
+            ui.allocate_space(egui::vec2(width, heights[i]));
+            continue;
+        }
+        let height = ui.add(mono(line)).rect.height();
+        if height != heights[i] {
+            Arc::make_mut(&mut heights)[i] = height;
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (of, heights)));
 }
 
 /// A row's handle for `drag_reorder`: rows move by it, as their fields take the clicks.
@@ -5113,6 +5235,13 @@ fn tree_ui(
             Node::Request {
                 name, path, method, ..
             } => {
+                let height = ui.spacing().interact_size.y;
+                let dragged = ui.ctx().dragged_id();
+                if !in_reach(ui, height) && dragged.is_none_or(|id| id != tree_row_id(path)) {
+                    let size = egui::vec2(ui.available_width(), height);
+                    rows.push(path, ui.allocate_space(size).1, None);
+                    continue;
+                }
                 let picked = match view.picked.is_empty() {
                     true => view.open == Some(path.as_path()) && view.folder.is_none(),
                     false => view.picked.contains(path),
@@ -5150,6 +5279,11 @@ fn tree_ui(
     }
 }
 
+/// By path, so a row held in a drag stays the same widget while the tree changes.
+fn tree_row_id(path: &Path) -> egui::Id {
+    egui::Id::new(("tree-row", path))
+}
+
 /// One tree row across the whole width: a click or a drag anywhere on it counts (not just
 /// on the name), and the name is cut short before `right` and the room kept for "⋯".
 fn tree_row(
@@ -5162,9 +5296,7 @@ fn tree_row(
 ) -> egui::Response {
     let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    // By path, so a row held in a drag stays the same widget while the tree changes.
-    let id = egui::Id::new(("tree-row", path));
-    let row = ui.interact(rect, id, egui::Sense::click_and_drag());
+    let row = ui.interact(rect, tree_row_id(path), egui::Sense::click_and_drag());
     row.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name)
     });
@@ -5692,6 +5824,7 @@ fn kv_table(
         });
     }
     let (mut rects, mut dragged, mut dropped) = (Vec::with_capacity(existing), None, None);
+    let mut list = LongList::new(ui, id);
     // Plain rows, not egui::Grid: Grid clamps a cell to last frame's column width, so
     // text fields that start narrow stay narrow forever.
     for (i, row) in rows
@@ -5699,7 +5832,7 @@ fn kv_table(
         .chain(std::iter::once(&mut blank))
         .enumerate()
     {
-        let line = ui.horizontal(|ui| {
+        let (rect, grip) = list.row(ui, i, |ui| {
             let real = i < existing;
             let grip = if real {
                 let grip = drag_grip(ui);
@@ -5776,13 +5909,15 @@ fn kv_table(
             }
             grip
         });
-        if let Some(grip) = line.inner {
+        if let Some(grip) = grip.flatten() {
             if grip.dragged() {
                 dragged = Some(i);
             } else if grip.drag_stopped() {
                 dropped = Some(i);
             }
-            rects.push(line.response.rect);
+        }
+        if i < existing {
+            rects.push(rect);
         }
     }
     match remove {
@@ -10110,9 +10245,7 @@ fn response_ui(
                 .id_salt("response-console")
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    for line in &shown.logs {
-                        ui.add(egui::Label::new(RichText::new(line).monospace()).selectable(true));
-                    }
+                    log_lines(ui, &shown.logs);
                 });
         }
         (_, Err(e)) => {
@@ -11181,6 +11314,8 @@ fn status_color(status: u16) -> Color32 {
 
 #[cfg(test)]
 mod ui_tests {
+    mod stress;
+
     use egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -14773,6 +14908,50 @@ mod ui_tests {
             texts.iter().find(|(s, ..)| s == text).unwrap().1.left()
         };
         assert_eq!(left("a"), left("base"));
+    }
+
+    /// Only the rows in view are drawn: the one being typed in stays, or what's typed after
+    /// a scroll would be lost.
+    #[test]
+    fn a_long_table_keeps_the_field_being_typed_in() {
+        let rows: Vec<KeyValue> = (0..300)
+            .map(|i| KeyValue::new(format!("k{i}"), "v"))
+            .collect();
+        let mut h = Harness::new_ui_state(
+            |ui, rows: &mut Vec<KeyValue>| {
+                ui.set_width(700.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    kv_table(ui, "env-shared", rows, &HashMap::new(), true);
+                });
+            },
+            rows,
+        );
+        h.run();
+        let fields = |h: &Harness<'_, Vec<KeyValue>>| {
+            (h.get_all_by_role(Role::TextInput))
+                .filter_map(|n| n.value())
+                .collect::<Vec<_>>()
+        };
+        assert!(!fields(&h).contains(&"k299".into()), "far below, not drawn");
+        let first = (h.get_all_by_role(Role::TextInput))
+            .find(|n| n.value().as_deref() == Some("k0"))
+            .unwrap();
+        first.focus();
+        let over = first.rect().center();
+        h.run();
+        h.hover_at(over);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -50000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(60);
+        assert!(fields(&h).contains(&"k299".into()), "scrolled to");
+        h.event(egui::Event::Text("typed".into()));
+        h.run();
+        let key = &h.state()[0].key;
+        assert!(key.contains("typed"), "{key}");
     }
 
     /// The runner runs what's ticked in the order dragged to, stops at the first failure
@@ -20761,8 +20940,16 @@ mod ui_tests {
         h.state_mut().wb.cookie_manager = true;
         h.run();
         inside(&h, "cookies", &["Cookies", "Close", "Clear all"]);
-        h.get_by_label("c39=1").scroll_to_me();
-        h.run();
+        let over = h.get_by_label("c00=1").rect().center();
+        h.hover_at(over);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        // Scrolling is animated.
+        h.run_steps(60);
         inside(&h, "cookies, scrolled", &["c39=1", "Cookies", "Close"]);
         shot(&mut h, "99-short-cookies");
     }
@@ -21163,6 +21350,40 @@ mod ui_tests {
             .role(Role::Button)
             .label("Copy");
         assert!(h.query(by).is_none());
+    }
+
+    /// A script that logs each response fills the log to its cap, 1,000 lines of 4 KB:
+    /// laid out whole it took 800 MB, on machines with less than 1 GB free.
+    #[test]
+    fn regression_fb20261223e_a_full_console_is_laid_out_only_where_its_in_view() {
+        let mut h = with_request("full-console");
+        show_response(&mut h, "application/json", "{}".into());
+        let line = |i: usize| format!("line {i} {}", "word ".repeat(800));
+        h.state_mut().wb.response.as_mut().unwrap().logs = (0..1000).map(line).collect();
+        h.state_mut().wb.resp_tab = RespTab::Console;
+        h.run();
+        let drawn = |h: &Harness<'_, App>| -> Vec<String> {
+            let labels = h.get_all_by_role(Role::Label).filter_map(|n| n.value());
+            (labels.filter(|l| l.starts_with("line ")))
+                .map(|l| l.split(' ').nth(1).unwrap().to_owned())
+                .collect()
+        };
+        let first = drawn(&h);
+        assert_eq!(first[0], "0");
+        assert!(first.len() < 20, "{} lines laid out", first.len());
+        let over = (h.get_all_by_role(Role::Label))
+            .find(|n| n.value().is_some_and(|v| v.starts_with("line 0 ")))
+            .unwrap()
+            .rect();
+        h.hover_at(egui::pos2(over.center().x, over.top() + 4.0));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -10_000_000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(60);
+        assert_eq!(drawn(&h).last().unwrap(), "999", "the last is reached");
     }
 
     /// Import is where a first-time user looks: on the sidebar's toolbar and in the empty

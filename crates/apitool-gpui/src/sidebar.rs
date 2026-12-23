@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use apitool_core::i18n::{t, tf};
@@ -25,7 +26,7 @@ use crate::tree_menu::row_menu;
 use crate::window::ApiWindow;
 
 /// What a drag in the tree holds: these rows, in the tree's order.
-pub(crate) struct Held(pub Vec<PathBuf>);
+pub(crate) struct Held(pub Rc<Vec<PathBuf>>);
 
 /// What follows the pointer while rows are dragged.
 struct HeldLabel(SharedString);
@@ -267,7 +268,7 @@ impl ApiWindow {
         let Some(at) = self.drop_target(&held.0, window.mouse_position(), cx) else {
             return;
         };
-        self.wb.drop_held(held.0.clone(), at);
+        self.wb.drop_held(held.0.to_vec(), at);
         self.sync(window, cx);
         cx.notify();
     }
@@ -371,21 +372,11 @@ impl ApiWindow {
 
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let methods = self.methods.clone();
-        let statuses: HashMap<SharedString, u16> = (self.wb.statuses.iter())
-            .map(|(p, s)| (p.display().to_string().into(), *s))
-            .collect();
-        let (rows, _) = self.tree_rows(cx);
-        let held: HashMap<SharedString, (Vec<PathBuf>, SharedString)> = (rows.iter())
-            .map(|r| {
-                let held = self.wb.held(&r.path, &rows);
-                let label = match held.as_slice() {
-                    [one] => self.wb.name_of(one),
-                    all => tf("{} items", &[&all.len()]),
-                };
-                (r.path.display().to_string().into(), (held, label.into()))
-            })
-            .collect();
+        let any_picked = !self.wb.tree_picked.is_empty();
+        let picks = Rc::new(match any_picked {
+            true => self.wb.held_picks(&self.tree_rows(cx).0),
+            false => Vec::new(),
+        });
         // The open request is lit while nothing is picked and no folder is clicked.
         let lit: HashSet<SharedString> = match self.wb.tree_picked.is_empty() {
             true => (self.wb.tree_folder.as_ref())
@@ -403,7 +394,7 @@ impl ApiWindow {
         let (hovered, more_open) = (self.hovered.clone(), self.more_open.clone());
         let accent = cx.theme().ring;
         let lit_bg = cx.theme().list_active;
-        let rows = tree(&self.tree, move |ix, entry, _, _, _| {
+        let rows = tree(&self.tree, move |ix, entry, _, _, cx| {
             let item = entry.item();
             let id = item.id.clone();
             let path = PathBuf::from(id.as_ref());
@@ -414,11 +405,21 @@ impl ApiWindow {
                 _ => "",
             };
             let row = div().flex().items_center().gap_1().text_sm();
-            let row = match methods.get(&id) {
+            let view = this.upgrade();
+            let view = view.as_ref().map(|v| v.read(cx));
+            let row = match view.and_then(|v| v.methods.get(&id)) {
                 Some(method) => row.child(ApiWindow::method_label(method, px(40.))),
                 None => row.child(div().w(px(12.)).child(mark)),
             };
-            let (held, label) = held.get(&id).cloned().unwrap_or_default();
+            let status = view.and_then(|v| v.wb.statuses.get(&path).copied());
+            let held = match any_picked && lit.contains(&id) {
+                true => picks.clone(),
+                false => Rc::new(vec![path.clone()]),
+            };
+            let label: SharedString = match (held.as_slice(), view) {
+                ([one], Some(v)) => v.wb.name_of(one).into(),
+                (all, _) => tf("{} items", &[&all.len()]).into(),
+            };
             let show_more =
                 !dragging && (hovered.as_ref() == Some(&id) || more_open.as_ref() == Some(&id));
             let on_click = {
@@ -478,12 +479,12 @@ impl ApiWindow {
                                 .test_text(item.label.clone())
                                 .child(item.label.clone()),
                         )
-                        .children(statuses.get(&id).map(|status| {
+                        .children(status.map(|status| {
                             div()
                                 .id(("row-status", ix))
                                 .flex_none()
                                 .text_xs()
-                                .text_color(theme::color(status_rgb(*status)))
+                                .text_color(theme::color(status_rgb(status)))
                                 .tooltip(|window, cx| {
                                     Tooltip::new(t("Last response")).build(window, cx)
                                 })

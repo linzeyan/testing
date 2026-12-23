@@ -1164,6 +1164,15 @@ impl<I, U> Workbench<I, U> {
         (self.names.get(path).cloned()).unwrap_or_else(|| leaf_name(path))
     }
 
+    /// "folder/request": as `Workspace::display_name`, without asking the database.
+    pub fn full_name(&self, path: &Path) -> String {
+        let name = self.name_of(path);
+        match (path.parent()).map(|dir| self.ws.display_name(dir)) {
+            Some(dir) if !dir.is_empty() => format!("{dir}/{name}"),
+            _ => name,
+        }
+    }
+
     /// From the saved files, so unsaved edits aren't documented.
     /// Copies what's saved, like Postman: unsaved edits stay in the original's tab. A
     /// duplicated request opens, ready to change.
@@ -1350,11 +1359,9 @@ impl<I, U> Workbench<I, U> {
         let Some(view) = &self.capture else {
             return;
         };
-        let har = view
-            .flows
-            .with(|list| crate::capture::har(&list.iter().collect::<Vec<_>>()));
-        let text = serde_json::to_string_pretty(&har).unwrap_or_default();
-        match std::fs::write(to, text) {
+        let saved =
+            std::fs::File::create(to).and_then(|file| crate::capture::save_har(&view.flows, file));
+        match saved {
             Ok(()) => self.status = tf("Saved {}", &[&to.display()]),
             Err(e) => self.fail(format!("{}: {e}", to.display())),
         }
@@ -1693,7 +1700,6 @@ impl<I, U> Workbench<I, U> {
             .flatten()
             .filter_map(|(key, on)| Some((self.ws.request_path(key).ok()?, *on)))
             .collect();
-        let order = run_order(&tree_requests(&self.tree, &scope), &kept);
         let options = self.run_options.get(&self.ws.key(&scope)).cloned();
         self.runner = Some(RunnerView {
             scope,
@@ -1704,13 +1710,17 @@ impl<I, U> Workbench<I, U> {
                 .map(|p| p.data_path.clone())
                 .unwrap_or_default(),
             delay_ms: prev.as_ref().map_or(0, |p| p.delay_ms),
-            order,
+            order: kept,
+            tree: Vec::new(),
+            shown: HashMap::new(),
+            seen: None,
             bail: prev.as_ref().is_some_and(|p| p.bail),
             options: options.unwrap_or_default(),
             only_failures: false,
             error: String::new(),
             run: None,
         });
+        self.refresh_run_order();
         (self.runner_shown, self.capture_shown, self.folder_shown) = (true, false, false);
     }
 
@@ -1725,22 +1735,32 @@ impl<I, U> Workbench<I, U> {
         self.runner = None;
     }
 
-    /// The runner's scope's requests in tree order, with their methods; the order follows
-    /// the tree: requests made since the pane opened join at the end.
-    pub fn refresh_run_order(&mut self) -> Vec<(PathBuf, String)> {
-        let Some(view) = &mut self.runner else {
-            return Vec::new();
+    /// The runner's order follows the tree: requests made since the pane opened join at
+    /// the end.
+    pub fn refresh_run_order(&mut self) {
+        let Some(mut view) = self.runner.take() else {
+            return;
         };
-        let tree = tree_requests(&self.tree, &view.scope);
-        view.order = run_order(&tree, &view.order);
-        tree
+        if view.seen != Some(self.tree_changes) {
+            let tree = tree_requests(&self.tree, &view.scope);
+            view.order = run_order(&tree, &view.order);
+            view.tree = tree.iter().map(|(p, _)| p.clone()).collect();
+            view.shown = (tree.into_iter())
+                .map(|(p, method)| {
+                    let name = self.full_name(&p);
+                    (p, (method, name))
+                })
+                .collect();
+            view.seen = Some(self.tree_changes);
+        }
+        self.runner = Some(view);
     }
 
     /// Back to the tree's order, every request ticked.
     pub fn reset_run_order(&mut self) {
-        let tree = self.refresh_run_order();
+        self.refresh_run_order();
         if let Some(view) = &mut self.runner {
-            view.order = tree.into_iter().map(|(p, _)| (p, true)).collect();
+            view.order = view.tree.iter().map(|p| (p.clone(), true)).collect();
         }
         self.keep_run_order();
     }
@@ -1748,12 +1768,12 @@ impl<I, U> Workbench<I, U> {
     /// Keeps the runner's order and ticks for its scope, for next time; the tree's own
     /// order, all ticked, needs no entry.
     pub fn keep_run_order(&mut self) {
-        let tree = self.refresh_run_order();
+        self.refresh_run_order();
         let Some(view) = &self.runner else {
             return;
         };
         let key = self.ws.key(&view.scope);
-        let as_tree = (view.order.iter().map(|(p, _)| p)).eq(tree.iter().map(|(p, _)| p));
+        let as_tree = (view.order.iter().map(|(p, _)| p)).eq(&view.tree);
         match as_tree && view.order.iter().all(|(_, on)| *on) {
             true => self.run_orders.remove(&key),
             false => {

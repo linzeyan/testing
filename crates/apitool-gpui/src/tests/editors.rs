@@ -1031,6 +1031,39 @@ fn mqtt_properties_wait_for_5_and_reset_keeps_the_topics(cx: &mut TestAppContext
     assert!(disabled(id("settings-reset"), handle, cx));
 }
 
+/// Only the rows in view are drawn: the one being typed in stays, or what's typed after a
+/// scroll would be lost.
+#[gpui_kit::test]
+fn a_long_table_keeps_the_field_being_typed_in(cx: &mut TestAppContext) {
+    let (handle, view, _) = on_request(
+        "long-table",
+        "https://example.test/",
+        |r| {
+            r.headers = (0..300)
+                .map(|i| KeyValue::new(format!("X-{i}"), "v"))
+                .collect();
+        },
+        cx,
+    );
+    tab(&view, ReqTab::Headers, handle, cx);
+    let field = |row, cx: &mut TestAppContext| kv_field(&view, |v| &v.headers, Some(row), 1, cx);
+    let (first, last) = (field(1, cx), field(299, cx));
+    assert!(!found(("input", last), handle, cx), "far below, not drawn");
+    type_into(first, "typed", handle, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let down = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-30000.)));
+        window.scroll("request-pane", down, cx)
+    })
+    .unwrap();
+    settle(handle, cx);
+    assert!(found(("input", last), handle, cx), "scrolled to");
+    cx.update_window(handle.into(), |_, window, cx| window.input(" more", cx))
+        .unwrap();
+    settle(handle, cx);
+    let value = draft(&view, cx).headers[1].value.clone();
+    assert!(value.contains("typed more"), "{value}");
+}
+
 /// A connected stream keeps its tab: the next request clicked took the place of its
 /// preview tab, the stream going on with no tab to reach it by.
 #[gpui_kit::test]

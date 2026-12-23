@@ -61,6 +61,7 @@ pub const MAX_RESPONSES: usize = 10;
 const MAX_RESPONSE_BODY: usize = 1 << 20;
 
 /// One past response of a request, without its body.
+#[derive(Clone)]
 pub struct ResponseMeta {
     pub id: i64,
     /// Unix seconds.
@@ -231,6 +232,14 @@ pub struct State {
     pub remote: crate::sync::Remote,
 }
 
+/// The tree as `Workspace::mine` last laid it out.
+struct Written {
+    version: (i64, u64),
+    /// A hash of the rows it was laid out from.
+    rows: u64,
+    fingerprint: String,
+}
+
 /// Clones share one connection: the GUI's mock server reads from its own thread.
 #[derive(Clone)]
 pub struct Workspace {
@@ -238,6 +247,10 @@ pub struct Workspace {
     db: Arc<Mutex<Connection>>,
     /// The tree files' sizes and times as `disk` last read them, and their fingerprint.
     seen: Arc<Mutex<Option<(u64, String)>>>,
+    written: Arc<Mutex<Option<Written>>>,
+    /// What `responses` last listed: a kept response never changes, and its size takes
+    /// reading all of it.
+    listed: Arc<Mutex<Vec<ResponseMeta>>>,
 }
 
 /// `$var/apitool`, or `~/default/apitool` when `var` isn't set (or is relative, which the
@@ -499,6 +512,8 @@ impl Workspace {
                 root: root.clone(),
                 db: Arc::new(Mutex::new(connect(&new)?)),
                 seen: Default::default(),
+                written: Default::default(),
+                listed: Default::default(),
             };
             let imported = ws.import(&root, true).and_then(|_| {
                 // In step with what was just read, so the first `sync` doesn't ask.
@@ -515,6 +530,8 @@ impl Workspace {
             db: Arc::new(Mutex::new(connect(&path)?)),
             root,
             seen: Default::default(),
+            written: Default::default(),
+            listed: Default::default(),
         };
         ws.ignore()?;
         ws.seal_secrets();
@@ -838,28 +855,50 @@ impl Workspace {
 
     /// Newest first.
     pub fn responses(&self, path: &Path) -> Vec<ResponseMeta> {
+        let key = self.key(path);
         let db = self.db();
+        let mut listed = self.listed.lock().unwrap_or_else(|e| e.into_inner());
         let rows = db
-            // The size from the kept JSON: no column of its own to fill for older rows.
-            .prepare(
-                "SELECT id, at, status, ms, length(CAST(json_extract(response, '$.body') AS BLOB)), \
-                 coalesce(json_extract(response, '$.truncated'), 0) \
-                 FROM responses WHERE path = ?1 ORDER BY id DESC",
+            .prepare_cached(
+                "SELECT id, at, status, ms FROM responses WHERE path = ?1 ORDER BY id DESC",
             )
             .and_then(|mut q| {
-                let rows = q.query_map([self.key(path)], |r| {
+                let rows = q.query_map([key], |r| {
                     Ok(ResponseMeta {
                         id: r.get(0)?,
                         at: r.get::<_, i64>(1)? as u64,
                         status: r.get(2)?,
                         ms: r.get::<_, i64>(3)? as u64,
-                        size: r.get::<_, Option<i64>>(4)?.unwrap_or_default() as usize,
-                        cut: r.get::<_, i64>(5)? != 0,
+                        size: 0,
+                        cut: false,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             });
-        rows.unwrap_or_default()
+        let mut rows = rows.unwrap_or_default();
+        for row in &mut rows {
+            // Not by id alone: SQLite gives a deleted row's id again.
+            let same = |r: &&ResponseMeta| {
+                (r.id, r.at, r.status, r.ms) == (row.id, row.at, row.status, row.ms)
+            };
+            (row.size, row.cut) = match listed.iter().find(same) {
+                Some(r) => (r.size, r.cut),
+                // From the kept JSON: no column of its own to fill for older rows.
+                None => db
+                    .query_row(
+                        "SELECT length(CAST(json_extract(response, '$.body') AS BLOB)), \
+                         coalesce(json_extract(response, '$.truncated'), 0) \
+                         FROM responses WHERE id = ?1",
+                        [row.id],
+                        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .map_or((0, false), |(size, cut)| {
+                        (size.unwrap_or_default() as usize, cut != 0)
+                    }),
+            };
+        }
+        listed.clone_from(&rows);
+        rows
     }
 
     /// Each request's latest kept status, for the tree.
@@ -893,8 +932,9 @@ impl Workspace {
     }
 
     pub fn clear_responses(&self, path: &Path) -> Result<(), String> {
+        let key = self.key(path);
         let db = self.db();
-        sql(db.execute("DELETE FROM responses WHERE path = ?1", [self.key(path)])).map(drop)
+        sql(db.execute("DELETE FROM responses WHERE path = ?1", [key])).map(drop)
     }
 
     /// The cookie jar as `Jar::to_json` wrote it; empty when there is none yet.
@@ -1133,7 +1173,14 @@ impl Workspace {
                     })
                     .collect();
                 folders.retain(|(key, _)| !key.is_empty());
-                self.nodes("", &folders, &requests, &settings)
+                let mut inside: HashMap<&str, Inside> = HashMap::new();
+                for (key, _) in &folders {
+                    inside.entry(parent_of(key)).or_default().0.push(key);
+                }
+                for r in &requests {
+                    inside.entry(parent_of(&r.key)).or_default().1.push(r);
+                }
+                self.nodes("", &inside, &settings)
             }
             (Err(e), _) | (_, Err(e)) => {
                 log::error!("workspace database: {e}");
@@ -1148,23 +1195,24 @@ impl Workspace {
     fn nodes(
         &self,
         parent: &str,
-        folders: &[(String, String)],
-        requests: &[Listed],
+        inside: &HashMap<&str, Inside>,
         settings: &HashMap<String, Folder>,
     ) -> Vec<Node> {
+        let (folders, requests) = inside
+            .get(parent)
+            .map_or((&[][..], &[][..]), |(f, r)| (f, r));
         let mut subfolders: Vec<Node> = folders
             .iter()
-            .filter(|(key, _)| parent_of(key) == parent)
-            .map(|(key, _)| Node::Folder {
+            .map(|key| Node::Folder {
                 name: unescape_name(leaf_of(key)),
                 path: self.folder_at(key),
-                children: self.nodes(key, folders, requests, settings),
-                sort: (settings.get(key)).map_or((SortBy::None, false), |f| (f.sort, f.descending)),
+                children: self.nodes(key, inside, settings),
+                sort: (settings.get(*key))
+                    .map_or((SortBy::None, false), |f| (f.sort, f.descending)),
             })
             .collect();
         let mut here: Vec<Node> = requests
             .iter()
-            .filter(|r| parent_of(&r.key) == parent)
             .map(|r| Node::Request {
                 name: match r.name.is_empty() {
                     true => unescape_name(leaf_of(&r.key)),
@@ -1182,9 +1230,10 @@ impl Workspace {
         subfolders.extend(here);
         let folder = settings.get(parent);
         if let Some(order) = folder.map(|f| &f.order).filter(|o| !o.is_empty()) {
+            let order: HashMap<&String, usize> = order.iter().zip(0..).collect();
             // Stable, so the unlisted follow in the default order.
-            let at = |n: &Node| order.iter().position(|t| *t == tag(n.path()));
-            subfolders.sort_by_key(|n| at(n).unwrap_or(usize::MAX));
+            subfolders
+                .sort_by_cached_key(|n| order.get(&tag(n.path())).copied().unwrap_or(usize::MAX));
         }
         if let Some(f) = folder.filter(|f| !f.sort.is_none()) {
             sort_requests(&mut subfolders, f.sort, f.descending);
@@ -1382,10 +1431,48 @@ impl Workspace {
         if paths.is_empty() {
             return Err(tf("no requests under {}", &[&self.display_name(scope)]));
         }
-        paths
-            .iter()
-            .map(|p| Ok((self.display_name(p), self.load_request_in(p, env)?)))
-            .collect()
+        self.load_requests(&paths, env).into_iter().collect()
+    }
+
+    /// Each of `paths` with its full name, as `load_request_in` gives it, what a folder's
+    /// requests inherit read once.
+    pub fn load_requests(
+        &self,
+        paths: &[PathBuf],
+        env: Option<&str>,
+    ) -> Vec<Result<(String, Request), String>> {
+        let mut above: HashMap<&Path, (String, Inherited)> = HashMap::new();
+        let mut loaded = Vec::with_capacity(paths.len());
+        for path in paths {
+            let key = self.key(path);
+            let dir = path.parent().unwrap_or(path);
+            loaded.push((|| {
+                let mut req = self.stored(&key)?;
+                req.sync_params();
+                if !above.contains_key(dir) {
+                    above.insert(dir, (self.display_name(dir), self.inherited(path, env)?));
+                }
+                let (folder, inherited) = &above[dir];
+                req.inherited = inherited.clone();
+                let name = match req.name.is_empty() {
+                    true => unescape_name(leaf_of(&key)),
+                    false => req.name.clone(),
+                };
+                let name = match folder.is_empty() {
+                    true => name,
+                    false => format!("{folder}/{name}"),
+                };
+                Ok((name, req))
+            })());
+        }
+        loaded
+    }
+
+    /// Differs once anything in the workspace was written, by this process or another.
+    pub fn version(&self) -> (i64, u64) {
+        let db = self.db();
+        let others = db.query_row("PRAGMA data_version", [], |r| r.get(0));
+        (others.unwrap_or_default(), db.total_changes())
     }
 
     /// A new request named `name` in `dir`; others there may have that name too.
@@ -1917,9 +2004,8 @@ impl Workspace {
     /// the database by writing the tree, the files (a git pull) by being read in. When both
     /// changed, nothing is touched and `resolve` takes the user's pick.
     pub fn sync(&self) -> Result<Synced, String> {
-        let plan = self.plan(&self.root)?;
         let files = tree_stats(&self.root);
-        let mine = fingerprint(&self.root, &plan.files);
+        let (mine, plan) = self.mine()?;
         let disk = self.disk(&files)?;
         // Never in step before: an empty folder takes the database, a tree it doesn't
         // match has to be asked about.
@@ -1936,6 +2022,7 @@ impl Workspace {
         let synced = if disk == last || files.is_empty() {
             // A tree gone altogether is a folder deleted or moved by mistake far more
             // often than everything deleted on purpose elsewhere: write it again.
+            let plan = plan.map_or_else(|| self.plan(&self.root), Ok)?;
             self.write(&self.root, &plan)?;
             Synced::Exported
         } else if mine == last {
@@ -1957,6 +2044,34 @@ impl Workspace {
         }
         self.export(&self.root)?;
         self.put(SYNCED, &self.disk(&tree_stats(&self.root))?)
+    }
+
+    /// The `fingerprint` of the tree the database would write, and that tree when it had to
+    /// be laid out: not while the rows are as they last were, as `sync` runs on every focus
+    /// change.
+    fn mine(&self) -> Result<(String, Option<Plan>), String> {
+        use std::hash::{Hash, Hasher};
+        let version = self.version();
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = written.as_ref().filter(|w| w.version == version) {
+            return Ok((kept.fingerprint.clone(), None));
+        }
+        let rows = self.rows()?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        rows.hash(&mut hasher);
+        let stamp = hasher.finish();
+        if let Some(kept) = written.as_mut().filter(|w| w.rows == stamp) {
+            kept.version = version;
+            return Ok((kept.fingerprint.clone(), None));
+        }
+        let plan = plan_of(&self.root, &rows)?;
+        let fingerprint = fingerprint(&self.root, &plan.files);
+        *written = Some(Written {
+            version,
+            rows: stamp,
+            fingerprint: fingerprint.clone(),
+        });
+        Ok((fingerprint, Some(plan)))
     }
 
     /// The `fingerprint` of the tree files, read only when one changed size or time since
@@ -1996,71 +2111,22 @@ impl Workspace {
     }
 
     fn plan(&self, dir: &Path) -> Result<Plan, String> {
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        let mut folders: HashSet<PathBuf> = HashSet::new();
-        let collections = dir.join("collections");
-        folders.insert(collections.clone());
-        let place = |key: &str| {
-            let parts = key.split('/').filter(|p| !p.is_empty());
-            parts.fold(collections.clone(), |path, part| path.join(part))
+        plan_of(dir, &self.rows()?)
+    }
+
+    fn rows(&self) -> Result<Rows, String> {
+        let db = self.db();
+        let rows = |query: &str| -> Result<Vec<(String, String)>, String> {
+            let mut q = sql(db.prepare(query))?;
+            let rows = sql(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))?;
+            sql(rows.collect())
         };
-        let (folder_rows, request_rows, env_names) = {
-            let db = self.db();
-            let rows = |query: &str| -> Result<Vec<(String, String)>, String> {
-                let mut q = sql(db.prepare(query))?;
-                let rows = sql(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))?;
-                sql(rows.collect())
-            };
-            (
-                rows("SELECT path, settings FROM folders")?,
-                rows("SELECT path, request FROM requests")?,
-                rows("SELECT name, shared FROM envs")?,
-            )
-        };
-        for (key, settings) in &folder_rows {
-            let at = place(key);
-            if !settings.is_empty() {
-                let folder: Folder =
-                    serde_json::from_str(settings).map_err(|e| format!("folder \"{key}\": {e}"))?;
-                let text = toml::to_string_pretty(&folder).map_err(|e| e.to_string())?;
-                files.push((at.join(FOLDER), text));
-            }
-            folders.extend(
-                at.ancestors()
-                    .take_while(|a| a.starts_with(&collections))
-                    .map(Path::to_path_buf),
-            );
-        }
-        for (key, json) in &request_rows {
-            let req: Request =
-                serde_json::from_str(json).map_err(|e| format!("request \"{key}\": {e}"))?;
-            let (parent, name) = key.rsplit_once('/').unwrap_or(("", key));
-            let text = toml::to_string_pretty(&req).map_err(|e| e.to_string())?;
-            files.push((place(parent).join(format!("{name}.toml")), text));
-            folders.extend(
-                place(parent)
-                    .ancestors()
-                    .take_while(|a| a.starts_with(&collections))
-                    .map(Path::to_path_buf),
-            );
-        }
-        let env_dir = dir.join("environments");
-        for (name, shared) in &env_names {
-            let vars: Vec<KeyValue> =
-                serde_json::from_str(shared).map_err(|e| format!("environment \"{name}\": {e}"))?;
-            let scope = self.load_scope(Some(name.as_str()).filter(|n| !n.is_empty()))?;
-            let text =
-                toml::to_string_pretty(&EnvFile { vars, scope }).map_err(|e| e.to_string())?;
-            let path = match name.is_empty() {
-                true => dir.join("globals.toml"),
-                false => env_dir.join(format!("{name}.toml")),
-            };
-            files.push((path, text));
-        }
-        Ok(Plan {
-            files,
-            folders,
-            requests: request_rows.len(),
+        let mut envs = sql(db.prepare("SELECT name, shared, scope FROM envs"))?;
+        let envs = sql(envs.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        Ok(Rows {
+            folders: rows("SELECT path, settings FROM folders")?,
+            requests: rows("SELECT path, request FROM requests")?,
+            envs: sql(envs.collect())?,
         })
     }
 
@@ -2092,6 +2158,75 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// What the tree files are written from, as stored.
+#[derive(Hash)]
+struct Rows {
+    folders: Vec<(String, String)>,
+    requests: Vec<(String, String)>,
+    /// Name, shared variables, scope.
+    envs: Vec<(String, String, String)>,
+}
+
+fn plan_of(dir: &Path, rows: &Rows) -> Result<Plan, String> {
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    let mut folders: HashSet<PathBuf> = HashSet::new();
+    let collections = dir.join("collections");
+    folders.insert(collections.clone());
+    let place = |key: &str| {
+        let parts = key.split('/').filter(|p| !p.is_empty());
+        parts.fold(collections.clone(), |path, part| path.join(part))
+    };
+    for (key, settings) in &rows.folders {
+        let at = place(key);
+        if !settings.is_empty() {
+            let folder: Folder =
+                serde_json::from_str(settings).map_err(|e| format!("folder \"{key}\": {e}"))?;
+            let text = toml::to_string_pretty(&folder).map_err(|e| e.to_string())?;
+            files.push((at.join(FOLDER), text));
+        }
+        folders.extend(
+            at.ancestors()
+                .take_while(|a| a.starts_with(&collections))
+                .map(Path::to_path_buf),
+        );
+    }
+    for (key, json) in &rows.requests {
+        let req: Request =
+            serde_json::from_str(json).map_err(|e| format!("request \"{key}\": {e}"))?;
+        let (parent, name) = key.rsplit_once('/').unwrap_or(("", key));
+        let text = toml::to_string_pretty(&req).map_err(|e| e.to_string())?;
+        files.push((place(parent).join(format!("{name}.toml")), text));
+        folders.extend(
+            place(parent)
+                .ancestors()
+                .take_while(|a| a.starts_with(&collections))
+                .map(Path::to_path_buf),
+        );
+    }
+    let env_dir = dir.join("environments");
+    for (name, shared, scope) in &rows.envs {
+        let vars: Vec<KeyValue> =
+            serde_json::from_str(shared).map_err(|e| format!("environment \"{name}\": {e}"))?;
+        let scope: Scope = match scope.as_str() {
+            "" => Scope::default(),
+            json => {
+                serde_json::from_str(json).map_err(|e| format!("environment \"{name}\": {e}"))?
+            }
+        };
+        let text = toml::to_string_pretty(&EnvFile { vars, scope }).map_err(|e| e.to_string())?;
+        let path = match name.is_empty() {
+            true => dir.join("globals.toml"),
+            false => env_dir.join(format!("{name}.toml")),
+        };
+        files.push((path, text));
+    }
+    Ok(Plan {
+        files,
+        folders,
+        requests: rows.requests.len(),
+    })
 }
 
 /// What `export` writes: each file with its text, and the folders, empty ones included.
@@ -2404,6 +2539,9 @@ fn sort_requests(nodes: &mut [Node], by: SortBy, descending: bool) {
         _ => rank(a).cmp(&rank(b)),
     });
 }
+
+/// A folder's own folders' keys and requests.
+type Inside<'a> = (Vec<&'a str>, Vec<&'a Listed>);
 
 /// A request row as the tree lists it.
 struct Listed {
@@ -2979,6 +3117,13 @@ mod tests {
         // Renaming keeps them with the request; deleting takes them along.
         let renamed = ws.rename(&path, "s").unwrap();
         assert_eq!(ws.responses(&renamed).len(), MAX_RESPONSES);
+        // By name as by path, which hung: finding the name locks the database too.
+        let by_name = ws.collections().join("s.toml");
+        assert_eq!(ws.responses(&by_name).len(), MAX_RESPONSES);
+        ws.clear_responses(&by_name).unwrap();
+        assert!(ws.responses(&renamed).is_empty());
+        ws.add_response(&renamed, &resp(200, String::new()))
+            .unwrap();
         ws.delete(&renamed).unwrap();
         let again = ws.create_request(&ws.collections(), "s").unwrap();
         assert!(
@@ -3013,6 +3158,18 @@ mod tests {
         touch(at + Duration::from_secs(1));
         assert_eq!(ws.sync().unwrap(), Synced::Imported);
         assert_eq!(ws.load_request(&path).unwrap().url, "http://bbbb");
+        // The database's side is kept between looks too: an edit is seen, whichever process
+        // made it.
+        assert_eq!(ws.sync().unwrap(), Synced::Same);
+        ws.save_request(&path, &url("http://cccc")).unwrap();
+        assert_eq!(ws.sync().unwrap(), Synced::Exported);
+        let other = Workspace::open(root.clone()).unwrap();
+        other.save_request(&path, &url("http://dddd")).unwrap();
+        assert_eq!(ws.sync().unwrap(), Synced::Exported);
+        assert!(fs::read_to_string(&path).unwrap().contains("dddd"));
+        let globals = [KeyValue::new("host", "h")];
+        ws.save_env(None, &globals, &[]).unwrap();
+        assert_eq!(ws.sync().unwrap(), Synced::Exported);
         let _ = fs::remove_dir_all(&root);
     }
 

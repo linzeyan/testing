@@ -23,6 +23,7 @@ mod protocols;
 mod req_settings;
 mod request;
 mod response;
+mod rows;
 mod runner;
 mod scripts;
 mod settings;

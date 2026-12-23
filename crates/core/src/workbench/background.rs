@@ -961,9 +961,9 @@ impl<I, U> Workbench<I, U> {
         let Some(view) = &self.runner else { return };
         let mut requests = Vec::new();
         let mut error = String::new();
-        for path in &setup.paths {
-            match self.ws.load_request_in(path, self.active_env.as_deref()) {
-                Ok(req) => requests.push((self.ws.display_name(path), req)),
+        for loaded in (self.ws).load_requests(&setup.paths, self.active_env.as_deref()) {
+            match loaded {
+                Ok(loaded) => requests.push(loaded),
                 Err(e) => error = e,
             }
         }

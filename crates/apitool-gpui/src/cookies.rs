@@ -29,26 +29,47 @@ impl ApiWindow {
         let rows = self.wb.cookies.rows();
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        let mut list = div().flex().flex_col().gap_1();
-        let mut domain = "";
+        // Each domain's heading, then its cookies.
+        let mut lines = Vec::with_capacity(rows.len());
         for (i, r) in rows.iter().enumerate() {
-            if r.domain != domain {
-                list = list.child(
-                    div()
-                        .pt_1()
-                        .text_sm()
-                        .font_semibold()
-                        .child(r.domain.clone()),
-                );
-                domain = &r.domain;
+            if i == 0 || rows[i - 1].domain != r.domain {
+                lines.push((i, true));
+            }
+            lines.push((i, false));
+        }
+        let state = self.cookie_list.clone();
+        if state.item_count() != lines.len() {
+            let top = state.logical_scroll_top();
+            state.reset(lines.len());
+            state.scroll_to(top);
+        }
+        let (clear, note) = match rows.is_empty() {
+            true => (
+                false,
+                t("No cookies yet. Set-Cookie responses fill the jar."),
+            ),
+            false => (
+                true,
+                t("Sent back to matching URLs, unless a request sets its own Cookie header."),
+            ),
+        };
+        let this = cx.weak_entity();
+        let line = move |at: usize, _: &mut Window, _: &mut App| {
+            let (i, heading) = lines[at];
+            let r = &rows[i];
+            // The gap between lines, which a list has none of.
+            let line = div().when(at > 0, |line| line.pt_1());
+            if heading {
+                let name = div().pt_1().text_sm().font_semibold();
+                return line.child(name.child(r.domain.clone())).into_any_element();
             }
             let expires = r.expires.as_deref().unwrap_or(t("Session"));
             let meta = match r.flags.is_empty() {
                 true => format!("{} · {expires}", r.path),
                 false => format!("{} · {expires} · {}", r.path, r.flags),
             };
-            let row = r.clone();
-            list = list.child(
+            let (row, this) = (r.clone(), this.clone());
+            line.child(
                 div()
                     .flex()
                     .items_center()
@@ -60,11 +81,13 @@ impl ApiWindow {
                             .xsmall()
                             .icon(IconName::Delete)
                             .tooltip(t("Delete"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.wb.delete_cookie(&row);
-                                this.sync(window, cx);
-                                cx.notify();
-                            })),
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.wb.delete_cookie(&row);
+                                    this.sync(window, cx);
+                                    cx.notify();
+                                });
+                            }),
                     )
                     .child(div().font_family(mono.clone()).child(format!(
                         "{}={}",
@@ -72,11 +95,8 @@ impl ApiWindow {
                         clip(&r.value, 60)
                     )))
                     .child(div().text_color(muted).child(meta)),
-            );
-        }
-        let note = match rows.is_empty() {
-            true => t("No cookies yet. Set-Cookie responses fill the jar."),
-            false => t("Sent back to matching URLs, unless a request sets its own Cookie header."),
+            )
+            .into_any_element()
         };
         let footer = div()
             .flex()
@@ -87,7 +107,7 @@ impl ApiWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.close_cookies(window, cx))),
             )
             .child(div().flex_1())
-            .when(!rows.is_empty(), |row| {
+            .when(clear, |row| {
                 row.child(
                     Button::new("cookies-clear")
                         .danger()
@@ -103,14 +123,21 @@ impl ApiWindow {
             .w(px(560.))
             .child(div().text_lg().font_semibold().child(t("Cookies")))
             .child(div().text_sm().text_color(muted).child(note))
-            .when(!rows.is_empty(), |card| {
+            .when(clear, |card| {
                 card.child(
                     div()
                         .id("cookie-list")
                         .test_support()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
                         .max_h(px(400.))
-                        .overflow_y_scroll()
-                        .child(list),
+                        .overflow_hidden()
+                        .child(
+                            list(state, line)
+                                .with_sizing_behavior(ListSizingBehavior::Infer)
+                                .min_h_0(),
+                        ),
                 )
             })
             .child(footer);

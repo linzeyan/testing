@@ -420,6 +420,34 @@ fn the_delete_key_deletes_the_picked_rows_but_not_while_typing(cx: &mut TestAppC
     assert_eq!(doomed, &paths[2..]);
 }
 
+/// Every picked row worked out what a drag of them all would take, over the whole tree:
+/// 500 picked of 5,000 didn't draw a frame in two minutes.
+#[gpui_kit::test]
+fn regression_fb20261223d_picking_many_rows_keeps_the_window_going(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("many-picked", "https://example.test/users");
+    let made: Vec<PathBuf> = (0..1500)
+        .map(|i| {
+            let name = format!("r{i:04}");
+            ws.create_request(&ws.collections(), &name).unwrap()
+        })
+        .collect();
+    let (handle, view) = open(ws, cx);
+    let frame = |cx: &mut TestAppContext| {
+        let t = std::time::Instant::now();
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.elapsed()
+    };
+    frame(cx);
+    let one = frame(cx);
+    view.update(cx, |v, _| v.wb.tree_picked = made[..500].to_vec());
+    let many = frame(cx);
+    assert!(
+        many < one * 10 + Duration::from_millis(100),
+        "a frame took {many:?}, {one:?} with none picked"
+    );
+}
+
 /// The bottom request of a long tree reaches a folder at the top: held near the tree's
 /// top edge, the tree scrolls up until the folder is in view.
 #[gpui_kit::test]

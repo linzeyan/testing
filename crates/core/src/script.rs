@@ -677,7 +677,7 @@ fn run_inner(script: &str, input: &Input<'_>, timeout: Duration) -> Result<Outpu
         // is undefined here; `self` is the one alias that doesn't imply a browser.
         ctx.eval::<(), _>("globalThis.self = globalThis;")
             .map_err(caught)?;
-        ctx.eval::<(), _>(CHAI).map_err(caught)?;
+        load_chai(&ctx).map_err(caught)?;
         ctx.globals()
             .set(
                 "__schemaErrors",
@@ -828,6 +828,28 @@ fn run_inner(script: &str, input: &Input<'_>, timeout: Duration) -> Result<Outpu
         };
         Ok(out)
     })
+}
+
+/// chai as this build's QuickJS compiled it: parsing its 360 KB took most of a script's time,
+/// and each script gets a runtime of its own.
+static CHAI_COMPILED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn load_chai(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
+    let module = match CHAI_COMPILED.get() {
+        // SAFETY: written below, by the QuickJS this process runs.
+        Some(compiled) => unsafe { rquickjs::Module::load(ctx.clone(), compiled)? },
+        None => {
+            let module = rquickjs::Module::declare(ctx.clone(), "chai", CHAI)?;
+            let compiled = module.write(rquickjs::WriteOptions {
+                strip_source: true,
+                ..Default::default()
+            })?;
+            let _ = CHAI_COMPILED.set(compiled);
+            module
+        }
+    };
+    let (_, evaluated) = module.eval()?;
+    evaluated.finish()
 }
 
 /// Transpiled scripts by their text: sucrase is 200 KB of JavaScript to load, and a load

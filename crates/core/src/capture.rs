@@ -4,6 +4,7 @@
 //! certificate for its host from apitool's CA, and its requests are flows as any other.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -1328,6 +1329,7 @@ impl Reader {
         }
         // Not all of it read: the window from here on is unknown.
         self.lost = at < input.len();
+        out.shrink_to_fit();
         (!self.lost).then_some(out)
     }
 }
@@ -1848,6 +1850,52 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewound<S> {
 
 /// HAR 1.2, as browsers' devtools save it, of the flows that were HTTP exchanges.
 pub fn har(flows: &[&Flow]) -> Value {
+    let entries = flows.iter().filter_map(|f| har_entry(f));
+    serde_json::to_value(Har(Cell::new(Some(entries)))).unwrap_or_default()
+}
+
+/// `har` of every flow kept, one exchange in memory at a time.
+pub fn save_har(flows: &Flows, to: impl std::io::Write) -> std::io::Result<()> {
+    let ids: Vec<u64> = flows.with(|list| list.iter().map(|f| f.id).collect());
+    let entries = ids
+        .into_iter()
+        .filter_map(|id| flows.with(|list| list.iter().find(|f| f.id == id).and_then(har_entry)));
+    let mut to = std::io::BufWriter::new(to);
+    serde_json::to_writer_pretty(&mut to, &Har(Cell::new(Some(entries))))?;
+    std::io::Write::flush(&mut to)
+}
+
+struct Har<I>(Cell<Option<I>>);
+
+impl<I: Iterator<Item = Value>> Serialize for Har<I> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        struct Entries<'a, I>(&'a Har<I>);
+        impl<I: Iterator<Item = Value>> Serialize for Entries<'_, I> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_seq(self.0.0.take().into_iter().flatten())
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(bound = "")]
+        struct Log<'a, I: Iterator<Item = Value>> {
+            version: &'a str,
+            creator: Value,
+            entries: Entries<'a, I>,
+        }
+        let log = Log {
+            version: "1.2",
+            creator: json!({"name": "apitool", "version": env!("CARGO_PKG_VERSION")}),
+            entries: Entries(self),
+        };
+        s.collect_map([("log", log)])
+    }
+}
+
+/// None for a tunnel, which has nothing to show.
+fn har_entry(f: &Flow) -> Option<Value> {
+    if f.tunnel() {
+        return None;
+    }
     let headers = |h: &[(String, String)]| -> Vec<Value> {
         h.iter()
             .map(|(k, v)| json!({"name": k, "value": v}))
@@ -1872,50 +1920,40 @@ pub fn har(flows: &[&Flow]) -> Value {
             }),
         }
     };
-    let entries: Vec<Value> = (flows.iter())
-        .filter(|f| !f.tunnel())
-        .map(|f| {
-            let since = (f.at.duration_since(SystemTime::UNIX_EPOCH)).unwrap_or_default();
-            let ms = f.elapsed.map_or(-1.0, |e| e.as_secs_f64() * 1000.0);
-            let mut request = json!({
-                "method": f.method,
-                "url": f.url,
-                "httpVersion": "HTTP/1.1",
-                "headers": headers(&f.request.headers),
-                "queryString": [],
-                "cookies": [],
-                "headersSize": -1,
-                "bodySize": f.request.size,
-            });
-            if f.request.size > 0 {
-                let post = content(&f.request);
-                request["postData"] = json!({"mimeType": post["mimeType"], "text": post["text"]});
-            }
-            json!({
-                "startedDateTime": crate::model::iso8601(since),
-                "time": ms,
-                "request": request,
-                "response": {
-                    "status": f.status.unwrap_or(0),
-                    "statusText": "",
-                    "httpVersion": "HTTP/1.1",
-                    "headers": headers(&f.response.headers),
-                    "cookies": [],
-                    "content": content(&f.response),
-                    "redirectURL": "",
-                    "headersSize": -1,
-                    "bodySize": f.response.size,
-                },
-                "cache": {},
-                "timings": {"send": 0, "wait": ms, "receive": 0},
-            })
-        })
-        .collect();
-    json!({"log": {
-        "version": "1.2",
-        "creator": {"name": "apitool", "version": env!("CARGO_PKG_VERSION")},
-        "entries": entries,
-    }})
+    let since = (f.at.duration_since(SystemTime::UNIX_EPOCH)).unwrap_or_default();
+    let ms = f.elapsed.map_or(-1.0, |e| e.as_secs_f64() * 1000.0);
+    let mut request = json!({
+        "method": f.method,
+        "url": f.url,
+        "httpVersion": "HTTP/1.1",
+        "headers": headers(&f.request.headers),
+        "queryString": [],
+        "cookies": [],
+        "headersSize": -1,
+        "bodySize": f.request.size,
+    });
+    if f.request.size > 0 {
+        let post = content(&f.request);
+        request["postData"] = json!({"mimeType": post["mimeType"], "text": post["text"]});
+    }
+    Some(json!({
+        "startedDateTime": crate::model::iso8601(since),
+        "time": ms,
+        "request": request,
+        "response": {
+            "status": f.status.unwrap_or(0),
+            "statusText": "",
+            "httpVersion": "HTTP/1.1",
+            "headers": headers(&f.response.headers),
+            "cookies": [],
+            "content": content(&f.response),
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": f.response.size,
+        },
+        "cache": {},
+        "timings": {"send": 0, "wait": ms, "receive": 0},
+    }))
 }
 
 #[cfg(test)]
@@ -3376,6 +3414,15 @@ mod tests {
             (req.examples[0].status, &*req.examples[0].body),
             (201, r#"{"id":9}"#)
         );
+
+        let flows = Flows::new(|| {});
+        *flows.list.lock().unwrap() = vec![post, png, tunnel];
+        for (id, f) in (1..).zip(flows.list.lock().unwrap().iter_mut()) {
+            f.id = id;
+        }
+        let mut saved = Vec::new();
+        save_har(&flows, &mut saved).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), har);
     }
 
     /// What `mqtt::tests::exchange` sent and got, as the capture read it: each packet's side,

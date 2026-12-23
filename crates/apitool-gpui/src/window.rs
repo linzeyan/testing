@@ -153,6 +153,7 @@ pub struct ApiWindow {
     pub(crate) edge: f32,
     pub(crate) edge_running: bool,
     pub(crate) tab_scroll: ScrollHandle,
+    pub(crate) cookie_list: ListState,
     /// Whether the tab strip was wider than its room when last laid out.
     tabs_overflow: bool,
     pub filter: Entity<InputState>,
@@ -339,6 +340,7 @@ impl ApiWindow {
             edge: 0.0,
             edge_running: false,
             tab_scroll: ScrollHandle::new(),
+            cookie_list: ListState::new(0, ListAlignment::Top, px(200.)).measure_all(),
             tabs_overflow: false,
             filter,
             url,
@@ -896,7 +898,7 @@ impl Render for ApiWindow {
                             )
                             .child(main),
                     )
-                    .children(self.quick_look(cx)),
+                    .children(self.quick_look(window, cx)),
             )
             .child(self.status_bar(cx))
             .children(self.settings_modal(cx))

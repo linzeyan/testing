@@ -12,6 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::rows::rows_in_view;
 use crate::varfield::{self, Completing, var_field};
 
 pub enum KvEvent {
@@ -779,10 +780,20 @@ impl Render for KvTable {
             })
             .child(div().w(px(24.)).flex_none());
         let vars = (self.vars.clone()).unwrap_or_else(|| varfield::all_vars(cx));
-        let lines: Vec<_> = (self.rows.iter().enumerate())
-            .map(|(ix, row)| self.line(Some(ix), row, &vars, window, cx))
-            .collect();
         let blank = self.line(None, &self.blank, &vars, window, cx);
+        let typing = self.rows.iter().position(|r| {
+            [&r.key, &r.value, &r.description]
+                .iter()
+                .any(|f| f.read(cx).focus_handle(cx).is_focused(window))
+        });
+        let this = cx.entity();
+        let lines = rows_in_view(self.rows.len(), rems(0.25), move |ix, window, cx| {
+            this.update(cx, |this, cx| match this.rows.get(ix) {
+                Some(row) => this.line(Some(ix), row, &vars, window, cx),
+                None => Empty.into_any_element(),
+            })
+        })
+        .keep(typing);
         let last = self.rows.len();
         div()
             .id(self.id("table"))
@@ -795,8 +806,9 @@ impl Render for KvTable {
                 }
             }))
             .child(top)
-            .when(!self.rows.is_empty(), |table| table.child(titles))
-            .children(lines)
+            .when(!self.rows.is_empty(), |table| {
+                table.child(titles).child(lines)
+            })
             .when(!self.fixed, |table| table.child(blank))
             .children(self.inherited_lines(cx))
     }

@@ -41,6 +41,8 @@ pub mod script;
 pub mod sigv4;
 pub mod store;
 pub mod stream;
+#[cfg(test)]
+mod stress_tests;
 pub mod sync;
 pub mod sysproxy;
 pub mod update;

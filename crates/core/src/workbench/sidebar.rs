@@ -1,6 +1,7 @@
 //! What the sidebar's tree and the tab strip do with clicks, drags and their menus,
 //! whichever toolkit draws them.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::tf;
@@ -115,14 +116,16 @@ impl<I, U> Workbench<I, U> {
     /// tree's order so they land in it, else the row alone.
     pub fn held(&self, path: &Path, rows: &[TreeRow]) -> Vec<PathBuf> {
         match self.tree_picked.iter().any(|p| p == path) {
-            true => outermost(
-                &(rows.iter())
-                    .filter(|r| self.tree_picked.contains(&r.path))
-                    .map(|r| r.path.clone())
-                    .collect::<Vec<_>>(),
-            ),
+            true => self.held_picks(rows),
             false => vec![path.to_owned()],
         }
+    }
+
+    /// The picked rows in their order, without what's inside another of them.
+    pub fn held_picks(&self, rows: &[TreeRow]) -> Vec<PathBuf> {
+        let picked: HashSet<&PathBuf> = self.tree_picked.iter().collect();
+        let picked = rows.iter().filter(|r| picked.contains(&r.path));
+        outermost(&picked.map(|r| r.path.clone()).collect::<Vec<_>>())
     }
 
     /// Moves what was held to where it was dropped; tabs follow. Gives each move made, from

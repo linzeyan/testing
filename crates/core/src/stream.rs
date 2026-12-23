@@ -793,7 +793,7 @@ impl SseParser {
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
                 "data" if self.data_len < MAX_SSE => {
-                    self.data_len += value.len();
+                    self.data_len += value.len() + 1;
                     self.data.push(value.to_owned());
                 }
                 "event" => self.event = value.to_owned(),

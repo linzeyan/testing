@@ -971,7 +971,8 @@ fn regression_fb20261223b_the_bodys_type_stays_in_view_down_a_long_body(cx: &mut
             };
             table.read(cx).field(Some(99), 0)
         });
-        assert!(!inside(window, at(("input", last), handle, cx)));
+        let shown = find(("input", last), handle, cx);
+        assert!(shown.is_none_or(|at| !inside(window, at)));
         scroll(rows.into(), cx);
         let pane = at(rows, handle, cx);
         let now = at(("input", last), handle, cx);

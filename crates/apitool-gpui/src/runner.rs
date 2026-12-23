@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use apitool_core::http;
 use apitool_core::i18n::{t, tf};
@@ -110,6 +110,7 @@ impl Render for DraggedRow {
 
 impl ApiWindow {
     pub(crate) fn sync_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wb.refresh_run_order();
         let Some(view) = &self.wb.runner else {
             self.runner_ui.shown = None;
             return;
@@ -232,8 +233,6 @@ impl ApiWindow {
         let Some(view) = &self.wb.runner else {
             return div();
         };
-        let tree: Vec<(PathBuf, String)> =
-            apitool_core::workbench::runner::tree_requests(&self.wb.tree, &view.scope);
         let ticked = view.order.iter().filter(|(_, on)| *on).count();
         let all = ticked == view.order.len();
         let head = div()
@@ -267,14 +266,37 @@ impl ApiWindow {
                         this.runner_changed(window, cx);
                     })),
             );
+        let rows = cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            range
+                .filter_map(|i| Some(this.run_order_row(i, running, cx)?.into_any_element()))
+                .collect()
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(head)
+            .child(
+                uniform_list("run-order", view.order.len(), rows)
+                    .flex_1()
+                    .min_h_0(),
+            )
+    }
+
+    fn run_order_row(
+        &self,
+        i: usize,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let view = self.wb.runner.as_ref()?;
+        let (path, on) = view.order.get(i)?;
+        let (method, name) = view.shown.get(path)?;
+        let name: SharedString = name.clone().into();
         let accent = cx.theme().primary;
         let muted = cx.theme().muted_foreground;
-        let rows = view.order.iter().enumerate().map(|(i, (path, on))| {
-            let name: SharedString = self.wb.ws.display_name(path).into();
-            let method = (tree.iter())
-                .find(|(p, _)| p == path)
-                .map(|(_, m)| m.clone())
-                .unwrap_or_default();
+        Some({
             let dragged = DraggedRow(i, name.clone());
             div()
                 .id(("run-row", i))
@@ -323,17 +345,10 @@ impl ApiWindow {
                             this.runner_changed(window, cx);
                         })),
                 )
-                .child(Self::method_label(&method, px(40.)))
+                .child(Self::method_label(method, px(40.)))
                 .child(div().min_w_0().overflow_hidden().child(name))
                 .test_support()
-        });
-        div().flex().flex_col().gap_1().child(head).child(
-            div()
-                .id("run-order")
-                .flex_1()
-                .overflow_y_scroll()
-                .children(rows),
-        )
+        })
     }
 
     fn run_item(&self, i: usize, item: &RunItem, open: bool, cx: &mut Context<Self>) -> Div {

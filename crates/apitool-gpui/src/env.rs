@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use apitool_core::i18n::{t, tf};
 use apitool_core::model::{DYNAMIC, KeyValue, Request, Scope};
 use apitool_core::workbench::dialogs::{Dialog, Doomed, NameKind};
-use apitool_core::workbench::envs::{ENV_COLORS, undefined};
+use apitool_core::workbench::envs::{ENV_COLORS, ScopeVar, undefined};
 use apitool_core::workbench::palette::ORANGE;
 use apitool_core::workbench::tabs::FolderTab;
 use apitool_core::workbench::vars::clip;
@@ -21,6 +21,7 @@ use gpui_kit::*;
 use crate::auth::{AuthEvent, AuthForm};
 use crate::kv::{KvEvent, KvTable};
 use crate::req_settings::{SettingsEvent, SettingsForm};
+use crate::rows::rows_in_view;
 use crate::scripts::{ScriptsEvent, ScriptsForm};
 use crate::theme;
 use crate::varfield::VarScope;
@@ -46,7 +47,6 @@ pub(crate) struct EnvFields {
     /// The Variables panel's editable values: scope (`None` the globals), name, value as
     /// shown, and its field.
     pub quick: Vec<(Option<String>, String, String, Entity<InputState>)>,
-    quick_shown: bool,
     /// The prompt dialog's value fields.
     pub prompts: Vec<Entity<InputState>>,
     pub url_completing: crate::varfield::Completing,
@@ -149,7 +149,6 @@ impl EnvFields {
             secrets_shown: false,
             picking: false,
             quick: Vec::new(),
-            quick_shown: false,
             prompts: Vec::new(),
             url_completing: Default::default(),
             url_focused: false,
@@ -260,6 +259,10 @@ impl ApiWindow {
     }
 
     fn sync_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.wb.quick_look {
+            self.env_ui.quick.clear();
+            return;
+        }
         let shown = self.env_ui.secrets_shown;
         let scope = self.wb.in_scope();
         let env = scope
@@ -273,12 +276,10 @@ impl ApiWindow {
         let same = self.env_ui.quick.len() == rows.len()
             && (self.env_ui.quick.iter().zip(&rows)).all(|((e, n, v, f), (re, rn, rv, m))| {
                 (e, n, v) == (re, rn, rv) && f.read(cx).presentation().is_masked() == *m
-            })
-            && self.env_ui.quick_shown == self.wb.quick_look;
+            });
         if same {
             return;
         }
-        self.env_ui.quick_shown = self.wb.quick_look;
         self.env_ui.quick = rows
             .into_iter()
             .map(|(env, name, value, masked)| {
@@ -750,7 +751,11 @@ impl ApiWindow {
     /// Every variable `{{name}}` can resolve to right now, scope by scope, docked at the
     /// right like Postman's: a value shadowed by a nearer scope is listed struck through,
     /// and environment and global values are edited in place.
-    pub(crate) fn quick_look(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn quick_look(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         if !self.wb.quick_look {
             return None;
         }
@@ -758,61 +763,26 @@ impl ApiWindow {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let note = |text: String| div().text_xs().text_color(muted).child(text);
-        let name = |ix: usize, name: &str, over: Option<&str>| {
-            div()
-                .id(("ql-name", ix))
-                .aria_label(name.to_owned())
-                .w(px(110.))
-                .flex_none()
-                .truncate()
-                .text_sm()
-                .font_family(mono.clone())
-                .when(over.is_some(), |d| d.line_through().text_color(muted))
-                .when_some(over.map(|o| tf("Overridden by {}", &[&o])), |d, tip| {
-                    d.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                })
-                .child(name.to_owned())
-                .test_support()
+        let empty = scope.env.as_ref().is_none_or(|(_, v)| v.is_empty())
+            && scope.folders.is_empty()
+            && scope.globals.is_empty();
+        let (env_name, env_vars) = scope.env.unzip();
+        let env_vars = env_vars.unwrap_or_default();
+        let above = env_vars.len();
+        let typing = (self.env_ui.quick.iter())
+            .position(|(.., i)| i.read(cx).focus_handle(cx).is_focused(window));
+        // `first`: where these start among `env_ui.quick`, which has both scopes'.
+        let field_rows = |vars: Vec<ScopeVar>, first: usize| {
+            let this = cx.entity();
+            let count = vars.len();
+            let rows = rows_in_view(count, rems(0.5), move |i, _, cx| {
+                this.update(cx, |this, cx| this.quick_row(first + i, &vars[i], cx))
+                    .into_any_element()
+            });
+            (count > 0).then(|| rows.keep(typing.and_then(|at| at.checked_sub(first))))
         };
-        let mut ix = 0;
-        let mut field_rows = |vars: &[apitool_core::workbench::envs::ScopeVar],
-                              env: Option<&String>| {
-            vars.iter()
-                .map(|v| {
-                    let input = (self.env_ui.quick.iter())
-                        .find(|(e, n, ..)| e.as_ref() == env && *n == v.name)
-                        .map(|(.., i)| i.clone());
-                    let restore = (input.clone(), v.value.clone());
-                    ix += 1;
-                    let field = input.map(|input| {
-                        div()
-                            .flex_1()
-                            .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
-                                if let (Some(input), value) = &restore {
-                                    input
-                                        .update(cx, |i, cx| i.set_value(value.clone(), window, cx));
-                                    window.focus(&this.focus, cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(Input::new(&input).small())
-                    });
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(name(ix, &v.name, v.over.as_deref()))
-                        .children(field)
-                })
-                .collect::<Vec<_>>()
-        };
-        let env_rows = scope
-            .env
-            .as_ref()
-            .map(|(env, vars)| field_rows(vars, Some(env)));
-        let global_rows = field_rows(&scope.globals, None);
+        let env_rows = field_rows(env_vars, 0);
+        let global_rows = field_rows(scope.globals, above);
         let heading = |id: &'static str,
                        title: String,
                        tip: String,
@@ -857,8 +827,8 @@ impl ApiWindow {
                         .child(div().truncate().child(clip(v, 60)))
                 }))
         });
-        let env = match &scope.env {
-            Some((name, _)) => heading(
+        let env = match &env_name {
+            Some(name) => heading(
                 "ql-edit-env",
                 tf("Environment: {}", &[name]),
                 tf("Edit {}", &[name]),
@@ -874,9 +844,6 @@ impl ApiWindow {
             None,
             cx,
         );
-        let empty = scope.env.as_ref().is_none_or(|(_, v)| v.is_empty())
-            && scope.folders.is_empty()
-            && scope.globals.is_empty();
         let eye = (!self.wb.secrets.is_empty()).then(|| self.secrets_eye("ql-secrets-eye", cx));
         Some(
             div()
@@ -922,7 +889,7 @@ impl ApiWindow {
                 ))
                 .children(folders)
                 .child(env)
-                .children(env_rows.into_iter().flatten())
+                .children(env_rows)
                 .child(globals)
                 .children(global_rows)
                 .when(empty, |d| {
@@ -936,6 +903,48 @@ impl ApiWindow {
                     &[&DYNAMIC.len()],
                 ))),
         )
+    }
+
+    /// Row `ix` of the quick look: the name, struck through under a nearer scope's, and
+    /// the value's field.
+    fn quick_row(&self, ix: usize, v: &ScopeVar, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let over = v.over.as_deref().map(|o| tf("Overridden by {}", &[&o]));
+        let name = div()
+            .id(("ql-name", ix + 1))
+            .aria_label(v.name.clone())
+            .w(px(110.))
+            .flex_none()
+            .truncate()
+            .text_sm()
+            .font_family(cx.theme().mono_font_family.clone())
+            .when_some(over, |d, tip| {
+                d.line_through()
+                    .text_color(muted)
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+            })
+            .child(v.name.clone())
+            .test_support();
+        let input = self.env_ui.quick.get(ix).map(|(.., input)| input.clone());
+        let field = input.map(|input| {
+            let (restored, value) = (input.clone(), v.value.clone());
+            div()
+                .flex_1()
+                .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
+                    restored.update(cx, |i, cx| i.set_value(value.clone(), window, cx));
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                }))
+                .child(Input::new(&input).small())
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(name)
+            .children(field)
     }
 
     fn dismiss_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {

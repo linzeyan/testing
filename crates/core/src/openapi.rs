@@ -4,6 +4,7 @@
 //! built from the schema), so Send and the mock server work right after the import.
 //! And back: a folder's requests as an OpenAPI 3.1 document (`export`).
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -19,6 +20,8 @@ const METHODS: &[&str] = &[
 ];
 /// Schemas may refer to themselves (a tree node's children); samples stop this deep.
 const MAX_DEPTH: usize = 8;
+/// Values in a sample made from a schema.
+const MAX_SAMPLE: usize = 5000;
 
 pub fn is_spec(v: &Value) -> bool {
     v["openapi"].is_string() || v["swagger"].is_string()
@@ -295,7 +298,7 @@ impl<'a> Spec<'a> {
                 self.body_v3(&mut req, content, key);
             }
         } else if let Some(schema) = body_schema {
-            let sample = self.sample(schema, 0);
+            let sample = self.sample(schema);
             req.body = Body::Json {
                 text: serde_json::to_string_pretty(&sample).unwrap_or_default(),
             };
@@ -355,7 +358,7 @@ impl<'a> Spec<'a> {
             }
         } else if let Some((mime, media)) = urlencoded.or(multipart) {
             let schema = self.deref(&media["schema"]);
-            let sample = self.sample(schema, 0);
+            let sample = self.sample(schema);
             let mut fields = Vec::new();
             for (name, prop) in schema["properties"].as_object().into_iter().flatten() {
                 let prop = self.deref(prop);
@@ -407,14 +410,28 @@ impl<'a> Spec<'a> {
         {
             return self.deref(first)["value"].clone();
         }
-        self.sample(&media["schema"], 0)
+        self.sample(&media["schema"])
     }
 
     /// A value shaped like `schema`: its example or default where it gives one, else a
     /// placeholder of the right type, as Postman and Swagger UI fill in a body.
-    fn sample(&self, schema: &Value, depth: usize) -> Value {
+    /// Schemas that nest each other several times over grow with every level: such a one
+    /// is filled in to fewer levels, up to `MAX_SAMPLE` values.
+    fn sample(&self, schema: &Value) -> Value {
+        for depth in (1..=MAX_DEPTH + 1).rev() {
+            let left = Cell::new(MAX_SAMPLE);
+            let sample = self.sample_to(schema, depth, &left);
+            if left.get() > 0 || depth == 1 {
+                return sample;
+            }
+        }
+        unreachable!("depth 1 returns")
+    }
+
+    fn sample_to(&self, schema: &Value, depth: usize, left: &Cell<usize>) -> Value {
         let s = self.deref(schema);
-        if depth > MAX_DEPTH {
+        left.set(left.get().saturating_sub(1));
+        if depth == 0 || left.get() == 0 {
             return Value::Null;
         }
         for k in ["example", "default", "const"] {
@@ -428,7 +445,7 @@ impl<'a> Spec<'a> {
         if let Some(all) = s["allOf"].as_array() {
             let mut merged = Map::new();
             for part in all {
-                if let Value::Object(o) = self.sample(part, depth + 1) {
+                if let Value::Object(o) = self.sample_to(part, depth - 1, left) {
                     merged.extend(o);
                 }
             }
@@ -436,7 +453,7 @@ impl<'a> Spec<'a> {
         }
         for k in ["oneOf", "anyOf"] {
             if let Some(first) = s[k].as_array().and_then(|a| a.first()) {
-                return self.sample(first, depth + 1);
+                return self.sample_to(first, depth - 1, left);
             }
         }
         // 3.1 allows a list of types: the first that isn't null.
@@ -455,11 +472,11 @@ impl<'a> Spec<'a> {
                     if self.deref(prop)["readOnly"] == true {
                         continue;
                     }
-                    o.insert(name.clone(), self.sample(prop, depth + 1));
+                    o.insert(name.clone(), self.sample_to(prop, depth - 1, left));
                 }
                 Value::Object(o)
             }
-            Some("array") => json!([self.sample(&s["items"], depth + 1)]),
+            Some("array") => json!([self.sample_to(&s["items"], depth - 1, left)]),
             Some("integer") | Some("number") => json!(0),
             Some("boolean") => json!(true),
             Some("string") => json!(match str_of(&s["format"]) {
@@ -528,7 +545,7 @@ impl<'a> Spec<'a> {
         if out.is_empty()
             && let Some((name, status, mime, schema)) = sampled
         {
-            out.push(example(&name, status, mime, &self.sample(schema, 0)));
+            out.push(example(&name, status, mime, &self.sample(schema)));
         }
         out
     }
@@ -1252,6 +1269,41 @@ components:
         };
         assert_eq!(parts[0], KeyValue::new("note", "hi"));
         assert!(parts[1].description.contains("@path"));
+    }
+
+    /// Models that name each other several times over doubled at every level: a 100 KB spec
+    /// took 3 s and 600 MB to open.
+    #[test]
+    fn schemas_nesting_each_other_give_a_sample_of_a_bounded_size() {
+        let to_all = |i: usize| -> Value {
+            let all = (0..12).filter(|j| *j != i);
+            all.map(|j| {
+                let to = json!({"$ref": format!("#/components/schemas/m{j}")});
+                (format!("p{j}"), to)
+            })
+            .collect::<Map<_, _>>()
+            .into()
+        };
+        let schemas: Map<String, Value> = (0..12)
+            .map(|i| {
+                (
+                    format!("m{i}"),
+                    json!({"type": "object", "properties": to_all(i)}),
+                )
+            })
+            .collect();
+        let body = json!({"content": {"application/json":
+            {"schema": {"$ref": "#/components/schemas/m0"}}}});
+        let spec = json!({"openapi": "3.0.3", "info": {"title": "T"},
+            "paths": {"/a": {"post": {"requestBody": body}}},
+            "components": {"schemas": schemas}});
+        let (_, _, requests, _) = collection(&spec.to_string());
+        let Body::Json { text } = &requests[0].1.body else {
+            panic!("a JSON body")
+        };
+        let sample: Value = serde_json::from_str(text).unwrap();
+        assert!(sample["p1"]["p2"].is_object(), "filled in some levels deep");
+        assert!(text.len() < 1 << 20, "{} bytes", text.len());
     }
 
     #[test]

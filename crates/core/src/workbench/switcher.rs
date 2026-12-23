@@ -2,6 +2,7 @@
 
 use crate::i18n::{n_, t};
 use crate::store::Node;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -188,7 +189,8 @@ pub fn filtered(nodes: &[Node], query: &str) -> Vec<Node> {
 
 /// Without what's inside another of them: a folder moved or deleted takes it along.
 pub fn outermost(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let inside = |p: &PathBuf| paths.iter().any(|q| q != p && p.starts_with(q));
+    let all: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let inside = |p: &PathBuf| p.ancestors().skip(1).any(|dir| all.contains(dir));
     paths.iter().filter(|p| !inside(p)).cloned().collect()
 }
 

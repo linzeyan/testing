@@ -41,7 +41,6 @@ pub enum Import {
 }
 
 pub fn from_value(v: &Value) -> Result<Import, String> {
-    let v = v.clone();
     if let Some(values) = v["values"].as_array() {
         let (shared, secret) = variables(values);
         return Ok(match v["_postman_variable_scope"] == "globals" {
@@ -57,7 +56,7 @@ pub fn from_value(v: &Value) -> Result<Import, String> {
         return Err("not a Postman collection or environment".into());
     }
     let mut c = Reader::default();
-    c.group("", &v, &v["info"]["description"]);
+    c.group("", v, &v["info"]["description"]);
     Ok(Import::Collection {
         name: escape_name(str_of(&v["info"]["name"])),
         folders: c.folders,

@@ -1,6 +1,6 @@
 //! The collection runner's pane: scope, order, options and the run in progress.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,12 @@ pub struct RunnerView {
     pub delay_ms: u64,
     /// The scope's requests in run order, each ticked to run or not.
     pub order: Vec<(PathBuf, bool)>,
+    /// The scope's requests in tree order.
+    pub tree: Vec<PathBuf>,
+    /// Each one's method and full name, for its row.
+    pub shown: HashMap<PathBuf, (String, String)>,
+    /// The `tree_changes` those two are of.
+    pub(super) seen: Option<u64>,
     pub bail: bool,
     /// Kept by scope in `App::run_options`.
     pub options: RunOptions,
