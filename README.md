@@ -681,3 +681,9 @@ Bundled JavaScript, each with its licence in `vendor/`: chai, crypto-js, lodash,
 tweetnacl, @noble/ed25519, sucrase (TypeScript) and js-beautify (Format).
 `vendor/eframe` is [eframe](https://github.com/emilk/egui) 0.36.2 (MIT or Apache-2.0, both
 licences beside it) with one hook added, each change marked `apitool:` in its source.
+
+## Sponsor
+
+Donations are voluntary and don't unlock anything. Besides Ko-fi, you can send [USDT or BTC](https://linzeyan.github.io/support/).
+
+<a href="https://ko-fi.com/C7A32D2NFU"><img height="36" src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" alt="Buy Me a Coffee at ko-fi.com"></a>

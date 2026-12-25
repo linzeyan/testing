@@ -574,3 +574,9 @@ DPAPI、macOS 用登入鑰匙圈中的金鑰；Linux 上不加密），因此資
 介面圖示來自 [Lucide](https://lucide.dev)（ISC 授權，見 `assets/icons/LICENSE`）。
 內建的 JavaScript 函式庫（授權各附在 `vendor/`）：chai、crypto-js、lodash、moment、tweetnacl、@noble/ed25519、
 sucrase（TypeScript）與 js-beautify（格式化）。
+
+## 贊助
+
+贊助完全自願，不會解鎖任何功能。除了 Ko-fi，也可以用 [USDT 或 BTC](https://linzeyan.github.io/zh-tw/support/)。
+
+<a href="https://ko-fi.com/C7A32D2NFU"><img height="36" src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" alt="Buy Me a Coffee at ko-fi.com"></a>

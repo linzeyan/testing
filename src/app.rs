@@ -4330,6 +4330,8 @@ impl App {
                                     }
                                 }
                             });
+                            ui.hyperlink_to(t("Sponsor apitool"), t("https://linzeyan.github.io/support/"))
+                                .on_hover_text(t("Voluntary; it doesn't unlock anything"));
                         });
                     }
                     SettingsTab::Mcp => {
@@ -11788,6 +11790,26 @@ mod ui_tests {
                 });
             assert!(beside, "{label:?}");
         }
+    }
+
+    /// The only place the app asks for support: a link the user looks for, never a prompt.
+    #[test]
+    fn the_sponsor_link_opens_the_support_page() {
+        let mut h = harness(workspace("settings-sponsor"));
+        h.run();
+        assert!(h.query_by_label("Sponsor apitool").is_none());
+        h.state_mut().wb.settings = true;
+        h.state_mut().wb.settings_tab = SettingsTab::Updates;
+        h.run();
+        h.get_by_label("Sponsor apitool").click();
+        let opened = (0..3).any(|_| {
+            h.step();
+            let commands = &h.output().platform_output.commands;
+            commands.iter().any(|c| {
+                matches!(c, egui::OutputCommand::OpenUrl(o) if o.url == "https://linzeyan.github.io/support/")
+            })
+        });
+        assert!(opened);
     }
 
     /// Every dialog's footer reads the same way: its actions, then Close, from the left;

@@ -992,6 +992,15 @@ impl ApiWindow {
                     )
                     .child(news),
             )
+            .child(
+                div().flex().child(
+                    Button::new("sponsor")
+                        .link()
+                        .label(t("Sponsor apitool"))
+                        .tooltip(t("Voluntary; it doesn't unlock anything"))
+                        .on_click(|_, _, cx| cx.open_url(t("https://linzeyan.github.io/support/"))),
+                ),
+            )
     }
 
     fn mcp_tab(&self, cx: &mut Context<Self>) -> Div {

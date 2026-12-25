@@ -295,3 +295,18 @@ fn a_newer_release_shows_in_settings(cx: &mut TestAppContext) {
     receive(&view, Msg::Latest(Ok(release(CURRENT))), handle, cx);
     assert!(!shown("release-notes", cx));
 }
+
+/// The only place the app asks for support: a link the user looks for, never a prompt.
+#[gpui_kit::test]
+fn the_sponsor_link_opens_the_support_page(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-sponsor", "https://example.test/users");
+    let (handle, _) = open(ws, cx);
+    press("secondary-,", handle, cx);
+    tab(2, handle, cx);
+    assert_eq!(cx.opened_url(), None);
+    click("sponsor", handle, cx);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://linzeyan.github.io/support/")
+    );
+}

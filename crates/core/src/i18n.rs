@@ -1296,6 +1296,11 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Response history", "回應歷史"),
     ("Filter to this value", "篩選出這個值"),
     ("Sort requests", "請求排序"),
+    ("Sponsor apitool", "贊助開發"),
+    (
+        "https://linzeyan.github.io/support/",
+        "https://linzeyan.github.io/zh-tw/support/",
+    ),
     ("None (as arranged)", "不排序（依手動排列）"),
     ("Date created", "建立時間"),
     ("Date modified", "修改時間"),
@@ -1520,6 +1525,10 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Updates", "更新"),
     ("Use the files", "使用檔案"),
     ("Username", "使用者名稱"),
+    (
+        "Voluntary; it doesn't unlock anything",
+        "完全自願，不會解鎖任何功能",
+    ),
     (
         "Username and password go in Auth (Basic). ws:// and wss:// carry MQTT over WebSocket (path as the broker says, often /mqtt). mqtts:// and wss:// use the certificate settings in Network settings, and the connection goes through its proxy.",
         "使用者名稱與密碼請填在「驗證」（Basic）。ws:// 與 wss:// 透過 WebSocket 傳送 MQTT（路徑依 broker 而定，通常是 /mqtt）。mqtts:// 與 wss:// 使用網路設定中的憑證，連線也會經過其中的代理伺服器。",
