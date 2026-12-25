@@ -77,4 +77,4 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 members = ["crates/core", "crates/apitool-gpui"]
 
 [workspace.package]
-version = "0.165.0"
+version = "0.166.0"
