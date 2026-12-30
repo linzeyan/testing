@@ -5,6 +5,7 @@ use apitool_core::store::{SYNC_PASSPHRASE, SYNC_TOKEN};
 use apitool_core::sync::Outcome;
 use apitool_core::update::{CURRENT, Release};
 use apitool_core::workbench::dialogs::Dialog;
+use apitool_core::workbench::tabs::Update;
 use apitool_core::workbench::tasks::Msg;
 use gpui_kit::base::Root;
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
@@ -343,6 +344,34 @@ fn settings_show_the_systems_title_bar(cx: &mut TestAppContext) {
     assert_eq!(shown("title-bar-restart", cx), cfg!(windows));
     press("escape", handle, cx);
     assert!(ws.load_state().appearance.system_title_bar);
+}
+
+/// Restart now is in Settings, and what was changed there was kept only by closing it: the
+/// new apitool started without any of it, the title bar it was restarted for included.
+#[gpui_kit::test]
+fn regression_fb20261230d_restart_now_keeps_what_settings_changed(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-restart", "https://example.test/users");
+    let (handle, view) = open(ws.clone(), cx);
+    hide_title_bar(&view, handle, cx);
+    press("secondary-,", handle, cx);
+    click("system-title-bar", handle, cx);
+    view.update(cx, |v, cx| {
+        v.wb.update = Update::Installed("9.0.0".into());
+        cx.notify();
+    });
+    tab(2, handle, cx);
+    assert!(!ws.load_state().appearance.system_title_bar);
+    click("restart-now", handle, cx);
+    assert!(ws.load_state().appearance.system_title_bar);
+    assert!(ws.load_window().is_some(), "and where the window was");
+}
+
+/// A console program on Windows has a console window opened behind its own, and the
+/// taskbar shows the console's icon for it.
+#[test]
+fn regression_fb20261230c_windows_opens_no_console() {
+    let attribute = r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]"#;
+    assert!(include_str!("../main.rs").starts_with(attribute));
 }
 
 /// Each part Duplicate takes along can be left out, and is from then on.

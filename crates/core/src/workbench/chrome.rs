@@ -217,8 +217,11 @@ impl<I, U> Workbench<I, U> {
 
     /// The window is asked to close. A request's unsaved edits are kept for the next start;
     /// a folder page's aren't, so the page comes to front to ask, and the window stays
-    /// (false).
+    /// (false). Settings closes either way, which is what keeps its changes.
     pub fn closing(&mut self) -> bool {
+        if self.settings {
+            self.close_settings();
+        }
         let unsaved =
             (self.folders.iter()).position(|ed| ed.folder != ed.saved && !ed.confirm_discard);
         if let Some(i) = unsaved {

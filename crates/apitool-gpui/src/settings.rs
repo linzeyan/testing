@@ -432,10 +432,11 @@ impl ApiWindow {
 
     /// Restart now: the window closes as on quitting, and the new apitool starts once it
     /// has (`restart_on_quit`).
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        self.wb.keep_drafts();
+    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         RESTART.store(true, Ordering::Relaxed);
-        cx.quit();
+        if self.closing(window, cx) {
+            cx.quit();
+        }
     }
 
     /// A menu of `options` under a button showing the one `current` is; `pick` sets it.
@@ -646,7 +647,7 @@ impl ApiWindow {
                             .small()
                             .label(t("Restart now"))
                             .tooltip(t("The title bar changes when apitool starts again"))
-                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
                     )
                 })
         });
@@ -1003,7 +1004,7 @@ impl ApiWindow {
                     Button::new("restart-now")
                         .small()
                         .label(t("Restart now"))
-                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
                 ),
             Update::Failed(e) => div()
                 .text_color(theme::color(apitool_core::workbench::palette::ORANGE))

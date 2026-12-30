@@ -12280,6 +12280,41 @@ mod ui_tests {
         assert_eq!(urls(h.state().wb.ws.load_drafts()), [(b, more)]);
     }
 
+    /// What was changed in Settings was kept only by closing Settings: closing the window
+    /// over it, or Restart now in it, lost all of it.
+    #[test]
+    fn regression_fb20261230d_closing_over_settings_keeps_them() {
+        let ws = workspace("close-over-settings");
+        let api = ws.create_folder(&ws.collections(), "api").unwrap();
+        let mut h = harness(ws);
+        h.state_mut().wb.settings = true;
+        h.run();
+        h.get_by_label("Dark").click();
+        h.run();
+        let close = |h: &mut Harness<'_, App>| {
+            let views = &mut h.input_mut().viewports;
+            let root_view = views.entry(egui::ViewportId::ROOT).or_default();
+            root_view.events.push(egui::ViewportEvent::Close);
+            h.run();
+        };
+        let kept = |h: &Harness<'_, App>| h.state().wb.ws.load_state().appearance.theme;
+        assert_ne!(
+            kept(&h),
+            crate::appearance::Theme::Dark,
+            "nothing to show otherwise"
+        );
+        close(&mut h);
+        assert_eq!(kept(&h), crate::appearance::Theme::Dark);
+
+        // A folder page that keeps the window open to ask is seen asking.
+        h.state_mut().wb.open_folder_editor(api);
+        h.state_mut().wb.folders[0].folder.description = "unsaved".into();
+        h.state_mut().wb.settings = true;
+        h.run();
+        close(&mut h);
+        assert!(h.state().wb.folders[0].confirm_discard && !h.state().wb.settings);
+    }
+
     /// A preview tab in use is kept as a normal one: the next request clicked took the
     /// place of a connected stream's tab, the stream going on with no tab to reach it by.
     #[test]
