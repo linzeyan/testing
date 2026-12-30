@@ -42,6 +42,7 @@ pub fn decode(bytes: &[u8], side: u32) -> Result<(Pixels, [u32; 2]), String> {
 pub fn svg(svg: &str, scale: f32, side: u32) -> Result<(Pixels, [u32; 2]), String> {
     use resvg::{tiny_skia, usvg};
     let mut options = usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     // Reading the system's fonts costs time and memory; only text needs them.
     if svg.contains("<text") {
         std::sync::Arc::make_mut(&mut options.fontdb).load_system_fonts();
@@ -105,4 +106,41 @@ pub fn pdf_page(
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw))
         .unwrap_or_else(|_| Err(t("not a PDF it can read").into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// fb20261230a: an SVG response is previewed by itself, and drawing it opened whatever
+    /// path its `<image>` named.
+    #[test]
+    fn regression_fb20261230a_an_svg_response_opens_no_file() {
+        const RED: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>\
+             <rect width='9' height='9' fill='red'/></svg>";
+        let file = std::env::temp_dir().join(format!("fb20261230a-{}.svg", std::process::id()));
+        std::fs::write(&file, RED).unwrap();
+        let drawn = |body: &str| {
+            let text = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{body}</svg>"#
+            );
+            svg(&text, 1.0, 64).unwrap().0.rgba.iter().any(|b| *b > 0)
+        };
+        let image = |href: &str| drawn(&format!(r#"<image width="9" height="9" href="{href}"/>"#));
+        let path = file.to_str().unwrap();
+        let by_image = image(path);
+        let by_filter = drawn(&format!(
+            r##"<filter id="f"><feImage href="{path}"/></filter>
+                <rect width="9" height="9" filter="url(#f)"/>"##
+        ));
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            !by_image && !by_filter,
+            "drawn from a file on disk: by image {by_image}, by filter {by_filter}"
+        );
+        assert!(
+            image(&format!("data:image/svg+xml,{}", RED.replace('<', "&lt;"))),
+            "a picture inside the SVG is gone"
+        );
+    }
 }
