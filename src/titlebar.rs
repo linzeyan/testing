@@ -158,6 +158,15 @@ pub fn edges(ctx: &egui::Context) {
         return;
     }
     let window = ctx.content_rect();
+    if cfg!(target_os = "linux") {
+        let line = ctx.global_style().visuals.window_stroke;
+        (ctx.layer_painter(LayerId::new(Order::Debug, Id::new("window-border")))).rect_stroke(
+            window,
+            0.0,
+            line,
+            egui::StrokeKind::Inside,
+        );
+    }
     // Larger, as a diagonal is harder to hit. The sides end where they begin: of two areas
     // over each other the one last pressed is in front.
     let corner = 2.0 * EDGE;

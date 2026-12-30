@@ -534,6 +534,9 @@ impl ApiWindow {
         // is asked for.
         if cfg!(target_os = "linux") && self.chrome.frameless.is_some() {
             let own = matches!(window.window_decorations(), Decorations::Client { .. });
+            if !own {
+                window.set_client_inset(px(0.));
+            }
             self.chrome.frameless = Some(own);
         }
         self.chrome.own_bar = self.chrome.frameless == Some(true) && !window.is_fullscreen();

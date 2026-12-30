@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -655,11 +656,13 @@ impl eframe::App for App {
         if self.title_bar != title_bar {
             crate::appearance::title_bar(frame, dark, self.frameless == Some(true));
             self.title_bar = title_bar;
+            self.painted.failed.store(true, Ordering::Relaxed);
         }
         let system = self.wb.appearance.system_title_bar;
         if self.frameless == Some(system) {
             (ui.ctx()).send_viewport_cmd(egui::ViewportCommand::Decorations(system));
             self.frameless = Some(!system);
+            ui.ctx().request_repaint();
             // The bar that comes back is told the theme again.
             self.title_bar = None;
         }
@@ -17275,8 +17278,11 @@ mod ui_tests {
             }
             all
         };
+        h.state().painted.failed.store(false, Ordering::Relaxed);
         assert_eq!(toggled(&mut h), [Asks::Decorations(true)]);
         assert_eq!(h.state().frameless, Some(false));
+        // On Wayland the bar shows only with the next picture, the same as the last or not.
+        assert!(h.state().painted.failed.load(Ordering::Relaxed));
         assert!(h.query_by_label("Close window").is_none());
         h.state().wb.save_state();
         let kept = h.state().wb.ws.load_state().appearance;
