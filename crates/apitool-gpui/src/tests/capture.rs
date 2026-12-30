@@ -618,8 +618,8 @@ fn a_load_test_sends_the_request_and_counts_the_answers(cx: &mut TestAppContext)
         }),
         (2, 1)
     );
-    click("load-start", handle, cx);
     let started = Instant::now();
+    click("load-start", handle, cx);
     wait(&view, handle, cx, "the load test's end", |v, _| {
         let stats = v.wb.load.as_ref().and_then(|l| l.stats.clone());
         stats.is_some_and(|s| s.lock().unwrap().finished.is_some())

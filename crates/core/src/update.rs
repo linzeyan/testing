@@ -270,6 +270,14 @@ pub fn clean_up(edition: Edition) {
     });
 }
 
+/// Set for the apitool that `restart` starts.
+const RESTARTED: &str = "APITOOL_RESTARTED";
+
+/// Whether another apitool, told to restart, started this one.
+pub fn restarted() -> bool {
+    std::env::var_os(RESTARTED).is_some()
+}
+
 /// Starts the binary the update put in place of this one, with the same arguments. By name:
 /// on Linux current_exe follows this one's rename to apitool.old (seen on the VM).
 pub fn restart(edition: Edition) -> Result<(), String> {
@@ -277,6 +285,7 @@ pub fn restart(edition: Edition) -> Result<(), String> {
     let args = std::env::args_os().skip(1);
     std::process::Command::new(exe)
         .args(args)
+        .env(RESTARTED, "1")
         .spawn()
         .map(drop)
         .map_err(|e| e.to_string())

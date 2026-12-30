@@ -971,6 +971,9 @@ pub fn open(ws: Workspace, cx: &mut App) {
         theme::apply(window, cx);
         let view = cx.new(|cx| ApiWindow::new(ws, window, cx));
         crate::chrome::started(&view, cx);
+        if cfg!(windows) && apitool_core::update::restarted() {
+            window.activate_window();
+        }
         view
     })
     .detach_and_log_err(cx);
