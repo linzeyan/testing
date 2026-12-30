@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         },
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(app::WINDOW_SIZE)
-            .with_min_inner_size([720.0, 480.0])
+            .with_min_inner_size(app::MIN_WINDOW_SIZE)
             .with_title("apitool")
             .with_icon(Arc::new(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
@@ -72,6 +72,12 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    // Not on a Mac, whose title bar is in the top row already.
+    let frameless =
+        cfg!(not(target_os = "macos")).then(|| !ws.load_state().appearance.system_title_bar);
+    if frameless == Some(true) {
+        options.viewport = options.viewport.with_decorations(false);
+    }
     // Restored maximized, the window is made at the maximized size rather than its saved
     // one. Windows reports the size it was made at in a message that winit hands on only
     // after eframe has set up, and eframe then sizes its surface to it and draws at once:
@@ -81,8 +87,8 @@ fn main() -> eframe::Result {
     // where it un-maximizes to once it's shown (`appearance::set_restored_rect`).
     #[cfg(windows)]
     {
-        options.window_builder = Some(Box::new(|b: egui::ViewportBuilder| {
-            match (b.maximized, maximized_inner_size()) {
+        options.window_builder = Some(Box::new(move |b: egui::ViewportBuilder| {
+            match (b.maximized, maximized_inner_size(frameless == Some(true))) {
                 (Some(true), Some(size)) => b.with_inner_size(size),
                 _ => b,
             }
@@ -144,6 +150,7 @@ fn main() -> eframe::Result {
                 log::info!("APITOOL_PAINT={mode}");
             }
             app.in_title_bar = cfg!(target_os = "macos");
+            app.frameless = frameless;
             app.wb.auto_update();
             app.restore_window(cc.storage);
             app.apply_appearance(&cc.egui_ctx);
@@ -178,9 +185,9 @@ fn renderer_info(cc: &eframe::CreationContext<'_>) -> String {
 }
 
 /// The client area of a window maximized on the primary monitor, in points: its work area
-/// less the title bar.
+/// less the title bar, if it has one.
 #[cfg(windows)]
-fn maximized_inner_size() -> Option<egui::Vec2> {
+fn maximized_inner_size(frameless: bool) -> Option<egui::Vec2> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -198,7 +205,10 @@ fn maximized_inner_size() -> Option<egui::Vec2> {
             return None;
         }
         let dpi = GetDpiForSystem();
-        let caption = GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+        let caption = match frameless {
+            true => 0,
+            false => GetSystemMetricsForDpi(SM_CYCAPTION, dpi),
+        };
         let scale = dpi as f32 / 96.0;
         let (w, h) = (work.right - work.left, work.bottom - work.top - caption);
         Some(egui::vec2(w as f32 / scale, h as f32 / scale))

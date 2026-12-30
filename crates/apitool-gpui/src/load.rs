@@ -5,7 +5,7 @@ use apitool_core::workbench::palette::{RED, status_rgb};
 use apitool_core::workbench::tasks::LoadView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -86,6 +86,7 @@ impl ApiWindow {
             .ghost()
             .small()
             .icon(IconName::ChartPie)
+            .selected(self.wb.load.is_some())
             .toggled(self.wb.load.is_some())
             .tooltip(t("Load test: many virtual users sending this request"))
             .on_click(cx.listener(|this, _, window, cx| {

@@ -357,6 +357,10 @@ past 16 MiB keep only their start, to spare RAM. Send and download keeps a whole
   saved.
 - A `folder › request` breadcrumb, whose folders open their settings; a double-click on the
   request's name renames it.
+- Settings > General > Duplicate copies picks what a duplicated request or folder takes along:
+  headers, body, auth, scripts, vars, asserts, settings, examples, docs and saved messages,
+  all of them until you untick some. The name, method and URL always come along; the response
+  history never does.
 
 **Tabs**: a click in the tree previews a request; a double-click, an edit or using it (Send,
 Connect, a load test) keeps its tab. A
@@ -374,6 +378,10 @@ that still shows the last status, time and size; side by side, its › folds it 
 the right with the status code. All three are kept across restarts, as are the
 window's size, place and maximized. A screen too small for the default window gets it maximized.
 With the sidebar folded, the environment picker moves to the right end of the tab strip.
+On Windows and Linux the window has no title bar: minimize, maximize and close are at the
+right end of the tabs' row, and its empty stretch moves the window (double-click it to
+maximize). Settings > General > Title bar brings the system's back; the GPUI edition on
+Windows changes it when it starts again.
 Messages in the status bar fade after a few seconds; an error stays, in red at the bar's right
 end, until its × dismisses it. A send that fails is there too, named, until the next Send.
 

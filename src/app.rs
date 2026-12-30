@@ -179,6 +179,12 @@ pub struct App {
     /// macOS: the window's content runs under a transparent title bar, so the top row
     /// keeps clear of the traffic lights and moves the window when dragged.
     pub in_title_bar: bool,
+    /// Windows and Linux: whether the window is without the system's title bar now, as
+    /// Settings has it (`Appearance::system_title_bar`). None where there's no choice: the
+    /// Mac's is merged into the top row.
+    pub frameless: Option<bool>,
+    /// Where the tabs' row ends, for the window's buttons in it.
+    tabs_bottom: f32,
     /// Measured each frame: the widest row of the sidebar's buttons, which its separator
     /// can't be dragged past.
     sidebar_min: f32,
@@ -223,6 +229,8 @@ impl App {
             narrow: false,
             crowded: false,
             in_title_bar: false,
+            frameless: None,
+            tabs_bottom: 0.0,
             sidebar_min: 0.0,
             applied: None,
             title_bar: None,
@@ -544,6 +552,7 @@ fn title_bar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 pub use apitool_core::appearance::WINDOW_SIZE;
+pub const MIN_WINDOW_SIZE: [f32; 2] = [720.0, 480.0];
 
 /// eframe's key for the window in `.window.ron`.
 const WINDOW_KEY: &str = "window";
@@ -582,7 +591,10 @@ impl eframe::App for App {
         let Some(now) = eframe::get_value::<WindowSettings>(storage, WINDOW_KEY) else {
             return;
         };
-        if !now.maximized && !now.fullscreen {
+        // Minimized, a window without a title bar has the size of its button in the taskbar's
+        // place, not none: smaller than anyone can make it.
+        let minimized = (now.inner_size_points).is_some_and(|s| s.y < MIN_WINDOW_SIZE[1] / 2.0);
+        if !now.maximized && !now.fullscreen && !minimized {
             self.window = Some(now);
             return;
         }
@@ -641,8 +653,15 @@ impl eframe::App for App {
         let dark = ui.ctx().theme() == egui::Theme::Dark;
         let title_bar = Some((dark, ui.input(|i| i.raw.system_theme)));
         if self.title_bar != title_bar {
-            crate::appearance::title_bar(frame, dark);
+            crate::appearance::title_bar(frame, dark, self.frameless == Some(true));
             self.title_bar = title_bar;
+        }
+        let system = self.wb.appearance.system_title_bar;
+        if self.frameless == Some(system) {
+            (ui.ctx()).send_viewport_cmd(egui::ViewportCommand::Decorations(system));
+            self.frameless = Some(!system);
+            // The bar that comes back is told the theme again.
+            self.title_bar = None;
         }
         // Restored maximized, the window was made without its saved size (main.rs): it would
         // un-maximize to winit's default. Placed once it's shown, as placing a hidden window
@@ -657,7 +676,8 @@ impl eframe::App for App {
             let size = ui
                 .input(|i| i.viewport().monitor_size)
                 .map_or(size, |m| size.min(m));
-            if crate::appearance::set_restored_rect(frame, w.outer_position_pixels, size, scale) {
+            let (at, bare) = (w.outer_position_pixels, self.frameless == Some(true));
+            if crate::appearance::set_restored_rect(frame, at, size, scale, bare) {
                 ui.data_mut(|d| d.insert_temp(placed, true));
             }
         }
@@ -925,6 +945,10 @@ impl eframe::App for App {
             ui.memory_mut(|m| m.request_focus(id));
         }
         self.settings_ui(ui.ctx());
+        if self.frameless == Some(true) {
+            crate::titlebar::buttons(ui.ctx(), self.tabs_bottom, title_bar_drag);
+            crate::titlebar::edges(ui.ctx());
+        }
     }
 }
 
@@ -1119,7 +1143,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         // Under the traffic lights, as Finder's and Xcode's sidebars start.
         let title_bar = self.title_bar(ui.ctx());
-        if title_bar {
+        if title_bar || self.frameless == Some(true) {
             title_bar_drag(ui, ui.max_rect().with_max_y(crate::appearance::TITLE_BAR));
         }
         ui.add_space(if title_bar {
@@ -2011,57 +2035,71 @@ impl App {
         }
     }
 
+    /// The tabs, after the environment when the sidebar that has it is hidden.
+    fn tab_row(&mut self, ui: &mut egui::Ui, title_bar: bool) {
+        if self.sidebar_shown() {
+            return self.tab_bar(ui);
+        }
+        if title_bar {
+            // The traffic lights are over this corner without a sidebar under them.
+            return ui
+                .horizontal_centered(|ui| {
+                    ui.add_space(crate::appearance::TRAFFIC_LIGHTS);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.env_combo(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.tab_bar(ui)
+                        });
+                    });
+                })
+                .inner;
+        }
+        // With the sidebar hidden, the environment would be out of sight and reach.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.env_combo(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                self.tab_bar(ui)
+            });
+        });
+    }
+
     fn main_area(&mut self, ui: &mut egui::Ui) {
         let capture = self.wb.capture_shown || self.wb.capture.is_some();
         let folder = !self.wb.folders.is_empty();
         // As the title bar the row is always there: it's what the window is moved by.
         let title_bar = self.title_bar(ui.ctx());
+        let bare = self.frameless == Some(true);
         if !self.wb.tabs.is_empty()
             || self.wb.runner.is_some()
             || capture
             || folder
             || !self.sidebar_shown()
             || title_bar
+            || bare
         {
-            let height = if title_bar {
+            let height = if title_bar || bare {
                 crate::appearance::TITLE_BAR
             } else {
                 0.0
             };
-            egui::Panel::top("tabs").min_size(height).show(ui, |ui| {
-                if title_bar {
+            let row = egui::Panel::top("tabs").min_size(height).show(ui, |ui| {
+                if title_bar || bare {
                     // Before the tabs, so they are in front of it.
                     title_bar_drag(ui, ui.max_rect());
                 }
-                if self.sidebar_shown() {
-                    return self.tab_bar(ui);
+                if !bare {
+                    return self.tab_row(ui, title_bar);
                 }
-                if title_bar {
-                    // The traffic lights are over this corner without a sidebar under them.
-                    return ui
-                        .horizontal_centered(|ui| {
-                            ui.add_space(crate::appearance::TRAFFIC_LIGHTS);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    self.env_combo(ui);
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| self.tab_bar(ui),
-                                    );
-                                },
-                            );
-                        })
-                        .inner;
+                let mut tabs = ui.max_rect();
+                tabs.max.x -= crate::appearance::WINDOW_HANDLE;
+                // The variables' panel is under the window's buttons while it's open.
+                if !self.wb.quick_look {
+                    tabs.max.x -= crate::titlebar::BUTTONS;
                 }
-                // With the sidebar hidden, the environment would be out of sight and reach.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.env_combo(ui);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        self.tab_bar(ui)
-                    });
-                });
+                let tabs = egui::UiBuilder::new().max_rect(tabs);
+                ui.scope_builder(tabs, |ui| self.tab_row(ui, false));
             });
+            self.tabs_bottom = row.response.rect.bottom();
         }
         if self.wb.capture_shown {
             self.capture_ui(ui);
@@ -2297,28 +2335,45 @@ impl App {
                         (clip.min.x, clip.max.x) =
                             (clip.min.x.max(max.min.x), clip.max.x.min(max.max.x));
                         ui.set_clip_rect(clip);
-                        for (i, (name, dir)) in crumbs.iter().enumerate() {
-                            let link = ui.link(RichText::new(name).weak());
+                        // With room for the dot after it: before it, the name moved with
+                        // the first edit.
+                        let gap = 2.0 * DOT + ui.spacing().item_spacing.x;
+                        let (folded, most) = crumbs_fit(ui, &crumbs, &open.name(), gap);
+                        if folded > 0 {
+                            let names: Vec<&str> = crumbs[..folded]
+                                .iter()
+                                .map(|(name, _)| name.as_str())
+                                .collect();
+                            ui.weak("…").on_hover_text(names.join(" › "));
+                            ui.weak("›");
+                        }
+                        for (i, (name, dir)) in crumbs.iter().enumerate().skip(folded) {
+                            let link = (ui.scope(|ui| {
+                                ui.set_max_width(most);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                ui.link(RichText::new(name).weak())
+                            }))
+                            .inner;
                             // The outermost is the collection.
                             let hover = match i {
                                 0 => t("Collection settings"),
                                 _ => t("Folder settings"),
                             };
-                            if link.on_hover_text(hover).clicked() {
+                            if link.on_hover_text(format!("{name}\n{hover}")).clicked() {
                                 folder_clicked = Some(dir.clone());
                             }
                             ui.weak("›");
                         }
-                        // With room for the dot after it: before it, the name moved with
-                        // the first edit.
-                        let gap = 2.0 * DOT + ui.spacing().item_spacing.x;
-                        ui.set_max_width(ui.available_width() - gap);
                         let name = RichText::new(open.name()).strong();
                         let label = egui::Label::new(name)
                             .truncate()
                             .sense(egui::Sense::click());
                         let hover = format!("{}\n{}", open.name(), t("Double-click to rename"));
-                        rename = ui.add(label).on_hover_text(hover).double_clicked();
+                        let name = ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() - gap);
+                            ui.add(label)
+                        });
+                        rename = name.inner.on_hover_text(hover).double_clicked();
                         if open.dirty() {
                             dot(ui, ORANGE).on_hover_text(t("Unsaved changes"));
                         }
@@ -3646,7 +3701,14 @@ impl App {
             .resizable(true)
             .default_size(320.0)
             .max_size((ui.available_width() - MAIN_LEAST).max(SIDE_LEAST));
+        let bare = self.frameless == Some(true);
         held(ui, "quick-look", panel, |ui| {
+            if bare {
+                // Under the window's buttons.
+                let row = ui.max_rect().with_max_y(self.tabs_bottom);
+                title_bar_drag(ui, row);
+                ui.add_space(row.height());
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.strong(t("Variables in scope"));
@@ -4127,6 +4189,8 @@ impl App {
         let a = &mut self.wb.appearance;
         let log_level = &mut self.wb.log_level;
         let forget_responses = &mut self.wb.forget_responses;
+        let copied_parts = &mut self.wb.copied;
+        let has_title_bar_choice = self.frameless.is_some();
         let mut open_logs = false;
         let (updates, update) = (&mut self.wb.updates, &self.wb.update);
         let (mcp_window, mcp_client) = (&mut self.wb.mcp_window, &mut self.wb.mcp_client);
@@ -4215,6 +4279,12 @@ impl App {
                                     }
                                 });
                                 ui.end_row();
+                                if has_title_bar_choice {
+                                    ui.label(t("Title bar"));
+                                    let text = t("Show the system's title bar");
+                                    ui.checkbox(&mut a.system_title_bar, text);
+                                    ui.end_row();
+                                }
                                 ui.label(t("Log"));
                                 ui.horizontal(|ui| {
                                     use crate::logfile::Level;
@@ -4254,6 +4324,25 @@ impl App {
                                         "Each Send keeps its response for the response's History menu (the clock icon). Examples are separate: only Save as example adds one.",
                                     ));
                                 *forget_responses = !keep;
+                                ui.end_row();
+                                // Beside the first row of them, not the middle one.
+                                ui.vertical(|ui| {
+                                    ui.add_space(ui.spacing().button_padding.y);
+                                    ui.label(t("Duplicate copies")).on_hover_text(t(
+                                        "For requests, and for folders with the requests in them. The name, method, URL and params always go along, as do a gRPC method and MQTT and NATS topics.",
+                                    ));
+                                });
+                                let parts = egui::Grid::new("copied");
+                                parts.min_col_width(98.0).spacing([10.0, 6.0]).show(ui, |ui| {
+                                    for (i, (name, on)) in
+                                        copied_parts.switches().into_iter().enumerate()
+                                    {
+                                        if i > 0 && i % 4 == 0 {
+                                            ui.end_row();
+                                        }
+                                        ui.checkbox(on, name);
+                                    }
+                                });
                                 ui.end_row();
                             });
                     }
@@ -4330,8 +4419,6 @@ impl App {
                                     }
                                 }
                             });
-                            ui.hyperlink_to(t("Sponsor apitool"), t("https://linzeyan.github.io/support/"))
-                                .on_hover_text(t("Voluntary; it doesn't unlock anything"));
                         });
                     }
                     SettingsTab::Mcp => {
@@ -4555,6 +4642,10 @@ impl App {
                         || (changed && enter_pressed(ui));
                 }
                 close = ui.button(t("Close")).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.hyperlink_to(t("Sponsor"), t("https://linzeyan.github.io/support/"))
+                        .on_hover_text(t("Voluntary; it doesn't unlock anything"));
+                });
             });
             footer_ends(ui, id, foot);
         });
@@ -9380,6 +9471,45 @@ fn dialog_width(ui: &egui::Ui, wanted: f32) -> f32 {
     wanted.min(ui.ctx().content_rect().width() - 2.0 * DIALOG_MARGIN)
 }
 
+/// How the folders before a request's name fit its row: how many of the outermost to fold
+/// into one "…", and the most each of the others may take. The name keeps its own width, or
+/// half the row when it is longer; `gap` is kept free after it.
+fn crumbs_fit(ui: &egui::Ui, crumbs: &[(String, PathBuf)], name: &str, gap: f32) -> (usize, f32) {
+    /// Cut shorter than this, a folder's name says nothing.
+    const LEAST: f32 = 32.0;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let space = ui.spacing().item_spacing.x;
+    let width = |text: &str| {
+        let text = text.to_owned();
+        let galley = (ui.painter()).layout_no_wrap(text, font.clone(), Color32::WHITE);
+        galley.size().x + space
+    };
+    let row = ui.available_width() - gap;
+    let room = row - width(name).min(row / 2.0);
+    let widths: Vec<f32> = crumbs.iter().map(|(crumb, _)| width(crumb)).collect();
+    let (arrow, dots) = (width("›"), width("…"));
+    for folded in 0..crumbs.len() {
+        let mut wanted = widths[folded..].to_vec();
+        wanted.sort_by(f32::total_cmp);
+        let fold = if folded > 0 { dots + arrow } else { 0.0 };
+        let mut left = room - fold - wanted.len() as f32 * arrow;
+        // Short ones take what they need and leave the rest to the long.
+        let mut share = f32::INFINITY;
+        for (i, w) in wanted.iter().enumerate() {
+            let even = left / (wanted.len() - i) as f32;
+            if *w > even {
+                share = even - space;
+                break;
+            }
+            left -= w;
+        }
+        if share >= LEAST {
+            return (folded, share);
+        }
+    }
+    (crumbs.len(), 0.0)
+}
+
 /// `modal` shown no taller than the window: in a shorter one it scrolls as a whole. In
 /// the smallest window (720 x 480) the shortcut list was wider than the window: its edges
 /// were outside it, Close with them. A dialog with tabs or a long list scrolls only that
@@ -11793,15 +11923,34 @@ mod ui_tests {
     }
 
     /// The only place the app asks for support: a link the user looks for, never a prompt.
+    /// Under the version it read as part of the updates: it's in Settings' last row, at the
+    /// other end from Close, on every tab.
     #[test]
     fn the_sponsor_link_opens_the_support_page() {
         let mut h = harness(workspace("settings-sponsor"));
         h.run();
-        assert!(h.query_by_label("Sponsor apitool").is_none());
+        assert!(h.query_by_label("Sponsor").is_none());
         h.state_mut().wb.settings = true;
-        h.state_mut().wb.settings_tab = SettingsTab::Updates;
-        h.run();
-        h.get_by_label("Sponsor apitool").click();
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Network,
+            SettingsTab::Updates,
+            SettingsTab::Mcp,
+            SettingsTab::Sync,
+        ] {
+            h.state_mut().wb.settings_tab = tab;
+            h.run();
+            let (link, close) = (
+                h.get_by_label("Sponsor").rect(),
+                h.get_by_label("Close").rect(),
+            );
+            assert!(
+                (link.center().y - close.center().y).abs() < 2.0,
+                "{link:?} {close:?}"
+            );
+            assert!(link.left() - close.right() > 200.0, "{link:?} {close:?}");
+        }
+        h.get_by_label("Sponsor").click();
         let opened = (0..3).any(|_| {
             h.step();
             let commands = &h.output().platform_output.commands;
@@ -15859,6 +16008,109 @@ mod ui_tests {
         );
     }
 
+    /// 「request名稱跟路徑重疊了」 (0.166.1): since 0.165.0 the request's name was drawn from
+    /// the row's start, over the folders before it. Whatever the names' lengths, the window's
+    /// width and the text size, the row reads in order and the name can be read; folders
+    /// there is no room for are one "…".
+    #[test]
+    fn regression_fb20261230b_a_requests_name_is_not_over_its_folders() {
+        name_beside_folders([1200.0, 800.0], 13.0);
+    }
+
+    #[test]
+    fn regression_fb20261230b_nor_in_the_smallest_window() {
+        name_beside_folders(MIN_WINDOW_SIZE, 13.0);
+    }
+
+    #[test]
+    fn regression_fb20261230b_nor_in_large_text() {
+        name_beside_folders(MIN_WINDOW_SIZE, 20.0);
+    }
+
+    fn name_beside_folders(size: [f32; 2], text: f32) {
+        let long = "a folder with quite a long name for a sidebar";
+        let deep: Vec<String> = (1..=7).map(|i| format!("level {i}")).collect();
+        let deep: Vec<&str> = deep.iter().map(String::as_str).collect();
+        let cases: [(&str, &[&str], &str); 6] = [
+            ("reported", &["forecastmarket", "wallet"], "engine"),
+            ("top", &[], "engine"),
+            ("cjk", &["預測市場", "錢包"], "待派彩的市場"),
+            ("long folders", &[long, long, "x"], "engine"),
+            ("deep", &deep, "engine"),
+            (
+                "long name",
+                &["forecastmarket", "wallet"],
+                "/internal/market-recovery/engine/with/a/path/longer/than/the/whole/row/is",
+            ),
+        ];
+        for (case, folders, name) in cases {
+            let ws = workspace(&format!(
+                "crumbs-{}-{}-{text}",
+                case.replace(' ', "-"),
+                size[0]
+            ));
+            let mut dir = ws.collections();
+            for folder in folders {
+                dir = ws.create_folder(&dir, folder).unwrap();
+            }
+            let request = ws.create_request(&dir, name).unwrap();
+            let mut h = harness_sized(ws, size);
+            h.state_mut().wb.appearance.size = text;
+            h.state_mut().wb.activate(request, true);
+            h.run();
+            let at = format!("{case}, {size:?}, {text} pt");
+            let name_of = case.replace(' ', "-");
+            shot(&mut h, &format!("crumbs-{name_of}-{}-{text}", size[0]));
+            // The row of the name: the Save button's.
+            let save = h.get_by_label("Save").rect();
+            let row = |h: &Harness<'_, App>, label: &str| {
+                // Cut short, its label is what is left of it.
+                let is = |text: &str| match text.strip_suffix('…') {
+                    Some(start) if !start.is_empty() => label.starts_with(start),
+                    Some(_) => label == text,
+                    None => text == label,
+                };
+                let mut found: Vec<egui::Rect> = (h.query_all_by(|n| {
+                    n.role() != egui::accesskit::Role::TextRun
+                        && n.label().or(n.value()).is_some_and(|text| is(&text))
+                }))
+                .map(|n| n.rect())
+                .filter(|r| (r.center().y - save.center().y).abs() < 4.0)
+                .collect();
+                found.sort_by(|a, b| a.left().total_cmp(&b.left()));
+                found
+            };
+            let named = row(&h, name);
+            assert_eq!(named.len(), 1, "{at}");
+            let named = named[0];
+            let mut before = f32::MIN;
+            let folded = row(&h, "…").first().copied();
+            assert!(size[0] == 720.0 || folded.is_none(), "{at}");
+            for (i, folder) in folders.iter().enumerate() {
+                let all = row(&h, folder);
+                match all.iter().find(|r| r.left() >= before) {
+                    Some(crumb) => before = crumb.right(),
+                    None => {
+                        // Folded: the outermost, none after one that shows.
+                        let dots = folded.unwrap_or_else(|| panic!("{at}: {folder} {all:?}"));
+                        assert!(before <= dots.right(), "{at}: {folder} after {before}");
+                        assert!(i + 1 < folders.len() || size[0] == 720.0, "{at}");
+                        before = dots.right();
+                    }
+                }
+            }
+            assert!(named.left() >= before, "{at}: {named:?} over {before}");
+            let end = h.get_by_label("Code").rect().left();
+            assert!(named.right() <= end, "{at}: {named:?} under {end}");
+            let start = h.get_by_label("Params").rect().left();
+            let least = (end - start) * 0.3;
+            assert!(
+                named.width() >= least.min(name.chars().count() as f32 * 4.0),
+                "{at}: {named:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_cookies_tab_lists_what_the_response_sets() {
         let mut h = with_request("resp-cookies");
@@ -16790,6 +17042,277 @@ mod ui_tests {
         let left = tab.left();
         assert!(left >= TRAFFIC_LIGHTS, "{left}");
         shot(&mut h, "70-title-bar-no-sidebar");
+    }
+
+    /// What the last frame asked of the window.
+    fn asked(h: &Harness<'_, App>) -> Vec<egui::ViewportCommand> {
+        h.output().viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone()
+    }
+
+    fn press_at(h: &mut Harness<'_, App>, at: egui::Pos2, pressed: bool) {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+
+    /// Clicks at `at` and says what that asked of the window.
+    fn click_asks(h: &mut Harness<'_, App>, at: egui::Pos2) -> Vec<egui::ViewportCommand> {
+        h.hover_at(at);
+        h.step();
+        press_at(h, at, true);
+        let mut all = asked(h);
+        press_at(h, at, false);
+        all.extend(asked(h));
+        h.run();
+        all
+    }
+
+    fn set_maximized(h: &mut Harness<'_, App>, on: bool) {
+        let root = egui::ViewportId::ROOT;
+        h.input_mut().viewports.get_mut(&root).unwrap().maximized = Some(on);
+        h.run();
+    }
+
+    /// Without the system's title bar the window is still minimized, maximized, restored
+    /// and closed, with a dialog open too, and each button is where the system has it.
+    #[test]
+    fn a_window_without_a_title_bar_has_its_own_buttons() {
+        use egui::ViewportCommand as Asks;
+        let mut h = with_request("frameless-buttons");
+        assert!(
+            h.query_by_label("Minimize").is_none(),
+            "the system has them"
+        );
+        h.state_mut().frameless = Some(true);
+        h.run();
+        shot(&mut h, "frameless");
+        let corner = egui::pos2(1199.0, 1.0);
+        for dialog in [false, true] {
+            h.state_mut().wb.settings = dialog;
+            for maximized in [false, true] {
+                set_maximized(&mut h, maximized);
+                let at = format!("dialog {dialog}, maximized {maximized}");
+                let middle =
+                    |h: &Harness<'_, App>, label: &str| h.get_by_label(label).rect().center();
+                let (less, more) = (middle(&h, "Minimize"), {
+                    let label = if maximized { "Restore" } else { "Maximize" };
+                    middle(&h, label)
+                });
+                let close = middle(&h, "Close window");
+                assert!(
+                    less.x < more.x && more.x < close.x && close.x > 1150.0,
+                    "{at}"
+                );
+                assert_eq!(click_asks(&mut h, less), [Asks::Minimized(true)], "{at}");
+                assert_eq!(
+                    click_asks(&mut h, more),
+                    [Asks::Maximized(!maximized)],
+                    "{at}"
+                );
+                assert_eq!(click_asks(&mut h, close), [Asks::Close], "{at}");
+                // Thrown into the corner, the pointer closes a maximized window.
+                let asked = click_asks(&mut h, corner);
+                assert_eq!(asked.contains(&Asks::Close), maximized, "{at}: {asked:?}");
+                assert_eq!(h.state().wb.settings, dialog, "{at}");
+            }
+        }
+        shot(&mut h, "frameless-dialog");
+        set_maximized(&mut h, true);
+        h.hover_at(corner);
+        h.run();
+        shot(&mut h, "frameless-close-hover");
+    }
+
+    /// The window is moved by the empty part of the tabs' row, which is there without a tab
+    /// and with more than fit, by the sidebar's top, and past an open dialog.
+    #[test]
+    fn a_window_without_a_title_bar_is_moved_by_its_top_row() {
+        use egui::ViewportCommand as Asks;
+        fn moves(h: &mut Harness<'_, App>, from: egui::Pos2) -> bool {
+            h.hover_at(from);
+            h.step();
+            press_at(h, from, true);
+            let mut all = asked(h);
+            for i in 1..4 {
+                h.hover_at(from + egui::vec2(i as f32 * 6.0, 6.0));
+                h.step();
+                all.extend(asked(h));
+            }
+            press_at(h, from + egui::vec2(18.0, 6.0), false);
+            h.run();
+            all.contains(&Asks::StartDrag)
+        }
+        let ws = workspace("frameless-move");
+        let paths: Vec<PathBuf> = (0..30)
+            .map(|i| {
+                ws.create_request(&ws.collections(), &format!("request {i}"))
+                    .unwrap()
+            })
+            .collect();
+        let mut h = harness(ws);
+        let row = egui::pos2(700.0, 16.0);
+        h.run();
+        assert!(!moves(&mut h, row), "the system's title bar does");
+        h.state_mut().frameless = Some(true);
+        h.run();
+        assert!(moves(&mut h, row), "without a tab");
+        assert!(moves(&mut h, egui::pos2(120.0, 14.0)), "the sidebar's top");
+        // A double click fills the screen, as a title bar's does.
+        // In one frame, as one a quarter of a second after the other is too slow for one.
+        h.hover_at(row);
+        h.step();
+        for pressed in [true, false, true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: row,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        h.step();
+        assert_eq!(asked(&h), [Asks::Maximized(true)]);
+        h.run();
+
+        for path in paths {
+            h.state_mut().wb.activate(path, true);
+        }
+        h.run();
+        shot(&mut h, "frameless-many-tabs");
+        let left = h.get_by_label("Minimize").rect().left();
+        let list = h.get_by_label("Open tabs").rect();
+        assert!(left - list.right() >= 30.0, "{list:?} {left}");
+        assert!(
+            moves(&mut h, egui::pos2(left - 20.0, 16.0)),
+            "beside the buttons"
+        );
+        h.state_mut().wb.settings = true;
+        h.run();
+        assert!(moves(&mut h, row), "with a dialog open");
+        assert!(
+            h.state().wb.settings,
+            "moving isn't a click beside the dialog"
+        );
+        h.state_mut().wb.settings = false;
+        h.state_mut().wb.quick_look = true;
+        h.run();
+        shot(&mut h, "frameless-quick-look");
+        let panel = h.get_by_label("Variables in scope").rect();
+        let buttons = h.get_by_label("Minimize").rect();
+        assert!(panel.top() >= buttons.bottom(), "{panel:?} {buttons:?}");
+        assert!(
+            moves(&mut h, egui::pos2(panel.left() + 10.0, 16.0)),
+            "over the panel"
+        );
+    }
+
+    /// Its edges resize it, and only those: not while it fills the screen, and a press on
+    /// the edge beside Close doesn't close.
+    #[test]
+    fn a_window_without_a_title_bar_is_resized_by_its_edges() {
+        use egui::ViewportCommand as Asks;
+        use egui::viewport::ResizeDirection as To;
+        let mut h = with_request("frameless-edges");
+        h.state_mut().frameless = Some(true);
+        h.run();
+        let (right, bottom) = (1199.0, 799.0);
+        let points = [
+            ([600.0, 1.0], To::North),
+            ([600.0, bottom], To::South),
+            ([1.0, 400.0], To::West),
+            ([right, 400.0], To::East),
+            ([1.0, 1.0], To::NorthWest),
+            ([right, 1.0], To::NorthEast),
+            ([1.0, bottom], To::SouthWest),
+            ([right, bottom], To::SouthEast),
+        ];
+        for (at, to) in points {
+            assert_eq!(
+                click_asks(&mut h, at.into()),
+                [Asks::BeginResize(to)],
+                "{at:?}"
+            );
+        }
+        let close = h.get_by_label("Close window").rect();
+        let above = egui::pos2(close.center().x, 3.0);
+        assert_eq!(click_asks(&mut h, above), [Asks::BeginResize(To::North)]);
+        h.hover_at([right, 400.0].into());
+        h.run();
+        let cursor = h.output().platform_output.cursor_icon;
+        assert_eq!(cursor, egui::CursorIcon::ResizeEast);
+        set_maximized(&mut h, true);
+        for (at, to) in points {
+            let asked = click_asks(&mut h, at.into());
+            assert!(!asked.contains(&Asks::BeginResize(to)), "{at:?}");
+        }
+    }
+
+    /// Settings gives the system's title bar back at once and keeps it; a Mac, whose title
+    /// bar is merged into the top row, has nothing to choose.
+    #[test]
+    fn settings_show_the_systems_title_bar() {
+        use egui::ViewportCommand as Asks;
+        const CHOICE: &str = "Show the system's title bar";
+        let mut h = with_request("frameless-setting");
+        h.state_mut().wb.settings = true;
+        h.state_mut().wb.settings_tab = SettingsTab::General;
+        h.run();
+        assert!(h.query_by_label(CHOICE).is_none());
+        h.state_mut().frameless = Some(true);
+        h.run();
+        shot(&mut h, "frameless-settings");
+        let toggled = |h: &mut Harness<'_, App>| {
+            h.get_by_label(CHOICE).click();
+            let mut all = Vec::new();
+            for _ in 0..4 {
+                h.step();
+                all.extend(asked(h));
+            }
+            all
+        };
+        assert_eq!(toggled(&mut h), [Asks::Decorations(true)]);
+        assert_eq!(h.state().frameless, Some(false));
+        assert!(h.query_by_label("Close window").is_none());
+        h.state().wb.save_state();
+        let kept = h.state().wb.ws.load_state().appearance;
+        assert!(kept.system_title_bar);
+        assert_eq!(toggled(&mut h), [Asks::Decorations(false)]);
+        assert!(h.query_by_label("Close window").is_some());
+    }
+
+    /// What is unticked in Settings isn't in the next copy, and stays unticked.
+    #[test]
+    fn settings_say_what_duplicate_copies() {
+        let mut h = with_request("duplicate-parts");
+        let from = h.state().wb.open.as_ref().unwrap().path.clone();
+        let full = Request {
+            url: "https://h.test".into(),
+            description: "docs".into(),
+            examples: vec![model::Example::default()],
+            ..Default::default()
+        };
+        h.state().wb.ws.save_request(&from, &full).unwrap();
+        h.state_mut().wb.settings = true;
+        h.state_mut().wb.settings_tab = SettingsTab::General;
+        h.run();
+        shot(&mut h, "settings-duplicate");
+        for (name, on) in h.state().wb.copied.clone().switches() {
+            assert!(*on, "{name}");
+        }
+        h.get_by_role_and_label(Role::CheckBox, "Examples").click();
+        h.run();
+        h.get_by_label("Close").click();
+        h.run();
+        h.state_mut().wb.duplicate(&from);
+        let copy = h.state().wb.open.as_ref().unwrap().draft.clone();
+        assert!(copy.examples.is_empty());
+        assert_eq!(copy.description, "docs");
+        assert!(!h.state().wb.ws.load_state().copied.examples);
     }
 
     /// NATS end to end in the window: its own tabs, subjects subscribed on Connect, a

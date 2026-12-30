@@ -167,6 +167,21 @@ pub(crate) fn press(key: &str, handle: WindowHandle<Root>, cx: &mut TestAppConte
     settle(handle, cx);
 }
 
+/// The window as it is on Windows and Linux: without the system's title bar.
+pub(crate) fn hide_title_bar(
+    view: &Entity<ApiWindow>,
+    handle: WindowHandle<Root>,
+    cx: &mut TestAppContext,
+) {
+    let tiling = gpui_kit::Tiling::tiled();
+    cx.simulate_window_decorations_change(handle.into(), gpui_kit::Decorations::Client { tiling });
+    view.update(cx, |v, cx| {
+        v.chrome.frameless = Some(true);
+        cx.notify();
+    });
+    settle(handle, cx);
+}
+
 pub(crate) fn click(id: &'static str, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| window.click(id, cx))
         .unwrap();

@@ -1,5 +1,6 @@
 use apitool_core::appearance::Theme as Look;
 use apitool_core::i18n::Lang;
+use apitool_core::model::KeyValue;
 use apitool_core::store::{SYNC_PASSPHRASE, SYNC_TOKEN};
 use apitool_core::sync::Outcome;
 use apitool_core::update::{CURRENT, Release};
@@ -8,9 +9,9 @@ use apitool_core::workbench::tasks::Msg;
 use gpui_kit::base::Root;
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px};
 
-use super::{click, click_id, open, press, settle, type_into, workspace};
+use super::{click, click_id, hide_title_bar, open, press, settle, show, type_into, workspace};
 use crate::settings::Field;
 use crate::window::ApiWindow;
 
@@ -302,11 +303,69 @@ fn the_sponsor_link_opens_the_support_page(cx: &mut TestAppContext) {
     let (ws, _) = workspace("settings-sponsor", "https://example.test/users");
     let (handle, _) = open(ws, cx);
     press("secondary-,", handle, cx);
-    tab(2, handle, cx);
+    let at = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| window.find(id).bounds())
+            .unwrap()
+    };
+    let mut places = Vec::new();
+    for i in 0..5 {
+        tab(i, handle, cx);
+        let (link, close) = (at("sponsor", cx), at("settings-close", cx));
+        assert!((link.center().y - close.center().y).abs() < px(2.));
+        assert!(link.left() > close.right(), "tab {i}: {link:?} {close:?}");
+        places.push(link);
+    }
+    assert!(places.iter().all(|p| *p == places[0]), "{places:?}");
     assert_eq!(cx.opened_url(), None);
     click("sponsor", handle, cx);
     assert_eq!(
         cx.opened_url().as_deref(),
         Some("https://linzeyan.github.io/support/")
     );
+}
+
+/// The system's title bar is a choice only where it can be hidden; without it the window
+/// has its own.
+#[gpui_kit::test]
+fn settings_show_the_systems_title_bar(cx: &mut TestAppContext) {
+    let (ws, _) = workspace("settings-title-bar", "https://example.test/users");
+    let (handle, view) = open(ws.clone(), cx);
+    press("secondary-,", handle, cx);
+    let shown = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    };
+    assert!(!shown("system-title-bar", cx), "a Mac's is merged already");
+    hide_title_bar(&view, handle, cx);
+    assert!(!shown("title-bar-restart", cx));
+    click("system-title-bar", handle, cx);
+    assert!(view.read_with(cx, |v, _| v.wb.appearance.system_title_bar));
+    assert_eq!(shown("title-bar-restart", cx), cfg!(windows));
+    press("escape", handle, cx);
+    assert!(ws.load_state().appearance.system_title_bar);
+}
+
+/// Each part Duplicate takes along can be left out, and is from then on.
+#[gpui_kit::test]
+fn settings_say_what_duplicate_copies(cx: &mut TestAppContext) {
+    let (ws, path) = workspace("settings-copied", "https://example.test/users");
+    let mut req = ws.load_request(&path).unwrap();
+    req.headers = vec![KeyValue::new("X-Mine", "1")];
+    req.description = "kept".into();
+    ws.save_request(&path, &req).unwrap();
+    let (handle, view) = open(ws.clone(), cx);
+    show(&view, path.clone(), handle, cx);
+    press("secondary-,", handle, cx);
+    let parts = view.read_with(cx, |v, _| v.wb.copied.clone().switches().map(|(_, on)| *on));
+    assert_eq!(
+        parts, [true; 10],
+        "everything, as before there was a choice"
+    );
+    click_id(("copied", 0usize), handle, cx);
+    press("escape", handle, cx);
+    press("secondary-d", handle, cx);
+    let copy = view.read_with(cx, |v, _| v.wb.open.as_ref().unwrap().draft.clone());
+    assert!(copy.headers.is_empty(), "{:?}", copy.headers);
+    assert_eq!(copy.description, "kept");
+    assert!(!ws.load_state().copied.headers);
 }

@@ -15,4 +15,5 @@ mod icons;
 mod menu;
 pub mod paint;
 mod syntax;
+mod titlebar;
 mod varedit;

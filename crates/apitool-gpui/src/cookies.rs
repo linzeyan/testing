@@ -22,7 +22,7 @@ impl ApiWindow {
     }
 
     /// The cookie jar, over the window while `wb.cookie_manager`.
-    pub(crate) fn cookie_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(crate) fn cookie_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if !self.wb.cookie_manager {
             return None;
         }

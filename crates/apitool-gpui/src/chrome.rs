@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use apitool_core::appearance::{TITLE_BAR, TRAFFIC_LIGHTS, WINDOW_SIZE, window_fits};
+use apitool_core::appearance::{
+    TITLE_BAR, TRAFFIC_LIGHTS, WINDOW_BUTTON, WINDOW_HANDLE, WINDOW_SIZE, window_fits,
+};
 use apitool_core::i18n::{t, tf};
 use apitool_core::store::{WindowPlace, unix_now};
 use apitool_core::workbench::chrome::{KEEP_DRAFTS, ProxyLook};
@@ -54,6 +56,11 @@ actions!(
     ]
 );
 
+/// The rows that can be at the window's top, as high as their content makes them.
+pub(crate) const TABS_ROW: Rems = rems(2.);
+pub(crate) const CHIPS_ROW: Rems = rems(2.25);
+/// The environment's colour, across the top.
+pub(crate) const ENV_STRIP: Pixels = px(3.);
 /// How often a run's clock moves while it goes on.
 const CLOCK: Duration = Duration::from_millis(100);
 /// How often an untouched window looks for a newer release, when that's on.
@@ -234,8 +241,12 @@ pub fn place_of(bounds: WindowBounds) -> WindowPlace {
 }
 
 /// The real window's options: where it was, under a title bar the content runs into on a
-/// Mac, as Finder's and Xcode's do.
-pub fn window_options(saved: Option<WindowPlace>, cx: &App) -> WindowOptions {
+/// Mac, as Finder's and Xcode's do. Elsewhere without one, unless `system_title_bar`.
+pub fn window_options(
+    saved: Option<WindowPlace>,
+    system_title_bar: bool,
+    cx: &App,
+) -> WindowOptions {
     let mac = cx.platform_info().is_mac();
     let screen = cx.primary_display().map_or_else(
         || Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))),
@@ -245,10 +256,19 @@ pub fn window_options(saved: Option<WindowPlace>, cx: &App) -> WindowOptions {
         window_bounds: Some(window_bounds(saved, screen)),
         titlebar: Some(TitlebarOptions {
             title: Some("apitool".into()),
-            appears_transparent: mac,
+            appears_transparent: mac || !system_title_bar,
             traffic_light_position: mac.then(|| point(px(10.), px(9.))),
         }),
+        window_decorations: Some(decorations(system_title_bar)),
         ..Default::default()
+    }
+}
+
+/// Linux: whose frame the window has.
+fn decorations(system: bool) -> WindowDecorations {
+    match system {
+        true => WindowDecorations::Server,
+        false => WindowDecorations::Client,
     }
 }
 
@@ -258,6 +278,7 @@ pub fn started(view: &Entity<ApiWindow>, cx: &mut App) {
     cx.set_menus(menus());
     let repaint = view.update(cx, |v, _| {
         v.chrome.in_title_bar = mac;
+        v.chrome.frameless = (!mac).then_some(!v.wb.appearance.system_title_bar);
         v.wb.auto_update();
         v.repaint.clone()
     });
@@ -290,6 +311,13 @@ pub(crate) struct ChromeFields {
     pub in_title_bar: bool,
     /// `in_title_bar`, and not in full screen, where the Mac hides the traffic lights.
     pub(crate) title_bar: bool,
+    /// Windows and Linux: whether the window is without the system's title bar. `None`
+    /// where that's no choice, as on a Mac.
+    pub frameless: Option<bool>,
+    /// The top row is the title bar: it has the window's buttons and moves the window.
+    pub(crate) own_bar: bool,
+    /// Linux: the top row is held, and the window follows once the pointer moves.
+    held: bool,
     status_timer: bool,
     drafts_timer: bool,
     clock_timer: bool,
@@ -320,6 +348,9 @@ impl ChromeFields {
             switching: false,
             in_title_bar: false,
             title_bar: false,
+            frameless: None,
+            own_bar: false,
+            held: false,
             status_timer: false,
             drafts_timer: false,
             clock_timer: false,
@@ -499,6 +530,13 @@ impl ApiWindow {
     /// edits' write, a run's clock) and the title bar.
     pub(crate) fn tick_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.title_bar = self.chrome.in_title_bar && !window.is_fullscreen();
+        // The desktop has the last word there: one without title bars gives none, whatever
+        // is asked for.
+        if cfg!(target_os = "linux") && self.chrome.frameless.is_some() {
+            let own = matches!(window.window_decorations(), Decorations::Client { .. });
+            self.chrome.frameless = Some(own);
+        }
+        self.chrome.own_bar = self.chrome.frameless == Some(true) && !window.is_fullscreen();
         let (failed, left) = self.wb.status_now();
         if !self.wb.status.is_empty() && !failed && !self.chrome.status_timer {
             self.chrome.status_timer = true;
@@ -617,6 +655,156 @@ impl ApiWindow {
                 .flex_none()
                 .window_control_area(WindowControlArea::Drag)
         })
+    }
+
+    /// Settings › General: at once on Linux; on Windows a window keeps the title bar it
+    /// was made with.
+    pub(crate) fn set_system_title_bar(&mut self, on: bool, window: &Window) {
+        self.wb.appearance.system_title_bar = on;
+        window.request_decorations(decorations(on));
+    }
+
+    /// How far down the window's own buttons go: the height of the row they end, the
+    /// pages' `chips` or the tabs, and of the environment's strip above it.
+    pub(crate) fn own_bar_height(&self, chips: bool, window: &Window) -> Pixels {
+        let row = match chips {
+            true => CHIPS_ROW,
+            false => TABS_ROW,
+        };
+        let strip = match self.wb.env_rgb() {
+            Some(_) => ENV_STRIP,
+            None => px(0.),
+        };
+        row.to_pixels(window.rem_size()) + strip
+    }
+
+    /// A stretch of the top row that is the title bar: it moves the window, and a double
+    /// click maximizes it. Windows does both itself where it's told the title bar is.
+    pub(crate) fn drag_area(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let area = (div().id(id)).window_control_area(WindowControlArea::Drag);
+        if !cfg!(target_os = "linux") {
+            return area;
+        }
+        area.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, e: &MouseDownEvent, window, _| {
+                this.chrome.held = e.click_count == 1;
+                if e.click_count == 2 {
+                    window.zoom_window();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, _| {
+            if std::mem::take(&mut this.chrome.held) && e.pressed_button == Some(MouseButton::Left)
+            {
+                window.start_window_move();
+            }
+        }))
+        .on_mouse_down(MouseButton::Right, |e, window, _| {
+            window.show_window_menu(e.position)
+        })
+    }
+
+    /// The end of the top row: `room` for the window's buttons, and the handle beside them.
+    pub(crate) fn bar_end(&self, room: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.drag_area("window-handle", cx)
+            .test_support()
+            .w(px(WINDOW_HANDLE) + room)
+            .h_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(cx.theme().border)
+    }
+
+    /// The window's buttons, in its top corner. Over an open dialog too, as the system's
+    /// are, with the row beside them: the window can still be moved, minimized and closed.
+    pub(crate) fn window_buttons(
+        &self,
+        height: Pixels,
+        dialog: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let ink = match window.is_window_active() {
+            true => theme.foreground,
+            false => theme.muted_foreground,
+        };
+        let (pointed, pressed) = (theme.secondary_hover, theme.secondary_active);
+        type Act = fn(&mut ApiWindow, &mut Window, &mut Context<ApiWindow>);
+        let button = |id, label: &'static str, icon, area, act: Act| {
+            let (ink_on, pointed, pressed) = match area {
+                WindowControlArea::Close => (
+                    gpui_kit::white(),
+                    theme::color([196, 43, 28]),
+                    theme::color([200, 64, 49]),
+                ),
+                _ => (theme.foreground, pointed, pressed),
+            };
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                // Windows takes the first area under the pointer, and the row's is there too.
+                .occlude()
+                .window_control_area(area)
+                .w(px(WINDOW_BUTTON))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(ink)
+                .hover(|s| s.bg(pointed).text_color(ink_on))
+                .active(|s| s.bg(pressed).text_color(ink_on))
+                // Windows presses them itself.
+                .when(!cfg!(windows), |b| {
+                    b.on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+                })
+                .test_support()
+                .child(Icon::new(icon).small())
+        };
+        let minimize = button(
+            "window-minimize",
+            t("Minimize"),
+            IconName::WindowMinimize,
+            WindowControlArea::Min,
+            |_, window, _| window.minimize_window(),
+        );
+        let (label, icon) = match window.is_maximized() {
+            true => (t("Restore"), IconName::WindowRestore),
+            false => (t("Maximize"), IconName::WindowMaximize),
+        };
+        let maximize = button(
+            "window-maximize",
+            label,
+            icon,
+            WindowControlArea::Max,
+            |_, window, _| window.zoom_window(),
+        );
+        let close = button(
+            "window-close",
+            t("Close window"),
+            IconName::WindowClose,
+            WindowControlArea::Close,
+            |this, window, cx| {
+                if this.closing(window, cx) {
+                    window.remove_window();
+                }
+            },
+        );
+        let rest = dialog.then(|| {
+            let rest = self.drag_area("title-bar-over-dialog", cx);
+            rest.occlude().flex_1().h_full()
+        });
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .when(dialog, |bar| bar.left_0())
+            .h(height)
+            .flex()
+            .children(rest)
+            .children([minimize, maximize, close])
     }
 
     /// Settings, sync, an update, the proxy, the layout's toggles, the last message, RAM,

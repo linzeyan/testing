@@ -14,7 +14,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -690,6 +691,7 @@ impl ApiWindow {
                     Button::new(("trust-tab", i))
                         .small()
                         .label(name)
+                        .selected(i == picked)
                         .toggled(i == picked)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(view) = &mut this.wb.capture {
@@ -1071,6 +1073,7 @@ impl ApiWindow {
             Button::new(id)
                 .small()
                 .label(label.to_owned())
+                .selected(conns == on)
                 .toggled(conns == on)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(view) = &mut this.wb.capture {
@@ -1423,6 +1426,7 @@ impl ApiWindow {
                                 .xsmall()
                                 .label(label)
                                 .tooltip(hint)
+                                .selected(shown_as == as_)
                                 .toggled(shown_as == as_)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(view) = &mut this.wb.capture {

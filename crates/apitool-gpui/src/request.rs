@@ -209,6 +209,7 @@ impl ApiWindow {
                 div()
                     .id(("crumb", i))
                     .role(Role::Button)
+                    .flex_none()
                     .text_color(muted)
                     .cursor_pointer()
                     .hover(|s| s.underline())
@@ -220,9 +221,19 @@ impl ApiWindow {
                     }))
                     .test_support()
                     .into_any_element(),
-                div().text_color(muted).child("›").into_any_element(),
+                (div().flex_none().text_color(muted).child("›")).into_any_element(),
             ]
         });
+        // In a row too short the folders give way, the outermost first, then the name.
+        let mut trail = (div().id("request-folders").test_support())
+            .flex()
+            .justify_end()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .overflow_hidden()
+            .children(trail);
+        trail.style().flex_shrink = Some(1000.);
         let dirty = open.dirty();
         let (path, name) = (open.path.clone(), open.name());
         let more = Button::new("save-more")
@@ -260,7 +271,7 @@ impl ApiWindow {
                     .items_center()
                     .gap_1()
                     .overflow_hidden()
-                    .children(trail)
+                    .when(!crumbs.is_empty(), |row| row.child(trail))
                     .child(
                         div()
                             .id("request-name")

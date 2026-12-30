@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use apitool_core::appearance::WINDOW_BUTTON;
 use apitool_core::i18n::t;
 use apitool_core::store::Workspace;
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
@@ -19,12 +20,15 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, window_paddings,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::auth::AuthForm;
 use crate::body::BodyFields;
+use crate::chrome::{CHIPS_ROW, TABS_ROW};
 use crate::docs_tab::{DocsForm, ExamplesForm};
 use crate::folder::FolderFields;
 use crate::graphql::GqlFields;
@@ -546,7 +550,8 @@ impl ApiWindow {
         label.test_support().into_any_element()
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `end`: it is the window's title bar, with this much room for the buttons.
+    fn tab_bar(&self, end: Option<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = (self.wb.open.as_ref())
             .filter(|_| !self.folder_in_front() && !self.runner_in_front())
             .and_then(|o| self.wb.tab_index(&o.path));
@@ -620,10 +625,18 @@ impl ApiWindow {
                             this.open(path, window, cx);
                         }
                     }))
-                    .context_menu(move |ix, menu, _, cx| tree_menu::tab_menu(&this, ix, menu, cx)),
+                    .context_menu(move |ix, menu, _, cx| tree_menu::tab_menu(&this, ix, menu, cx))
+                    // The empty space is only there with something after it.
+                    .when(end.is_some(), |bar| {
+                        let empty = self.drag_area("tabs-empty", cx).flex_1().h(TABS_ROW);
+                        bar.last_empty_space(empty).suffix(div())
+                    }),
             )
             .when(self.wb.hide_sidebar, |row| {
                 row.child(self.env_picker(true, cx))
+            })
+            .when_some(end, |row, room| {
+                row.h(TABS_ROW).child(self.bar_end(room, cx))
             })
             .child(
                 canvas(
@@ -749,7 +762,8 @@ impl Render for ApiWindow {
         if self.wb.mcp.is_some() != self.wb.mcp_window || self.wb.mcp_rebind {
             self.repaint.now();
         }
-        let width = f32::from(window.viewport_size().width);
+        let shadow = window_paddings(window);
+        let width = f32::from(window.viewport_size().width - shadow.left - shadow.right);
         let crowded =
             (self.wb.quick_look || self.wb.code_beside()) && width - 260. - MAIN_LEAST < SIDE_LEAST;
         let shows_sidebar = !self.wb.hide_sidebar && !crowded;
@@ -761,6 +775,14 @@ impl Render for ApiWindow {
             (true, _) => self.folder_page(cx),
             _ => None,
         };
+        let chips = self.page_chips(cx);
+        let own_bar = (self.chrome.own_bar).then(|| self.own_bar_height(chips.is_some(), window));
+        // The buttons are in the window's corner: the panel's, while there is one.
+        let room = own_bar.map(|_| match self.wb.quick_look {
+            true => px(0.),
+            false => px(3. * WINDOW_BUTTON),
+        });
+        let tabs_room = room.filter(|_| chips.is_none());
         let split = match (&page, &self.wb.open) {
             (None, Some(_)) => Some(self.split(cx)),
             _ => None,
@@ -773,7 +795,7 @@ impl Render for ApiWindow {
                 .flex()
                 .flex_col()
                 .when(!self.wb.tabs.is_empty(), |main| {
-                    main.child(self.tab_bar(cx))
+                    main.child(self.tab_bar(tabs_room, cx))
                 })
                 .child(div().flex_1().min_h_0().children(page)),
             Some(_) => div()
@@ -782,7 +804,7 @@ impl Render for ApiWindow {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.tab_bar(cx))
+                .child(self.tab_bar(tabs_room, cx))
                 .child(
                     div()
                         .flex_1()
@@ -805,7 +827,7 @@ impl Render for ApiWindow {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.tab_bar(cx))
+                .child(self.tab_bar(tabs_room, cx))
                 .child(
                     div()
                         .flex_1()
@@ -818,6 +840,30 @@ impl Render for ApiWindow {
                         )),
                 ),
         };
+        let quick_look = self.quick_look(window, cx).map(|panel| match own_bar {
+            None => panel.into_any_element(),
+            Some(height) => div()
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(
+                    self.drag_area("panel-top", cx)
+                        .h(height)
+                        .flex_none()
+                        .border_l_1()
+                        .border_color(cx.theme().border),
+                )
+                .child(panel.flex_1().min_h_0())
+                .into_any_element(),
+        });
+        let settings = self.settings_modal(cx);
+        let cookies = self.cookie_modal(cx);
+        let environments = self.env_modal(cx);
+        let dialog = self.dialog(cx);
+        let covered =
+            settings.is_some() || cookies.is_some() || environments.is_some() || dialog.is_some();
+        let buttons = own_bar.map(|height| self.window_buttons(height, covered, window, cx));
         div()
             .key_context("ApiWindow")
             .track_focus(&self.focus)
@@ -892,26 +938,35 @@ impl Render for ApiWindow {
                             .flex()
                             .flex_col()
                             .children(self.env_strip())
-                            .children(
-                                (self.page_chips(cx))
-                                    .map(|chips| div().pl(self.traffic_lights()).child(chips)),
-                            )
+                            .children(chips.map(|chips| {
+                                let row = div().pl(self.traffic_lights());
+                                let Some(room) = room else {
+                                    return row.child(chips);
+                                };
+                                let empty = self.drag_area("chips-empty", cx).flex_1().h_full();
+                                let chips = chips.flex_1().min_w_0().overflow_hidden().py_0();
+                                (row.flex().h(CHIPS_ROW))
+                                    .child(chips.child(empty))
+                                    .child(self.bar_end(room, cx))
+                            }))
                             .child(main),
                     )
-                    .children(self.quick_look(window, cx)),
+                    .children(quick_look),
             )
             .child(self.status_bar(cx))
-            .children(self.settings_modal(cx))
-            .children(self.cookie_modal(cx))
-            .children(self.env_modal(cx))
-            .children(self.dialog(cx))
+            .children(settings)
+            .children(cookies)
+            .children(environments)
+            .children(dialog)
+            .children(buttons)
     }
 }
 
 pub fn open(ws: Workspace, cx: &mut App) {
     bind(cx);
     crate::settings::restart_on_quit(cx);
-    let options = crate::chrome::window_options(ws.load_window(), cx);
+    let system = ws.load_state().appearance.system_title_bar;
+    let options = crate::chrome::window_options(ws.load_window(), system, cx);
     gpui_kit::open_window(options, cx, |window, cx| {
         theme::apply(window, cx);
         let view = cx.new(|cx| ApiWindow::new(ws, window, cx));

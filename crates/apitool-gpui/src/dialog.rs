@@ -314,7 +314,7 @@ impl ApiWindow {
 
     /// The dialog the workbench asks for, over the window. Kinds without a GPUI screen yet
     /// show nothing.
-    pub(crate) fn dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(crate) fn dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let card = match &self.wb.dialog {
             Some(Dialog::Unsaved(_)) => self.unsaved_card(cx),
             Some(Dialog::Name { .. }) => self.name_card(cx)?,

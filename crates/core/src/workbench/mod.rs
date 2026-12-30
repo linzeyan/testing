@@ -121,6 +121,7 @@ pub struct Workbench<I, U> {
     pub appearance: Appearance,
     pub log_level: crate::logfile::Level,
     pub forget_responses: bool,
+    pub copied: crate::store::Copied,
     pub settings: bool,
     /// The one Settings shows; the last one looked at, unless something opens another.
     pub settings_tab: SettingsTab,
@@ -270,6 +271,7 @@ impl<I, U> Workbench<I, U> {
             appearance: state.appearance.clone(),
             log_level: state.log_level,
             forget_responses: state.forget_responses,
+            copied: state.copied,
             updates: state.updates.clone(),
             update: Update::Idle,
             auto_update: false,

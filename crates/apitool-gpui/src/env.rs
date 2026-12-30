@@ -682,7 +682,7 @@ impl ApiWindow {
         let rgb = self.wb.env_rgb()?;
         let strip = div()
             .id("env-strip")
-            .h(px(3.))
+            .h(crate::chrome::ENV_STRIP)
             .flex_none()
             .bg(theme::color(rgb));
         Some(strip.test_support())
@@ -993,6 +993,7 @@ impl ApiWindow {
                 Button::new(("env-tab", i))
                     .small()
                     .label(label)
+                    .selected(tab == ed.tab)
                     .toggled(tab == ed.tab)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if let Some(ed) = &mut this.wb.env_editor {

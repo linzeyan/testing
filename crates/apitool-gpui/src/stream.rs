@@ -16,7 +16,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -598,6 +600,7 @@ impl ApiWindow {
                 .ghost()
                 .xsmall()
                 .icon(icon)
+                .selected(on)
                 .toggled(on)
                 .tooltip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {

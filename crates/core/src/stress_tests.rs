@@ -238,7 +238,7 @@ fn stress_store_tree() {
     });
     measure("store.last_statuses", load, 10, || ws.last_statuses().len());
     let copy = measure("store.duplicate_folder_all", load, 1, || {
-        ws.duplicate(&dir).unwrap()
+        ws.duplicate(&dir, &Default::default()).unwrap()
     });
     measure("store.delete_folder_all", load, 1, || {
         ws.delete(&copy).unwrap()

@@ -26,7 +26,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{t, tf};
-use crate::model::{Folder, Inherited, KeyValue, Request, Scope, SortBy, Source};
+use crate::model::{
+    Auth, Body, Folder, Inherited, KeyValue, Request, Scope, Settings, SortBy, Source,
+};
 
 const DB: &str = "apitool.db";
 /// The workspace directory may be a git repo of the exported tree; the database and the
@@ -176,6 +178,114 @@ pub struct WindowPlace {
     pub fullscreen: bool,
 }
 
+/// What Duplicate takes along besides a request's name, method, URL and what its kind
+/// connects to: a switch for each tab, and for a stream's saved messages. A folder's own
+/// headers, auth, scripts, settings and docs go by the same switches.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Copied {
+    pub headers: bool,
+    pub body: bool,
+    pub auth: bool,
+    pub scripts: bool,
+    pub vars: bool,
+    pub asserts: bool,
+    pub settings: bool,
+    pub examples: bool,
+    pub docs: bool,
+    pub messages: bool,
+}
+
+impl Default for Copied {
+    fn default() -> Self {
+        Self {
+            headers: true,
+            body: true,
+            auth: true,
+            scripts: true,
+            vars: true,
+            asserts: true,
+            settings: true,
+            examples: true,
+            docs: true,
+            messages: true,
+        }
+    }
+}
+
+impl Copied {
+    /// Each switch under its tab's name, in the tabs' order.
+    pub fn switches(&mut self) -> [(&'static str, &mut bool); 10] {
+        [
+            (t("Headers"), &mut self.headers),
+            (t("Body"), &mut self.body),
+            (t("Auth"), &mut self.auth),
+            (t("Scripts"), &mut self.scripts),
+            (t("Vars"), &mut self.vars),
+            (t("Asserts"), &mut self.asserts),
+            (t("Settings"), &mut self.settings),
+            (t("Examples"), &mut self.examples),
+            (t("Docs"), &mut self.docs),
+            (t("Saved messages"), &mut self.messages),
+        ]
+    }
+
+    fn trim_request(&self, req: &mut Request) {
+        if !self.headers {
+            req.headers.clear();
+        }
+        if !self.body {
+            req.body = Body::None;
+            req.operation.clear();
+        }
+        if !self.auth {
+            req.auth = Auth::default();
+        }
+        if !self.scripts {
+            req.pre_request.clear();
+            req.tests.clear();
+        }
+        if !self.vars {
+            req.response_vars.clear();
+        }
+        if !self.asserts {
+            req.asserts.clear();
+        }
+        if !self.settings {
+            req.reset_settings();
+        }
+        if !self.examples {
+            req.examples.clear();
+        }
+        if !self.docs {
+            req.description.clear();
+        }
+        if !self.messages {
+            req.messages.clear();
+        }
+    }
+
+    fn trim_folder(&self, folder: &mut Folder) {
+        let scope = &mut folder.scope;
+        if !self.headers {
+            scope.headers.clear();
+        }
+        if !self.auth {
+            scope.auth = Auth::default();
+        }
+        if !self.scripts {
+            scope.pre_request.clear();
+            scope.tests.clear();
+        }
+        if !self.settings {
+            scope.settings = Settings::default();
+        }
+        if !self.docs {
+            folder.description.clear();
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct State {
@@ -215,6 +325,8 @@ pub struct State {
     pub log_level: crate::logfile::Level,
     /// Sends don't add to a request's past responses (Settings); off, so they're kept.
     pub forget_responses: bool,
+    /// What Duplicate takes along (Settings).
+    pub copied: Copied,
     pub updates: crate::update::Updates,
     /// MCP clients may operate the window (Settings).
     pub mcp_window: bool,
@@ -1581,11 +1693,13 @@ impl Workspace {
     }
 
     /// Copies a request next to itself as "<name> copy", or a whole folder as "<name> copy"
-    /// ("copy 2", …); the requests copied get ids of their own.
-    pub fn duplicate(&self, path: &Path) -> Result<PathBuf, String> {
+    /// ("copy 2", …), with what `copied` takes along; the requests copied get ids of their
+    /// own.
+    pub fn duplicate(&self, path: &Path, copied: &Copied) -> Result<PathBuf, String> {
         if is_request(path) {
             let key = self.key(path);
             let mut req = self.stored(&key)?;
+            copied.trim_request(&mut req);
             req.name = copy_name(&req.name, 1);
             let new = self.request_at(&join_key(parent_of(&key), &new_id()));
             self.save_request(&new, &req)?;
@@ -1611,9 +1725,16 @@ impl Workspace {
             .map(|(key, ..)| (leaf_of(key), new_id()))
             .collect();
         for (key, method, json) in &requests {
+            let mut json = json.clone();
+            if *copied != Copied::default() {
+                let mut req: Request =
+                    serde_json::from_str(&json).map_err(|e| format!("request \"{key}\": {e}"))?;
+                copied.trim_request(&mut req);
+                json = to_json(&req)?;
+            }
             let key = join_key(&moved(parent_of(key)), &ids[leaf_of(key)]);
             let insert = "INSERT INTO requests (path, method, request) VALUES (?1, ?2, ?3)";
-            sql(tx.execute(insert, [&key, method, json]))?;
+            sql(tx.execute(insert, [&key, method, &json]))?;
         }
         for (key, settings, _) in &folders {
             let mut settings = settings.clone();
@@ -1625,6 +1746,7 @@ impl Workspace {
                         *t = id.clone();
                     }
                 }
+                copied.trim_folder(&mut folder);
                 settings = folder_json(&folder)?;
             }
             let insert = "INSERT INTO folders (path, settings) VALUES (?1, ?2)";
@@ -2937,15 +3059,15 @@ mod tests {
         )
         .unwrap();
 
-        let copy = ws.duplicate(&get).unwrap();
+        let copy = ws.duplicate(&get, &Copied::default()).unwrap();
         assert_eq!(ws.display_name(&copy), "api.v2/get copy");
         assert_eq!(ws.load_request(&copy).unwrap().url, "{{base}}/x");
         // Names repeat: a second copy is another "get copy", with an id of its own.
-        let again = ws.duplicate(&get).unwrap();
+        let again = ws.duplicate(&get, &Copied::default()).unwrap();
         assert_eq!(ws.display_name(&again), "api.v2/get copy");
         assert_ne!(again, copy);
 
-        let folder = ws.duplicate(&api).unwrap();
+        let folder = ws.duplicate(&api, &Copied::default()).unwrap();
         assert_eq!(folder.file_name().unwrap(), "api.v2 copy");
         assert_eq!(
             ws.load_folder(&folder).unwrap().description,
@@ -2976,6 +3098,158 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A copy made to try something else shouldn't bring what the user turned off in
+    /// Settings: old examples in particular were deleted by hand from every copy.
+    #[test]
+    fn a_duplicate_leaves_out_what_settings_turn_off() {
+        use crate::model::{Example, Mqtt, Topic};
+        let root = fresh("dup-parts");
+        let ws = Workspace::open(root.clone()).unwrap();
+        let api = ws.create_folder(&ws.collections(), "api").unwrap();
+        let path = ws.create_request(&api, "get").unwrap();
+        let bearer = Auth::Bearer { token: "t".into() };
+        let row = || vec![KeyValue::new("k", "v")];
+        let slow = Settings {
+            timeout_ms: 5,
+            ..Default::default()
+        };
+        let full = Request {
+            name: "get".into(),
+            method: "POST".into(),
+            url: "https://h.test/:id?q=1".into(),
+            params: vec![KeyValue::new("q", "1")],
+            path_vars: vec![KeyValue::new("id", "7")],
+            headers: row(),
+            body: Body::Json { text: "{}".into() },
+            auth: bearer.clone(),
+            pre_request: "before()".into(),
+            tests: "after()".into(),
+            response_vars: row(),
+            asserts: row(),
+            settings: slow.clone(),
+            examples: vec![Example::default()],
+            description: "docs".into(),
+            messages: vec!["hi".into()],
+            ..Default::default()
+        };
+        ws.save_request(&path, &full).unwrap();
+        let folder = Folder {
+            description: "docs".into(),
+            vars: row(),
+            scope: Scope {
+                headers: row(),
+                params: row(),
+                auth: bearer,
+                pre_request: "before()".into(),
+                tests: "after()".into(),
+                settings: slow,
+            },
+            ..Default::default()
+        };
+        ws.save_folder(&api, &folder).unwrap();
+
+        // Each switch takes its own part and nothing else, in a request and in a folder's.
+        let gone: [fn(&mut Request); 10] = [
+            |r| r.headers.clear(),
+            |r| r.body = Body::None,
+            |r| r.auth = Auth::Inherit,
+            |r| (r.pre_request, r.tests) = Default::default(),
+            |r| r.response_vars.clear(),
+            |r| r.asserts.clear(),
+            |r| r.settings = Settings::default(),
+            |r| r.examples.clear(),
+            |r| r.description.clear(),
+            |r| r.messages.clear(),
+        ];
+        let gone_from_folder: [fn(&mut Folder); 10] = [
+            |f| f.scope.headers.clear(),
+            |_| {},
+            |f| f.scope.auth = Auth::Inherit,
+            |f| (f.scope.pre_request, f.scope.tests) = Default::default(),
+            |_| {},
+            |_| {},
+            |f| f.scope.settings = Settings::default(),
+            |_| {},
+            |f| f.description.clear(),
+            |_| {},
+        ];
+        for (i, (without, folder_without)) in gone.iter().zip(gone_from_folder).enumerate() {
+            let mut copied = Copied::default();
+            let switches = copied.switches();
+            let name = switches[i].0;
+            *switches.into_iter().nth(i).unwrap().1 = false;
+
+            let copy = ws.load_request(&ws.duplicate(&path, &copied).unwrap());
+            let mut wanted = full.clone();
+            without(&mut wanted);
+            wanted.name = "get copy".into();
+            assert!(copy.unwrap().same_as(&wanted), "{name}, a request");
+
+            let copy = ws.duplicate(&api, &copied).unwrap();
+            let mut wanted = folder.clone();
+            folder_without(&mut wanted);
+            assert_eq!(ws.load_folder(&copy).unwrap(), wanted, "{name}, a folder");
+            let inside = ws.load_requests_in(&copy, None).unwrap();
+            let mut wanted = full.clone();
+            without(&mut wanted);
+            let first = inside.iter().find(|(n, _)| n.ends_with("/get")).unwrap();
+            assert!(first.1.same_as(&wanted), "{name}, a request in a folder");
+            ws.delete(&copy).unwrap();
+        }
+
+        // What a kind connects to stays.
+        let mut none = Copied::default();
+        for (_, on) in none.switches() {
+            *on = false;
+        }
+        let topics = vec![Topic {
+            filter: "a/#".into(),
+            ..Default::default()
+        }];
+        let mqtt = Request {
+            method: "MQTT".into(),
+            mqtt: Mqtt {
+                client_id: "me".into(),
+                topics: topics.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let at = ws.create_request(&api, "mqtt").unwrap();
+        ws.save_request(&at, &mqtt).unwrap();
+        let copy = ws.load_request(&ws.duplicate(&at, &none).unwrap()).unwrap();
+        assert_eq!(
+            (copy.mqtt.topics, copy.mqtt.client_id),
+            (topics, String::new())
+        );
+        // The editor gives a GraphQL copy without its query an empty one: not an edit.
+        let graphql = Request {
+            method: "GRAPHQL".into(),
+            operation: "Me".into(),
+            body: Body::GraphQL {
+                query: "query Me { me }".into(),
+                variables: "{}".into(),
+            },
+            ..Default::default()
+        };
+        let at = ws.create_request(&api, "graphql").unwrap();
+        ws.save_request(&at, &graphql).unwrap();
+        let copy = ws.load_request(&ws.duplicate(&at, &none).unwrap()).unwrap();
+        let mut draft = copy.clone();
+        crate::workbench::editor::fit_body(&mut draft);
+        assert!(draft.body.is_empty() && draft.operation.is_empty() && draft.same_as(&copy));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Settings saved before there was a choice copy everything, as they did.
+    #[test]
+    fn an_older_state_duplicates_everything() {
+        let state: State = serde_json::from_str("{}").unwrap();
+        assert_eq!(state.copied, Copied::default());
+        assert!(state.copied.clone().switches().iter().all(|(_, on)| **on));
+        assert!(!state.appearance.system_title_bar);
+    }
+
     #[test]
     fn a_request_and_a_folder_may_share_a_name() {
         let root = fresh("same-name");
@@ -2983,7 +3257,7 @@ mod tests {
         let folder = ws.create_folder(&ws.collections(), "users").unwrap();
         ws.create_request(&folder, "inside").unwrap();
         let request = ws.create_request(&ws.collections(), "users").unwrap();
-        let copy = ws.duplicate(&request).unwrap();
+        let copy = ws.duplicate(&request, &Copied::default()).unwrap();
         let renamed = ws.rename(&request, "people").unwrap();
         ws.delete(&renamed).unwrap();
         ws.delete(&copy).unwrap();

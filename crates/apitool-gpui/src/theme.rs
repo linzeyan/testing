@@ -88,6 +88,7 @@ fn palette(cx: &mut App) {
         t.secondary = gray(dark, 72, 255);
         t.secondary_hover = gray(dark, 84, 252);
         t.secondary_active = gray(dark, 100, 228);
+        t.button_active = t.secondary_active;
         t.secondary_foreground = label;
         t.selection = blend(content, accent, if dark { 0.30 } else { 0.15 });
         t.list_active = blend(gray(dark, 42, 234), accent, if dark { 0.30 } else { 0.15 });

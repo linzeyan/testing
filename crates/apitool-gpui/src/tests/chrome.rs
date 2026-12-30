@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use apitool_core::appearance::{TITLE_BAR, TRAFFIC_LIGHTS, WINDOW_SIZE};
+use apitool_core::appearance::{TITLE_BAR, TRAFFIC_LIGHTS, WINDOW_HANDLE, WINDOW_SIZE};
 use apitool_core::i18n::Lang;
 use apitool_core::model::{KeyValue, Request};
 use apitool_core::store::{HistoryEntry, State, WindowPlace, Workspace};
@@ -1228,6 +1228,109 @@ fn the_merged_title_bar_keeps_clear_of_the_traffic_lights(cx: &mut TestAppContex
         })
         .unwrap();
     assert!(f32::from(left) >= TRAFFIC_LIGHTS, "{left:?}");
+}
+
+/// Without the system's title bar the top row is one: the window's buttons at its end, a
+/// stretch to move it by beside them, and nothing else under them, whatever is up there.
+#[gpui_kit::test]
+fn a_window_without_a_title_bar_has_its_own_buttons(cx: &mut TestAppContext) {
+    let (handle, view, r) = with_request("frameless", cx);
+    let shown = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    };
+    assert!(!shown("window-close", cx), "the system's has them");
+    hide_title_bar(&view, handle, cx);
+    let top = |row: &str, cx: &mut TestAppContext| {
+        let [min, max, close, end] = [
+            "window-minimize",
+            "window-maximize",
+            "window-close",
+            "window-handle",
+        ]
+        .map(|id| bounds(id, handle, cx));
+        assert_eq!((close.right(), close.top()), (px(1200.), px(0.)), "{row}");
+        assert_eq!((min.right(), max.right()), (max.left(), close.left()));
+        assert_eq!(close.bottom(), end.bottom(), "{row}: the row's height");
+        (min, end)
+    };
+    let (min, end) = top("tabs", cx);
+    assert_eq!(end.left(), min.left() - px(WINDOW_HANDLE));
+
+    edit(&view, handle, cx, |v| v.wb.hide_sidebar = true);
+    top("tabs beside the environment", cx);
+    let env = bounds("env-picker", handle, cx);
+    let end = bounds("window-handle", handle, cx);
+    assert!(env.right() <= end.left(), "{env:?} {end:?}");
+
+    let dir = r.parent().unwrap().to_owned();
+    edit(&view, handle, cx, |v| v.wb.open_folder_editor(dir));
+    let (_, end) = top("chips", cx);
+    let tabs = bounds("sidebar-toggle", handle, cx);
+    assert!(tabs.top() >= end.bottom() - px(1.), "{tabs:?} {end:?}");
+
+    edit(&view, handle, cx, |v| v.wb.quick_look = true);
+    let (panel, close) = (
+        bounds("ql-close", handle, cx),
+        bounds("window-close", handle, cx),
+    );
+    assert!(panel.top() >= close.bottom(), "{panel:?} {close:?}");
+}
+
+/// The system's buttons work while a dialog is open, and so do the window's own. A folder
+/// page's unsaved edits are still asked about first.
+#[cfg(not(windows))]
+#[gpui_kit::test]
+fn the_windows_own_close_button_works_over_a_dialog_and_asks_as_ever(cx: &mut TestAppContext) {
+    let (handle, view, r) = with_request("frameless-close", cx);
+    hide_title_bar(&view, handle, cx);
+    let dir = r.parent().unwrap().to_owned();
+    edit(&view, handle, cx, |v| {
+        v.wb.open_folder_editor(dir);
+        v.wb.folders[0].folder.description = "unsaved".into();
+    });
+    click("window-close", handle, cx);
+    assert!(
+        view.read_with(cx, |v, _| v.wb.folders[0].confirm_discard),
+        "asked"
+    );
+    edit(&view, handle, cx, |v| {
+        v.wb.folders.clear();
+        v.wb.settings = true;
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("window-close", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+/// Seen in the other edition on Windows: a request's name drawn over the folders before
+/// it. Short of room the folders give way, the outermost first.
+#[gpui_kit::test]
+fn a_requests_name_and_its_folders_fit_side_by_side(cx: &mut TestAppContext) {
+    let ws = fresh("title-row");
+    let mut dir = ws.collections();
+    for name in ["forecastmarket", "wallet", "transactions by account"] {
+        dir = ws.create_folder(&dir, name).unwrap();
+    }
+    let r = ws.create_request(&dir, "engine").unwrap();
+    for (w, h) in [(1200., 800.), (720., 480.)] {
+        let (handle, view) = open_sized(ws.clone(), size(px(w), px(h)), cx);
+        show(&view, r.clone(), handle, cx);
+        let (folders, name) = (
+            bounds("request-folders", handle, cx),
+            bounds("request-name", handle, cx),
+        );
+        assert!(folders.right() <= name.left(), "{w}: {folders:?} {name:?}");
+        assert!(folders.size.width > px(40.), "{w}: {folders:?}");
+        assert!(folders.size.height < px(24.), "{w}: one line, {folders:?}");
+        let code = bounds("code", handle, cx);
+        assert!(name.right() <= code.left(), "{w}: {name:?} {code:?}");
+        let last = bounds(("crumb", 2usize), handle, cx);
+        assert!(last.right() <= name.left(), "{w}: {last:?} {name:?}");
+    }
 }
 
 /// Import is where a first-time user looks: on the sidebar's toolbar and in the empty

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use apitool_core::appearance::{
-    Appearance, DEFAULT_SIZE, SIZES, TITLE_BAR, TRAFFIC_LIGHTS, Theme, window_fits,
+    Appearance, DEFAULT_SIZE, SIZES, TITLE_BAR, TRAFFIC_LIGHTS, Theme, WINDOW_BUTTON,
+    WINDOW_HANDLE, window_fits,
 };
 use eframe::egui::{self, FontFamily};
 use resvg::usvg::fontdb;
@@ -213,11 +214,18 @@ fn platform_font(family: &FontFamily) -> Option<(String, egui::FontData)> {
 /// that shows only once the frame is repainted: white at start, black after a move (its
 /// buttons gone meanwhile), a theme switch only after a focus change. The documented
 /// attribute plus a caption repaint switches it at once.
+///
+/// `frameless`: the window has none, and asked to draw one Windows would, over the tabs.
+/// It gets the theme for its border, and Windows 11's round corners, which come by
+/// themselves only with a title bar.
 #[cfg(windows)]
-pub fn title_bar(frame: &eframe::Frame, dark: bool) {
+pub fn title_bar(frame: &eframe::Frame, dark: bool, frameless: bool) {
     use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetForegroundWindow, WM_NCACTIVATE,
     };
@@ -234,6 +242,15 @@ pub fn title_bar(frame: &eframe::Frame, dark: bool) {
         let size = size_of::<i32>() as u32;
         let attr = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
         DwmSetWindowAttribute(hwnd, attr, (&raw const on).cast(), size);
+        let corners = match frameless {
+            true => DWMWCP_ROUND,
+            false => DWMWCP_DEFAULT,
+        };
+        let attr = DWMWA_WINDOW_CORNER_PREFERENCE as u32;
+        DwmSetWindowAttribute(hwnd, attr, (&raw const corners).cast(), size);
+        if frameless {
+            return;
+        }
         // Flipping the caption's active state redraws it; it ends as it was.
         let active = GetForegroundWindow() == hwnd;
         DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(!active), 0);
@@ -242,7 +259,8 @@ pub fn title_bar(frame: &eframe::Frame, dark: bool) {
 }
 
 /// Where the window goes when un-maximized: `outer_pos` (physical pixels, else where the
-/// system put it) and `inner` points of client area at `scale`. Only on a visible window,
+/// system put it) and `inner` points of client area at `scale`, which is all of a
+/// `frameless` one. Only on a visible window,
 /// as `SetWindowPlacement` shows a hidden one; false while it isn't yet, to try again.
 #[cfg(windows)]
 pub fn set_restored_rect(
@@ -250,6 +268,7 @@ pub fn set_restored_rect(
     outer_pos: Option<egui::Pos2>,
     inner: egui::Vec2,
     scale: f32,
+    frameless: bool,
 ) -> bool {
     use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -287,7 +306,9 @@ pub fn set_restored_rect(
         };
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32 & !WS_MAXIMIZE;
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        AdjustWindowRectExForDpi(&mut r, style, 0, ex, GetDpiForWindow(hwnd));
+        if !frameless {
+            AdjustWindowRectExForDpi(&mut r, style, 0, ex, GetDpiForWindow(hwnd));
+        }
         let normal = place.rcNormalPosition;
         let (x, y) = outer_pos.map_or((normal.left, normal.top), |p| (p.x as i32, p.y as i32));
         place.rcNormalPosition = RECT {
@@ -304,13 +325,19 @@ pub fn set_restored_rect(
 }
 
 #[cfg(not(windows))]
-pub fn set_restored_rect(_: &eframe::Frame, _: Option<egui::Pos2>, _: egui::Vec2, _: f32) -> bool {
+pub fn set_restored_rect(
+    _: &eframe::Frame,
+    _: Option<egui::Pos2>,
+    _: egui::Vec2,
+    _: f32,
+    _: bool,
+) -> bool {
     true
 }
 
 /// Elsewhere egui's `sync_window_theme` keeps the title bar in step.
 #[cfg(not(windows))]
-pub fn title_bar(_: &eframe::Frame, _: bool) {}
+pub fn title_bar(_: &eframe::Frame, _: bool, _: bool) {}
 
 /// The OS font that gives CJK text its glyphs, and where it is.
 pub fn cjk() -> Option<(&'static str, &'static [u8])> {

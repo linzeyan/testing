@@ -9,7 +9,8 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -209,7 +210,7 @@ impl ApiWindow {
 
     /// The chips of the pages that stand in front of the request tabs: each folder page,
     /// then the runner.
-    pub(crate) fn page_chips(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(crate) fn page_chips(&self, cx: &mut Context<Self>) -> Option<Div> {
         let capture = self.capture_chip(cx);
         if self.wb.folders.is_empty() && self.wb.runner.is_none() && capture.is_none() {
             return None;
@@ -359,6 +360,7 @@ impl ApiWindow {
                         true => format!("{label} •"),
                         false => label,
                     })
+                    .selected(tab == ed.tab)
                     .toggled(tab == ed.tab)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let at = this.wb.folder_at;

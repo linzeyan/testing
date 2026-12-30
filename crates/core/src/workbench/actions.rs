@@ -127,6 +127,7 @@ impl<I, U> Workbench<I, U> {
             appearance: self.appearance.clone(),
             log_level: self.log_level,
             forget_responses: self.forget_responses,
+            copied: self.copied.clone(),
             updates: self.updates.clone(),
             mcp_window: self.mcp_window,
             mcp_bind_host: self.mcp_bind_host.clone(),
@@ -1177,7 +1178,7 @@ impl<I, U> Workbench<I, U> {
     /// Copies what's saved, like Postman: unsaved edits stay in the original's tab. A
     /// duplicated request opens, ready to change.
     pub fn duplicate(&mut self, path: &Path) {
-        match self.ws.duplicate(path) {
+        match self.ws.duplicate(path, &self.copied) {
             Ok(new) => {
                 self.reload();
                 self.status = tf("Duplicated as \"{}\"", &[&self.ws.display_name(&new)]);

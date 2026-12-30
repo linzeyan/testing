@@ -22,7 +22,8 @@ use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, IconName, IndexPath, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -514,7 +515,11 @@ impl ApiWindow {
     fn general_tab(&self, cx: &mut Context<Self>) -> Div {
         let a = &self.wb.appearance;
         let toggle = |id: (&'static str, usize), label: &str, on: bool| {
-            Button::new(id).small().label(label.to_owned()).toggled(on)
+            Button::new(id)
+                .small()
+                .label(label.to_owned())
+                .selected(on)
+                .toggled(on)
         };
         let language = div().flex().gap_1().children(
             [(Lang::English, "English"), (Lang::ZhTw, "繁體中文")]
@@ -618,6 +623,65 @@ impl ApiWindow {
         .tooltip(t(
             "Each Send keeps its response for the response's History menu (the clock icon). Examples are separate: only Save as example adds one.",
         ));
+        // Windows: a window keeps the title bar it was made with.
+        let later = cfg!(windows) && self.chrome.frameless == Some(a.system_title_bar);
+        let title_bar = self.chrome.frameless.is_some().then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Checkbox::new("system-title-bar")
+                        .label(t("Show the system's title bar"))
+                        .checked(a.system_title_bar)
+                        .on_click(cx.listener(|this, on: &bool, window, cx| {
+                            this.set_system_title_bar(*on, window);
+                            this.sync(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .when(later, |row| {
+                    row.child(
+                        Button::new("title-bar-restart")
+                            .small()
+                            .label(t("Restart now"))
+                            .tooltip(t("The title bar changes when apitool starts again"))
+                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                    )
+                })
+        });
+        let mut now = self.wb.copied.clone();
+        let copied = (now.switches().into_iter().enumerate()).map(|(i, (name, on))| {
+            Self::check(
+                ("copied", i),
+                name,
+                *on,
+                move |this, on| *this.wb.copied.switches()[i].1 = on,
+                cx,
+            )
+            .min_w(px(104.))
+        });
+        let copied = div()
+            .flex_1()
+            .flex()
+            .flex_wrap()
+            .gap_x_1()
+            .gap_y_2()
+            .children(copied);
+        let copied_label = div()
+            .id("copied-label")
+            .w(px(130.))
+            .flex_none()
+            .text_sm()
+            // As the checkboxes beside it.
+            .line_height(relative(1.))
+            .child(t("Duplicate copies"))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(t(
+                    "For requests, and for folders with the requests in them. The name, method, URL and params always go along, as do a gRPC method and MQTT and NATS topics.",
+                ))
+                .build(window, cx)
+            });
         div()
             .flex()
             .flex_col()
@@ -637,8 +701,10 @@ impl ApiWindow {
                     .child(Select::new(&self.settings_ui.code_font).small()),
             ))
             .child(row(t("Text size"), size))
+            .children(title_bar.map(|choice| row(t("Title bar"), choice)))
             .child(row(t("Log"), log))
             .child(row(t("Response history"), history))
+            .child(div().flex().gap_3().child(copied_label).child(copied))
     }
 
     fn network_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -992,15 +1058,6 @@ impl ApiWindow {
                     )
                     .child(news),
             )
-            .child(
-                div().flex().child(
-                    Button::new("sponsor")
-                        .link()
-                        .label(t("Sponsor apitool"))
-                        .tooltip(t("Voluntary; it doesn't unlock anything"))
-                        .on_click(|_, _, cx| cx.open_url(t("https://linzeyan.github.io/support/"))),
-                ),
-            )
     }
 
     fn mcp_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1294,7 +1351,7 @@ impl ApiWindow {
     }
 
     /// Settings, over the window while `wb.settings`.
-    pub(crate) fn settings_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(crate) fn settings_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if !self.wb.settings {
             return None;
         }
@@ -1311,6 +1368,7 @@ impl ApiWindow {
                 Button::new(("settings-tab", i))
                     .small()
                     .label(label)
+                    .selected(kind == tab)
                     .toggled(kind == tab)
                     .when(kind == SettingsTab::Mcp, |b| {
                         b.tooltip(t(
@@ -1346,6 +1404,14 @@ impl ApiWindow {
                 Button::new("settings-close")
                     .label(t("Close"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("sponsor")
+                    .link()
+                    .label(t("Sponsor"))
+                    .tooltip(t("Voluntary; it doesn't unlock anything"))
+                    .on_click(|_, _, cx| cx.open_url(t("https://linzeyan.github.io/support/"))),
             );
         let card = Self::card(cx)
             .w(px(620.))
