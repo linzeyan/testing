@@ -927,7 +927,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("id_canary"), "CANARY").unwrap();
-        let file = dir.join("id_canary").display().to_string();
+        let file = crate::uploads::shown(&dir.join("id_canary").canonicalize().unwrap());
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (seen, answer) = (got.clone(), json!({ "token": format!("@{file}") }));
         let addr = crate::http::tests::serve(move |raw| {
