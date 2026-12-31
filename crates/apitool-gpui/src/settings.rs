@@ -737,6 +737,24 @@ impl ApiWindow {
                 cx.notify();
             }));
         let skipped = (self.wb.client.get()).and_then(|c| c.as_ref().ok()?.note.clone());
+        let browse = |id: (&'static str, usize), field: Field, cx: &mut Context<Self>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(IconName::FolderOpen)
+                .tooltip(t("Choose a file"))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.browse_into(field, window, cx)),
+                )
+        };
+        let file_row = |field: Field, id: (&'static str, usize), cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().child(self.field(field)))
+                .child(browse(id, field, cx))
+        };
         let proxy_more = match net.proxy {
             ProxyMode::System => {
                 let (text, warn) = system_proxy_note(skipped.as_deref());
@@ -757,29 +775,11 @@ impl ApiWindow {
                 .gap_1()
                 .child(self.field(Field::ProxyUrl))
                 .child(self.field(Field::NoProxy)),
-            ProxyMode::Pac => div().child(self.field(Field::PacUrl)),
+            ProxyMode::Pac => file_row(Field::PacUrl, ("pac-browse", 0), cx),
         };
         let pfx = |path: &str| {
             let path = path.to_lowercase();
             path.ends_with(".pfx") || path.ends_with(".p12")
-        };
-        let browse = |id: (&'static str, usize), field: Field, cx: &mut Context<Self>| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(IconName::FolderOpen)
-                .tooltip(t("Choose a file"))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.browse_into(field, window, cx)),
-                )
-        };
-        let file_row = |field: Field, id: (&'static str, usize), cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().flex_1().child(self.field(field)))
-                .child(browse(id, field, cx))
         };
         let hosts = (0..net.host_certs.len()).map(|i| {
             let cert = &net.host_certs[i];
@@ -862,7 +862,7 @@ impl ApiWindow {
             ))
             .when(net.insecure, |col| {
                 col.child(div().text_xs().text_color(cx.theme().danger).child(t(
-                    "Any server certificate is accepted. Use only to diagnose CA problems.",
+                    "Requests accept any server certificate; updates and sync still check it. Use only to diagnose CA problems.",
                 )))
             })
             .child(heading(t("Timeout")))
@@ -941,6 +941,7 @@ impl ApiWindow {
             {
                 let path = path.display().to_string();
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.wb.picked_setting(&path);
                     field.set(&mut this.wb, &path);
                     this.sync(window, cx);
                     cx.notify();
@@ -991,7 +992,11 @@ impl ApiWindow {
                         Button::new("release-notes")
                             .link()
                             .label(t("Release notes"))
-                            .on_click(move |_, _, cx| cx.open_url(&page)),
+                            .on_click(move |_, _, cx| {
+                                if apitool_core::auth::link_opens(&page) {
+                                    cx.open_url(&page);
+                                }
+                            }),
                     )
             }
             Update::Installing(v) => div().child(tf("Installing {}…", &[v])),

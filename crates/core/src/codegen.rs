@@ -140,8 +140,8 @@ impl Wire {
             Body::Multipart { parts } => parts
                 .into_iter()
                 .filter(|p| p.enabled && !p.key.is_empty())
-                .map(|p| match p.value.strip_prefix('@') {
-                    Some(path) => (p.key, Part::File(path.to_owned())),
+                .map(|p| match p.upload().map(str::to_owned) {
+                    Some(path) => (p.key, Part::File(path)),
                     None => (p.key, Part::Text(p.value)),
                 })
                 .collect(),
@@ -250,6 +250,56 @@ fn sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// A method in a shell command: a server may name its own, and `|`, `&`, `$` and `'` are
+/// allowed in one.
+fn sh_method(m: &str) -> String {
+    match m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        true => m.to_owned(),
+        false => sh(m),
+    }
+}
+
+/// An HTTPie item. `=@` and `:@` read a file, `==` and `:=` mean something else again: a
+/// backslash keeps the key's and the value's own characters what they are.
+fn http_item(key: &str, separator: char, value: &str) -> String {
+    let special = [':', '=', '@', ';'];
+    let mut item = String::new();
+    for c in key.chars() {
+        if special.contains(&c) {
+            item.push('\\');
+        }
+        item.push(c);
+    }
+    item.push(separator);
+    if value.starts_with(special) {
+        item.push('\\');
+    }
+    item + value
+}
+
+/// Text for a comment: what follows a line break would be code.
+fn one_line(s: &str) -> String {
+    s.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
+/// A gRPC name where code spells it out, without what no such name has.
+fn grpc_ident(s: &str) -> String {
+    let mut s = s.to_owned();
+    s.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    s
+}
+
+/// JSON is a JavaScript literal as it is; text that isn't JSON becomes a string.
+fn js_json(text: &str) -> String {
+    match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+        Ok(_) => text.to_owned(),
+        Err(_) => dq(text),
+    }
+}
+
 /// A double-quoted literal with JSON escapes, which Python, JavaScript, Go, Java and C#
 /// all read the same way.
 fn dq(s: &str) -> String {
@@ -337,7 +387,7 @@ fn curl(w: &Wire) -> String {
         // `-X HEAD` makes curl wait for a body that never comes.
         "HEAD" => out.push_str(" --head"),
         m => {
-            let _ = write!(out, " -X {m}");
+            let _ = write!(out, " -X {}", sh_method(m));
         }
     }
     if w.insecure() {
@@ -422,7 +472,7 @@ fn wget(w: &Wire) -> String {
     }
     out.push_str("wget --no-verbose --output-document -");
     if w.method != "GET" {
-        let _ = write!(out, " --method {}", w.method);
+        let _ = write!(out, " --method {}", sh_method(&w.method));
     }
     // wget follows up to 20 redirects on its own.
     match (w.follows(), w.settings.max_redirects) {
@@ -485,14 +535,14 @@ fn httpie(w: &Wire) -> String {
     if !w.parts.is_empty() {
         out.push_str(" --multipart");
     }
-    let _ = write!(out, " {} {}", w.method, sh(w.url.as_str()));
+    let _ = write!(out, " {} {}", sh_method(&w.method), sh(w.url.as_str()));
     for (k, v) in &w.headers {
-        let _ = write!(out, " \\\n  {}", sh(&format!("{k}:{v}")));
+        let _ = write!(out, " \\\n  {}", sh(&http_item(k, ':', v)));
     }
     for (key, part) in &w.parts {
         let item = match part {
-            Part::File(path) => format!("{key}@{path}"),
-            Part::Text(text) => format!("{key}={text}"),
+            Part::File(path) => http_item(key, '@', path),
+            Part::Text(text) => http_item(key, '=', text),
         };
         let _ = write!(out, " \\\n  {}", sh(&item));
     }
@@ -1919,7 +1969,7 @@ fn ws_browser(s: &Stream) -> String {
     if !s.headers.is_empty() {
         out.push_str("// A browser can't set headers on a WebSocket; these aren't sent:\n");
         for (k, v) in &s.headers {
-            let _ = writeln!(out, "//   {k}: {v}");
+            let _ = writeln!(out, "//   {k}: {}", one_line(v));
         }
     }
     let _ = write!(
@@ -2033,7 +2083,7 @@ fn sio_node(s: &Stream) -> String {
     }
     // The JSON body is the CONNECT payload, as in the app; JSON is a JavaScript literal.
     if !sio.sio_v2 && !s.body_text().is_empty() {
-        let _ = writeln!(out, "  auth: {},", s.body_text());
+        let _ = writeln!(out, "  auth: {},", js_json(s.body_text()));
     }
     let _ = write!(
         out,
@@ -2630,12 +2680,15 @@ fn mqtt_go(s: &Stream) -> String {
             "// paho.mqtt.golang speaks MQTT 3.1.1; for MQTT 5 there is github.com/eclipse/paho.golang.\n",
         );
         for (k, v) in mqtt_properties(s) {
-            let _ = writeln!(out, "// Left out, as MQTT 5 user property: {k}: {v}");
+            let property = one_line(&format!("{k}: {v}"));
+            let _ = writeln!(out, "// Left out, as MQTT 5 user property: {property}");
         }
         for (k, v) in mqtt_publish_extras(s) {
+            let v = one_line(&v);
             let _ = writeln!(out, "// Left out, as MQTT 5 publish property: {k}: {v}");
         }
         for (k, v) in mqtt_will_extras(s) {
+            let v = one_line(&v);
             let _ = writeln!(out, "// Left out, as MQTT 5 will property: {k}: {v}");
         }
     }
@@ -2774,6 +2827,7 @@ fn grpc_grpcurl(s: &Stream) -> String {
 fn grpc_node(s: &Stream) -> String {
     let (address, tls) = grpc_address(s);
     let (service, method) = grpc_names(s);
+    let (service, method) = (grpc_ident(service), grpc_ident(method));
     let proto = s.req.proto.trim();
     let mut out = String::from(
         "import grpc from \"@grpc/grpc-js\";\nimport protoLoader from \"@grpc/proto-loader\";\n\n",
@@ -2800,7 +2854,7 @@ fn grpc_node(s: &Stream) -> String {
     for (k, v) in &s.headers {
         let _ = writeln!(out, "metadata.add({}, {});", dq(k), dq(v));
     }
-    let messages = grpc_messages(s);
+    let messages: Vec<String> = grpc_messages(s).iter().map(|m| js_json(m)).collect();
     let (client, server) = s
         .rpc
         .as_ref()
@@ -2838,7 +2892,8 @@ fn grpc_node(s: &Stream) -> String {
 fn grpc_python(s: &Stream) -> String {
     let (address, tls) = grpc_address(s);
     let (service, method) = grpc_names(s);
-    let short = service.rsplit('.').next().unwrap_or(service);
+    let short = grpc_ident(service.rsplit('.').next().unwrap_or(service));
+    let method = grpc_ident(method);
     let proto = s.req.proto.trim();
     // protos_and_services only looks the file up along sys.path.
     let (dir, file) = match proto.rsplit_once(['/', '\\']) {
@@ -2886,7 +2941,7 @@ fn grpc_python(s: &Stream) -> String {
         .map(|(k, v)| format!("({}, {})", dq(k), dq(v)))
         .collect();
     let _ = writeln!(out, "metadata = [{}]", list.join(", "));
-    let input = s.rpc.as_ref().map_or("Request", |r| r.input.as_str());
+    let input = grpc_ident(s.rpc.as_ref().map_or("Request", |r| r.input.as_str()));
     let parse = |m: &str| format!("json_format.Parse({}, protos.{input}())", dq(m));
     let messages = grpc_messages(s);
     let (client, server) = s
@@ -2976,8 +3031,8 @@ pub fn curl_script(
     let mut out = String::new();
     for Made { name, req, .. } in made {
         // One that can't be made says why where it would be, not failing the rest.
-        let command = Wire::new(req).map_or_else(|e| format!("# {e}"), |w| curl(&w));
-        let _ = write!(out, "# {name}\n{command}\n\n");
+        let command = Wire::new(req).map_or_else(|e| format!("# {}", one_line(&e)), |w| curl(&w));
+        let _ = write!(out, "# {}\n{command}\n\n", one_line(&name));
     }
     Ok((out, left))
 }
@@ -3293,7 +3348,10 @@ mod tests {
                     body: Body::Multipart {
                         parts: vec![
                             KeyValue::new("note", tricky),
-                            KeyValue::new("doc", "@upload.txt"),
+                            KeyValue {
+                                file: true,
+                                ..KeyValue::new("doc", "@upload.txt")
+                            },
                         ],
                     },
                     ..Default::default()
@@ -3452,6 +3510,224 @@ mod tests {
                  hello file\n\r\n--{boundary}--\r\n"
             );
             assert_eq!(body, expected);
+        }
+    }
+
+    /// What `code` holds outside its strings and comments: none of a request's text may
+    /// be there, whoever wrote the request.
+    fn outside_strings(target: &str, code: &str) -> String {
+        let quote = match target.split(' ').next().unwrap() {
+            "PHP" | "PowerShell" => '\'',
+            _ => '"',
+        };
+        let hash = ["Python", "Ruby", "PowerShell"]
+            .iter()
+            .any(|l| target.starts_with(l));
+        let comment = if hash { "#" } else { "//" };
+        let breaks = ['\n', '\r', '\u{2028}', '\u{2029}'];
+        let (mut out, mut rest) = (String::new(), code);
+        while let Some(c) = rest.chars().next() {
+            rest = match c {
+                _ if rest.starts_with(comment) => &rest[rest.find(breaks).unwrap_or(rest.len())..],
+                c if c == quote => {
+                    let mut chars = rest.char_indices().skip(1);
+                    loop {
+                        match chars.next() {
+                            // PowerShell doubles its quotes, which reads as two strings.
+                            Some((_, '\\')) if target != "PowerShell" => drop(chars.next()),
+                            Some((i, c)) if c == quote => break &rest[i + 1..],
+                            Some((_, '\n' | '\r')) if quote == '"' => return out + rest,
+                            Some(_) => {}
+                            None => return out + rest,
+                        }
+                    }
+                }
+                c => {
+                    out.push(c);
+                    &rest[c.len_utf8()..]
+                }
+            };
+        }
+        out
+    }
+
+    /// A snippet is pasted into a shell or a program, and the request may be somebody
+    /// else's: whatever is in its fields stays text. Run with stand-ins for the tools, no
+    /// shell snippet does anything of its own.
+    #[test]
+    fn regression_fb20261231f_a_snippet_runs_only_its_own_command() {
+        let one = "a'b\"c$(touch PWN1)`touch PWN2`; touch PWN3; '; touch PWN4; '\\'; touch PWN5 #{x} ${y} */ //";
+        let many = format!("{one}\ntouch PWN6\n'; touch PWN7\r\u{2028}touch PWN8");
+        let p = many.as_str();
+        let pair = |v: &str| json!([{ "key": v, "value": v }]);
+        let settings = json!({
+            "ciphers": [one, p], "tls_server_name": p, "import_paths": [p], "verify_tls": false,
+            "mqtt_v5": true, "mqtt_clean_session": false, "timeout_ms": 1500,
+            "nats_creds": p, "nats_name": p, "sio_path": p,
+        });
+        let login = json!({ "type": "basic", "username": p, "password": p });
+        let mut cases = Vec::new();
+        let bodies = [
+            json!({ "type": "text", "text": p }),
+            json!({ "type": "json", "text": p }),
+            json!({ "type": "form", "fields": pair(p) }),
+            json!({ "type": "multipart", "parts": [
+                { "key": p, "value": p }, { "key": p, "value": format!("@{p}") },
+            ] }),
+            json!({ "type": "file", "path": p }),
+            json!({ "type": "graphql", "query": p, "variables": "{}" }),
+        ];
+        let url = format!("http://u'$(touch PWN9):p@h.test/a'$(touch PWN9)?q={one}#{one}");
+        for (i, body) in bodies.into_iter().enumerate() {
+            let auth = match i % 3 {
+                0 => login.clone(),
+                1 => json!({ "type": "digest", "username": p, "password": p }),
+                _ => json!({ "type": "ntlm", "username": p, "password": p, "domain": p }),
+            };
+            cases.push(json!({
+                // Each of these characters may be in a method.
+                "method": "A|touch$IFS'PWN'&touch$IFS`echo$IFS'PWN'`#", "url": url, "body": body,
+                "headers": [{ "key": "X-A", "value": one }], "auth": auth, "settings": settings,
+            }));
+        }
+        for method in ["SSE", "WS", "SOCKETIO", "MQTT", "NATS", "GRPC"] {
+            for url in [url.as_str(), "h'$(touch PWN9)`touch PWN9`;x:1883"] {
+                cases.push(json!({
+                    "method": method, "url": url.replace("http://", if method == "MQTT" { "mqtt://" } else { "http://" }),
+                    "proto": p, "rpc": format!("{one}.{p}/{p}"), "auth": login, "settings": settings,
+                    "headers": [{ "key": "X-A", "value": one }], "body": { "type": "json", "text": p },
+                    "mqtt": {
+                        "client_id": p, "topics": [{ "filter": p, "qos": 1 }], "topic": p,
+                        "user_properties": pair(p), "content_type": p, "response_topic": p,
+                        "will_topic": p, "will_payload": p, "will_content_type": p,
+                    },
+                    "nats": {
+                        "subjects": [{ "subject": p, "queue": p }, { "subject": p, "stream": p }],
+                        "subject": p, "reply": p, "nkey": p, "bucket": p, "key": p, "value": p,
+                    },
+                }));
+            }
+        }
+        let shells = [
+            "cURL",
+            "wget",
+            "HTTPie",
+            "websocat",
+            "mosquitto",
+            "nats CLI",
+            "grpcurl",
+        ];
+        let (mut scripts, mut leaks) = (Vec::new(), Vec::new());
+        for case in cases {
+            let mut req: Request = serde_json::from_value(case).unwrap();
+            if let Body::Multipart { parts } = &mut req.body {
+                parts[1].file = true;
+            }
+            for target in targets(&req.method) {
+                let code = match generate(target, req.clone()) {
+                    Ok(code) => code,
+                    Err(_) if req.url.starts_with("h'") => continue, // no such host over HTTP
+                    Err(e) => panic!("{target} for {}: {e}", req.method),
+                };
+                let name = format!("{target} for {}", req.method);
+                if shells.contains(&target) {
+                    scripts.push((name, code));
+                } else if target != "HTTP" && outside_strings(target, &code).contains("touch PWN") {
+                    leaks.push(name);
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("apitool-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::open(dir.join("ws")).unwrap();
+        let api = ws.create_folder(&ws.collections(), "api").unwrap();
+        for url in ["http://h.test/", "not a host/"] {
+            let path = ws.create_request(&api, "r").unwrap();
+            let req = Request {
+                name: p.into(),
+                url: format!("{url}{p}"),
+                ..Default::default()
+            };
+            ws.save_request(&path, &req).unwrap();
+        }
+        let none = Vars::new();
+        let (script, _) = curl_script(&ws, &api, &none, (&none, None)).unwrap();
+        scripts.push(("a folder's cURL script".into(), script));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (bin, cwd) = (dir.join("bin"), dir.join("cwd"));
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&cwd).unwrap();
+            let tools = [
+                "curl",
+                "wget",
+                "http",
+                "websocat",
+                "mosquitto_sub",
+                "mosquitto_pub",
+                "nats",
+                "grpcurl",
+            ];
+            for tool in tools {
+                let tool = bin.join(tool);
+                std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for (name, script) in &scripts {
+                let ran = std::process::Command::new("bash")
+                    .args(["-c", script])
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .current_dir(&cwd)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                let made: Vec<_> = (std::fs::read_dir(&cwd).unwrap().flatten())
+                    .map(|f| f.file_name())
+                    .collect();
+                for file in &made {
+                    std::fs::remove_file(cwd.join(file)).unwrap();
+                }
+                if !made.is_empty() || !ran.status.success() {
+                    let said = String::from_utf8_lossy(&ran.stderr);
+                    leaks.push(format!("{name}: made {made:?} {said}"));
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HTTPie reads a file for `name=@path` and `name:@path`: text stays text, as sent.
+    #[test]
+    fn regression_fb20261231f_httpie_reads_no_file_for_a_text() {
+        let part = |key: &str, value: &str, file: bool| KeyValue {
+            file,
+            ..KeyValue::new(key, value)
+        };
+        let req = Request {
+            method: "POST".into(),
+            url: "http://h.test/".into(),
+            headers: vec![KeyValue::new("X-A", "@/etc/hosts")],
+            body: Body::Multipart {
+                parts: vec![
+                    part("a", "@/etc/hosts", false),
+                    part("b@c", "1=2", false),
+                    part("doc", "@up.txt", true),
+                ],
+            },
+            ..Default::default()
+        };
+        let code = generate("HTTPie", req).unwrap();
+        for item in [
+            r"'x-a:\@/etc/hosts'",
+            r"'a=\@/etc/hosts'",
+            r"'b\@c=1=2'",
+            "'doc@up.txt'",
+        ] {
+            assert!(code.contains(item), "{item}:\n{code}");
         }
     }
 

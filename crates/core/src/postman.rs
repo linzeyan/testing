@@ -286,6 +286,7 @@ fn rows(v: &Value) -> Vec<KeyValue> {
             value: value_of(&r["value"]),
             enabled: r["disabled"] != true,
             description: description_of(&r["description"]),
+            file: false,
         })
         .collect()
 }
@@ -518,6 +519,7 @@ fn variables(values: &[Value]) -> (Vec<KeyValue>, Vec<KeyValue>) {
             value: value_of(&row["value"]),
             enabled: row["enabled"] != false,
             description: String::new(),
+            file: false,
         };
         match row["type"] == "secret" {
             true => secret.push(kv),

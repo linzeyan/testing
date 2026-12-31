@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::i18n::{n_, tf};
+use crate::i18n::n_;
 use crate::model::{self, Body, KeyValue};
 use crate::workbench::text::human_size;
 
@@ -159,11 +159,8 @@ pub fn file_summary(path: &str) -> Option<Result<String, String>> {
     if path.trim().is_empty() || path.contains("{{") {
         return None;
     }
-    Some(match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            Ok(format!("{} · {mime}", human_size(m.len() as usize)))
-        }
-        _ => Err(tf("File not found: {}", &[&path])),
-    })
+    Some(crate::uploads::look(path).map(|m| {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        format!("{} · {mime}", human_size(m.len() as usize))
+    }))
 }

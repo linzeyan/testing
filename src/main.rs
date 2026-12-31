@@ -65,6 +65,10 @@ fn main() -> eframe::Result {
             .with_title_shown(false);
     }
 
+    // Before the workspace opens, for what that warns about. On Windows the log is in it.
+    if let Some(dir) = store::state_dir() {
+        logfile::init(Some(dir.join("apitool.log")));
+    }
     let ws = match store::open_workspace(None) {
         Ok(ws) => ws,
         Err(e) => {

@@ -24,7 +24,7 @@ pub mod tasks;
 pub mod text;
 pub mod vars;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -155,6 +155,8 @@ pub struct Workbench<I, U> {
     /// often secrets). `answers` is what the next Send uses, taken by it.
     pub prompted: HashMap<String, String>,
     pub answers: Option<HashMap<String, String>>,
+    /// Sends waiting for their `Dialog::Upload`, which shows once no other dialog does.
+    pub asks: VecDeque<crate::uploads::Ask>,
     pub stream: Option<StreamSession>,
     pub compose: Compose,
     /// Methods of the last `.proto` the gRPC picker looked at; recompiled only on change.
@@ -226,6 +228,7 @@ impl<I, U> Workbench<I, U> {
         let state = ws.load_state();
         crate::logfile::set_level(state.log_level);
         crate::auth::import(&ws.load_tokens());
+        crate::uploads::import(&ws.load_uploads());
         let mut wb = Self {
             edition,
             tree: Vec::new(),
@@ -295,6 +298,7 @@ impl<I, U> Workbench<I, U> {
             pending: Vec::new(),
             prompted: HashMap::new(),
             answers: None,
+            asks: VecDeque::new(),
             stream: None,
             compose: Compose::default(),
             grpc_methods: None,

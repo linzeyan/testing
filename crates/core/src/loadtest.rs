@@ -84,6 +84,15 @@ pub async fn run(
     duration: Duration,
     stats: Arc<Mutex<Stats>>,
 ) {
+    // Once for all of them, and outside the time measured.
+    let allowed = crate::uploads::permit(&req).await;
+    stats.lock().unwrap().started = Instant::now();
+    if let Err(e) = allowed {
+        let mut s = stats.lock().unwrap();
+        s.record(0, Err(e));
+        s.finished = Some(Duration::ZERO);
+        return;
+    }
     let deadline = Instant::now() + duration;
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..vus.max(1) {

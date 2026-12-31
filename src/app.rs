@@ -20,6 +20,7 @@ use crate::net::{self, Network, ProxyMode};
 use crate::runner::RunItem;
 use crate::store::{self, Node, Workspace};
 use crate::stream;
+use crate::uploads;
 use crate::varedit::{self, Complete, Picked, var_edit};
 use crate::workbench::actions::follow;
 use crate::workbench::background::capture_view;
@@ -467,7 +468,10 @@ fn pick_file(current: &str, filters: &[(&str, &[&str])], save: bool) -> Option<S
     }
     let current = Path::new(current.trim());
     let cwd = std::env::current_dir().unwrap_or_default();
-    let dir = current.parent().map(|d| cwd.join(d)).filter(|d| d.is_dir());
+    let dir = (current.parent())
+        .filter(|_| !uploads::remote(&current.to_string_lossy()))
+        .map(|d| cwd.join(d))
+        .filter(|d| d.is_dir());
     dialog = dialog.set_directory(dir.unwrap_or_else(|| cwd.clone()));
     if let Some(name) = current.file_name() {
         dialog = dialog.set_file_name(name.to_string_lossy());
@@ -1602,6 +1606,9 @@ impl App {
                 .body_returned
                 .unwrap_or(false);
             drop(rules);
+            for file in picked_files(ui.ctx()) {
+                self.wb.ws.picked(&file);
+            }
             if edited {
                 self.wb.keep_capture_rules();
             }
@@ -2512,6 +2519,10 @@ impl App {
                     (self.wb.status, self.wb.failed) = (e.clone(), e);
                 }
                 reflect |= ask;
+                for file in picked_files(ui.ctx()) {
+                    self.wb.ws.picked(&file);
+                    self.wb.grpc_methods = None;
+                }
             }
             let missing = crate::workbench::envs::undefined(&open.draft, &all_vars);
             // Without an environment, Globals is where a value works right away.
@@ -2609,6 +2620,7 @@ impl App {
                             &all_vars,
                             &mut self.wb.explorer,
                         );
+                        take_picked_files(ui, &self.wb.ws, &open.path);
                     }
                     ReqTab::Auth => {
                         let d = &mut open.draft;
@@ -2654,6 +2666,7 @@ impl App {
                         if reset {
                             d.reset_settings();
                         }
+                        take_picked_files(ui, &self.wb.ws, &open.path);
                     }
                     ReqTab::Topics => {
                         if topics_editor(ui, &mut open.draft.mqtt.topics, live)
@@ -2997,6 +3010,8 @@ impl App {
             Dialog::Shortcuts if wide => SHORTCUTS_WIDE,
             // A pasted spec is long lines: the box was 360 px.
             Dialog::Paste { .. } => 560.0,
+            // Paths are long.
+            Dialog::Upload(_) => 480.0,
             _ => 360.0,
         };
         let modal = fitted(ctx, modal, |ui| {
@@ -3205,6 +3220,37 @@ impl App {
                             then = Some(Box::new(|app, ctx| app.wb.answer_prompt(&repaint(ctx))));
                         }
                         cancel = ui.button(t("Cancel")).clicked();
+                    });
+                }
+                Dialog::Upload(ask) => {
+                    ui.heading(t("Use files from this computer?"));
+                    let row = |ui: &mut egui::Ui, label: &str, value: String| {
+                        // Not a grid: beside a path of two lines it centred the label.
+                        ui.horizontal_top(|ui| {
+                            let used = ui.weak(label).rect.width();
+                            ui.add_space((40.0 - used).max(0.0));
+                            let value = RichText::new(value).monospace();
+                            ui.add(egui::Label::new(value).wrap());
+                        });
+                    };
+                    row(ui, t("Host"), ask.host.clone());
+                    for (i, file) in ask.files.iter().enumerate() {
+                        let label = if i == 0 { t("File") } else { "" };
+                        row(ui, label, uploads::shown(file));
+                    }
+                    ui.add_space(4.0);
+                    ui.weak(t("You didn't pick this here: the request names it, as an import or a script can. Once allowed, it goes to this host, or signs in there, without asking."));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("Allow")).clicked() {
+                            then = Some(Box::new(|app, _| app.wb.allow_upload()));
+                        }
+                        let no = ui.button(t("Cancel"));
+                        // Enter may still be down from the URL box: it means no here.
+                        if ui.memory(|m| m.focused().is_none()) {
+                            no.request_focus();
+                        }
+                        cancel = no.clicked();
                     });
                 }
                 Dialog::Switch { query, selected } => {
@@ -4668,6 +4714,9 @@ impl App {
         if sync_now {
             self.wb.sync_now(&repaint(ctx));
         }
+        for file in picked_files(ctx) {
+            self.wb.picked_setting(&file);
+        }
         if apply_net {
             self.wb.apply_network_editor(&repaint(ctx));
         }
@@ -4708,7 +4757,7 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
     let file_field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                browse(ui, text, &[], false);
+                choose(ui, text, &[]);
                 field(ui, text, hint);
             });
         });
@@ -4746,7 +4795,7 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
             );
         }
         ProxyMode::Pac => {
-            field(
+            file_field(
                 ui,
                 &mut net.pac_url,
                 t("http://wpad/proxy.pac  or  C:\\path\\proxy.pac"),
@@ -4789,7 +4838,7 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
                     .hint_text(t("Certificate; empty sends none"))
                     .desired_width(width),
             );
-            browse(ui, &mut c.cert, &[], false);
+            choose(ui, &mut c.cert, &[]);
             if pfx(&c.cert) {
                 ui.add(
                     egui::TextEdit::singleline(&mut c.password)
@@ -4820,7 +4869,9 @@ fn network_settings(ui: &mut egui::Ui, net: &mut Network, skipped: Option<&str>)
     if net.insecure {
         ui.colored_label(
             RED,
-            t("Any server certificate is accepted. Use only to diagnose CA problems."),
+            t(
+                "Requests accept any server certificate; updates and sync still check it. Use only to diagnose CA problems.",
+            ),
         );
     }
 
@@ -5994,6 +6045,7 @@ fn kv_table(
                         row.key = stem.to_string_lossy().into_owned();
                     }
                     row.value = format!("@{path}");
+                    picked_file(ui, &path);
                 }
             }
             if real
@@ -6208,7 +6260,7 @@ fn body_editor(
             kv_table(ui, "form", fields, vars, true);
         }
         Body::Multipart { parts } => {
-            ui.weak(t("A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here."));
+            ui.weak(t("A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent."));
             let mut files = dropped_files(ui);
             if ui
                 .add(icon_text(ui, icon::PLUS, t("File…")).small())
@@ -6219,6 +6271,7 @@ fn body_editor(
                 files.push(PathBuf::from(file));
             }
             for path in files {
+                picked_file(ui, &path.display().to_string());
                 let key = path
                     .file_stem()
                     .unwrap_or_default()
@@ -6230,9 +6283,9 @@ fn body_editor(
             for p in parts.iter().filter(|p| p.enabled) {
                 if let Some(file) = p.value.strip_prefix('@')
                     && !file.contains("{{")
-                    && !Path::new(file).is_file()
+                    && let Err(e) = uploads::look(file)
                 {
-                    ui.colored_label(ORANGE, tf("File not found: {}", &[&file]));
+                    ui.colored_label(ORANGE, e);
                 }
             }
         }
@@ -6286,13 +6339,16 @@ fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, Stri
     let base64 = matches!(body, Body::Base64 { .. });
     match body {
         Body::File { path } => {
-            ui.weak(t("The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here."));
+            ui.weak(t("The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent."));
             if let Some(dropped) = dropped_files(ui).pop() {
                 *path = dropped.display().to_string();
+                picked_file(ui, path);
             }
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    browse(ui, path, &[], false);
+                    if browse(ui, path, &[], false) {
+                        picked_file(ui, path);
+                    }
                     var_edit(
                         ui,
                         egui::Id::new("body-file"),
@@ -6344,6 +6400,34 @@ fn binary_editor(ui: &mut egui::Ui, body: &mut Body, vars: &HashMap<String, Stri
             });
         }
         _ => {}
+    }
+}
+
+/// Kept until what it was chosen for is at hand (`picked_files`).
+fn picked_file(ui: &egui::Ui, path: &str) {
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<String>>(egui::Id::new("picked-files"))
+            .push(path.to_owned())
+    });
+}
+
+fn choose(ui: &mut egui::Ui, path: &mut String, filters: &[(&str, &[&str])]) -> bool {
+    let chosen = browse(ui, path, filters, false);
+    if chosen {
+        picked_file(ui, path);
+    }
+    chosen
+}
+
+fn picked_files(ctx: &egui::Context) -> Vec<String> {
+    let picked = egui::Id::new("picked-files");
+    ctx.data_mut(|d| d.remove_temp(picked)).unwrap_or_default()
+}
+
+fn take_picked_files(ui: &egui::Ui, ws: &Workspace, request: &Path) {
+    for file in picked_files(ui.ctx()) {
+        uploads::picked(request, &file);
+        ws.picked(&file);
     }
 }
 
@@ -7398,7 +7482,9 @@ impl egui::Plugin for OpenLinks {
     fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
         output.platform_output.commands.retain(|c| match c {
             egui::OutputCommand::OpenUrl(open) => {
-                if let Err(e) = crate::auth::open_browser(&open.url) {
+                if !crate::auth::link_opens(&open.url) {
+                    log::warn!("Not a web link, not opened: {}", open.url);
+                } else if let Err(e) = crate::auth::open_browser(&open.url) {
                     log::warn!("{e}");
                 }
                 false
@@ -8073,12 +8159,11 @@ fn protocol_rows(ui: &mut egui::Ui, s: &mut model::Settings, method: &str, mark:
                     .font(egui::TextStyle::Monospace)
                     .desired_width(240.0 - side - gap),
             );
-            browse(
-                ui,
-                &mut s.nats_creds,
-                &[("NATS credentials", &["creds"])],
-                false,
-            );
+            let creds: &[(&str, &[&str])] = &[("NATS credentials", &["creds"])];
+            // A folder's (`all`) isn't one request's: the first connection asks.
+            if browse(ui, &mut s.nats_creds, creds, false) && !all {
+                picked_file(ui, &s.nats_creds);
+            }
         });
         grid_hint(ui, t("A .creds file: the user's JWT and NKey seed"));
         ui.end_row();
@@ -8926,12 +9011,7 @@ fn grpc_bar(
         if !req.proto.is_empty() {
             field.on_hover_text(&req.proto);
         }
-        browse(
-            ui,
-            &mut req.proto,
-            &[("Protocol Buffers", &["proto"])],
-            false,
-        );
+        choose(ui, &mut req.proto, &[("Protocol Buffers", &["proto"])]);
         let reload = icon_button(ui, icon::REFRESH, t("Reload"), None)
             .on_hover_text(match reflection {
                 true => t("Ask the server for its methods (gRPC reflection)"),
@@ -9221,7 +9301,7 @@ fn rules_ui(ui: &mut egui::Ui, rules: &mut Vec<crate::capture::Rule>) -> bool {
             };
             changed |= match &mut rule.act {
                 Act::MapLocal(path) => {
-                    text(ui, path, t("File to answer with"), 220.0) | browse(ui, path, &[], false)
+                    text(ui, path, t("File to answer with"), 220.0) | choose(ui, path, &[])
                 }
                 Act::MapRemote(to) => text(ui, to, "http://localhost:3000", 220.0),
                 Act::RequestHeader(name, value) | Act::ResponseHeader(name, value) => {
@@ -15733,6 +15813,215 @@ mod ui_tests {
             panic!("asked again: a new value may be wanted");
         };
         assert_eq!(values[0].1, "7", "the last answer is offered");
+    }
+
+    /// A request that names a file nobody picked (an import's) asks before it goes, saying
+    /// which file and where to; Cancel keeps it here, Send lets it go, now and next time.
+    #[test]
+    fn regression_fb20261231a_send_asks_before_a_file_leaves() {
+        let mut h = with_request("upload-asks");
+        let file = h.state().wb.ws.root.join("id_canary");
+        std::fs::write(&file, "CANARY").unwrap();
+        let real = file.canonicalize().unwrap().display().to_string();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let addr = crate::http::tests::serve(move |raw| {
+            seen.lock().unwrap().push(raw.to_owned());
+            ("200 OK".into(), String::new())
+        });
+        let draft = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        (draft.method, draft.url) = ("POST".into(), format!("http://{addr}/"));
+        draft.body = Body::Multipart {
+            parts: vec![KeyValue::new("f", format!("@{}", file.display()))],
+        };
+        h.run();
+        let arrived = || {
+            got.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("CANARY"))
+                .count()
+        };
+        let send = |h: &mut Harness<'_, App>| {
+            h.get_all_by_label("Send").next().unwrap().click();
+            wait_live(h, |app| {
+                app.wb.dialog.is_some() || app.wb.pending.is_empty() && app.wb.response.is_some()
+            });
+            h.run_steps(3);
+        };
+        send(&mut h);
+        assert_eq!(arrived(), 0, "sent without being asked");
+        shot(&mut h, "upload-asks");
+        assert!(h.query_by_label_contains(&real).is_some(), "the full path");
+        assert!(h.query_by_label_contains(&addr.to_string()).is_some());
+        // Enter, which may still be down from the URL box, is a no.
+        h.key_press(Key::Enter);
+        wait(&mut h, |app| {
+            app.wb.pending.is_empty() && app.wb.response.is_some()
+        });
+        let shown = h.state().wb.response.as_ref().unwrap();
+        assert!(shown.result.as_ref().is_err_and(|e| e.contains(&real)));
+        assert_eq!(arrived(), 0);
+
+        h.state_mut().wb.response = None;
+        send(&mut h);
+        h.get_by_label("Allow").click();
+        wait(&mut h, |app| {
+            app.wb.pending.is_empty() && app.wb.response.is_some()
+        });
+        assert_eq!(arrived(), 1);
+        h.state_mut().wb.response = None;
+        send(&mut h);
+        assert!(h.state().wb.dialog.is_none(), "allowed before");
+        assert_eq!(arrived(), 2);
+    }
+
+    /// Connect asks too before a NATS server gets the login in a file nobody picked; one
+    /// chosen in Settings signs in at once.
+    #[test]
+    fn regression_fb20261231g_connect_asks_before_a_login_leaves() {
+        let mut h = with_request("creds-ask");
+        let root = h.state().wb.ws.root.clone();
+        let (file, chosen) = (root.join("team.creds"), root.join("chosen.creds"));
+        for f in [&file, &chosen] {
+            std::fs::write(f, crate::nats::tests::CREDS).unwrap();
+        }
+        let real = file.canonicalize().unwrap().display().to_string();
+        let logins = crate::nats::tests::Logins::default();
+        let port = crate::nats::tests::server_noting(logins.clone());
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        (d.method, d.url) = ("NATS".into(), format!("nats://127.0.0.1:{port}"));
+        d.settings.nats_creds = file.display().to_string();
+        h.run();
+        let connect = |h: &mut Harness<'_, App>| {
+            h.state_mut().wb.stream = None;
+            h.run();
+            h.get_by_label("Connect").click();
+            wait_live(h, |app| {
+                app.wb.dialog.is_some() || !app.wb.stream.as_ref().unwrap().events().is_empty()
+            });
+            h.run_steps(3);
+        };
+        let sent = || logins.lock().unwrap().len();
+        connect(&mut h);
+        assert_eq!(sent(), 0, "signed in without being asked");
+        shot(&mut h, "creds-asks");
+        assert!(h.query_by_label_contains(&real).is_some(), "the full path");
+        assert!(h.query_by_label_contains(&port.to_string()).is_some());
+        h.key_press(Key::Enter);
+        wait_live(&mut h, |app| {
+            let events = app.wb.stream.as_ref().unwrap().events();
+            matches!(events.last(), Some((_, Event::Error(e))) if e.contains(&real))
+        });
+        assert_eq!(sent(), 0);
+
+        let opened = |app: &App| {
+            let events = app.wb.stream.as_ref().unwrap().events();
+            matches!(events.last(), Some((_, Event::Open(_))))
+        };
+        connect(&mut h);
+        h.get_by_label("Allow").click();
+        wait_live(&mut h, opened);
+        assert_eq!(sent(), 1);
+        connect(&mut h);
+        assert!(opened(h.state()), "allowed before");
+
+        h.state_mut().wb.req_tab = ReqTab::Settings;
+        let chosen = chosen.display().to_string();
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        d.settings.nats_creds = chosen.clone();
+        // What the folder button leaves behind it.
+        let picked = egui::Id::new("picked-files");
+        h.ctx.data_mut(|d| d.insert_temp(picked, vec![chosen]));
+        connect(&mut h);
+        assert!(opened(h.state()), "picked");
+        assert_eq!(sent(), 3);
+        assert!(logins.lock().unwrap().iter().all(|l| l.contains("CANARY")));
+    }
+
+    /// A .proto on a share is read once it's picked, a CA file and a Map Local too, and the
+    /// next start knows: `load_uploads` is what it reads.
+    #[test]
+    fn regression_fb20261231h_a_file_on_a_share_is_used_once_picked() {
+        let mut h = with_request("share-picked");
+        // What the folder button leaves behind it.
+        let pick = |h: &mut Harness<'_, App>, file: &str| {
+            let picked = egui::Id::new("picked-files");
+            (h.ctx).data_mut(|d| d.insert_temp(picked, vec![file.to_owned()]));
+            h.run();
+            let kept = h.state().wb.ws.load_uploads();
+            let file = serde_json::to_string(file).unwrap();
+            assert!(kept.contains(&file), "{file} in {kept}");
+        };
+        let waits = "only used once it's picked";
+        let proto = r"\\egui-proto.test\share\a.proto";
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        (d.method, d.proto) = ("GRPC".into(), proto.into());
+        h.run();
+        assert!(h.query_by_label_contains(waits).is_some());
+        pick(&mut h, proto);
+        h.run();
+        assert!(h.query_by_label_contains(waits).is_none());
+
+        let ca = r"\\egui-ca.test\share\ca.pem";
+        h.state_mut().wb.network.ca_file = ca.into();
+        let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        (d.method, d.url) = ("GET".into(), "http://127.0.0.1:1/".into());
+        let send = |h: &mut Harness<'_, App>| {
+            h.state_mut().wb.response = None;
+            h.run();
+            h.get_all_by_label("Send").next().unwrap().click();
+            wait(h, |app| {
+                app.wb.pending.is_empty() && app.wb.response.is_some()
+            });
+            let shown = h.state().wb.response.as_ref().unwrap();
+            shown.result.as_ref().err().unwrap().clone()
+        };
+        let e = send(&mut h);
+        assert!(e.contains(waits), "{e}");
+        h.state_mut().wb.req_tab = ReqTab::Params;
+        h.state_mut().act(Action::Network);
+        pick(&mut h, ca);
+        h.state_mut().wb.close_settings();
+        let e = send(&mut h);
+        assert!(e.contains("egui-ca.test") && !e.contains(waits), "{e}");
+
+        h.state_mut().act(Action::Capture);
+        h.run();
+        h.get_by_label("Rules (0 on)").click();
+        h.run();
+        pick(&mut h, r"\\egui-map.test\share\a.json");
+    }
+
+    /// A file the user drops on the Body tab goes without asking, to the host the request
+    /// goes to then; to another one it's asked about.
+    #[test]
+    fn regression_fb20261231a_a_picked_file_is_not_asked_about() {
+        let mut h = with_request("upload-picked");
+        h.state_mut().wb.req_tab = ReqTab::Body;
+        let addr = crate::http::tests::echo_server();
+        let draft = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
+        (draft.method, draft.url) = ("POST".into(), addr.clone());
+        draft.body = Body::File { path: "".into() };
+        let file = h.state().wb.ws.root.join("photo.txt");
+        std::fs::write(&file, "PICKED").unwrap();
+        let dropped = std::sync::Arc::new(Dropped(file.clone()));
+        h.input_mut().dropped_files.push(dropped);
+        h.run();
+        let send = |h: &mut Harness<'_, App>| {
+            h.state_mut().wb.response = None;
+            h.get_all_by_label("Send").next().unwrap().click();
+            wait_live(h, |app| {
+                app.wb.dialog.is_some() || app.wb.pending.is_empty() && app.wb.response.is_some()
+            });
+        };
+        send(&mut h);
+        let shown = h.state().wb.response.as_ref().expect("sent at once");
+        assert!(shown.result.as_ref().unwrap().text.contains("PICKED"));
+        let other = crate::http::tests::echo_server();
+        h.state_mut().wb.open.as_mut().unwrap().draft.url = other;
+        send(&mut h);
+        assert!(matches!(h.state().wb.dialog, Some(Dialog::Upload(_))));
     }
 
     /// The schema snippet adds to what the user wrote, and what it adds passes on the

@@ -224,6 +224,10 @@ const ZH_TW: &[(&str, &str)] = &[
         "Postman 集合、環境或全域變數（v2.1，或 v3 資料夾）、OpenAPI 3 / Swagger 2 規格、Insomnia v4/v5 匯出檔，或瀏覽器開發者工具的 HAR：選擇檔案或資料夾、貼上內容或路徑，或拖放到這裡。不會取代既有的任何項目。curl 指令請直接貼到網址列。",
     ),
     (
+        "A file on the network is only used once it's picked in the window: {}",
+        "網路上的檔案要先在視窗中選取，才會使用：{}",
+    ),
+    (
         "A Postman collection or environment, or an OpenAPI/Swagger spec",
         "Postman 集合或環境，或 OpenAPI/Swagger 規格",
     ),
@@ -232,8 +236,8 @@ const ZH_TW: &[(&str, &str)] = &[
         "成功的回應不論多大，都直接寫入這個檔案。",
     ),
     (
-        "A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here.",
-        "以 @ 開頭的值會上傳該檔案，例如 @files/photo.png（相對於工作區）。也可以把檔案拖到這裡。",
+        "A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent.",
+        "以 @ 開頭的值會上傳該檔案，例如 @files/photo.png（相對於工作區）。也可以把檔案拖到這裡。不是你選的、又不在工作區 files 資料夾裡的檔案，傳送前會先問你。",
     ),
     ("Aa", "Aa"),
     (
@@ -267,8 +271,8 @@ const ZH_TW: &[(&str, &str)] = &[
     ),
     ("Any server certificate is accepted", "接受任何伺服器憑證"),
     (
-        "Any server certificate is accepted. Use only to diagnose CA problems.",
-        "接受任何伺服器憑證。只在排查 CA 問題時使用。",
+        "Requests accept any server certificate; updates and sync still check it. Use only to diagnose CA problems.",
+        "請求會接受任何伺服器憑證；更新與同步仍會檢查憑證。只在排查 CA 問題時使用。",
     ),
     ("API key", "API 金鑰"),
     (
@@ -699,6 +703,19 @@ const ZH_TW: &[(&str, &str)] = &[
     ("Leave it out", "不送出"),
     ("Sent; untick to leave it out", "會送出；取消勾選即不送出"),
     ("Not sent; tick to add it", "不會送出；勾選即加入"),
+    (
+        "Stopped: {} isn't allowed for {}",
+        "已停止：{} 沒有獲准用於 {}",
+    ),
+    (
+        "Use files from this computer?",
+        "要使用這台電腦上的檔案嗎？",
+    ),
+    (
+        "You didn't pick this here: the request names it, as an import or a script can. Once allowed, it goes to this host, or signs in there, without asking.",
+        "檔案是請求裡寫的，不是你在這裡選的；匯入的集合或指令碼都可能這樣做。允許後，再傳到這台主機，或用來登入它，就不會再問。",
+    ),
+    ("Allow", "允許"),
     ("not in its type", "不在此型別中"),
     ("Fill in its fields", "填入欄位"),
     ("Fill body", "填入內容"),
@@ -1430,8 +1447,8 @@ const ZH_TW: &[(&str, &str)] = &[
         "集合執行器已在執行中。",
     ),
     (
-        "The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here.",
-        "檔案的位元組原封不動作為內容。除非在標頭裡設定，Content-Type 依副檔名決定。也可以把檔案拖到這裡。",
+        "The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent.",
+        "檔案的位元組原封不動作為內容。除非在標頭裡設定，Content-Type 依副檔名決定。也可以把檔案拖到這裡。不是你選的、又不在工作區 files 資料夾裡的檔案，傳送前會先問你。",
     ),
     (
         "The files in {} changed outside apitool (a git pull?), and so did this workspace since they were last in step. Which one should stay? The other one's changes are lost, unless git has them.",
@@ -2412,6 +2429,7 @@ mod tests {
             include_str!("appearance.rs"),
             include_str!("store.rs"),
             include_str!("sync.rs"),
+            include_str!("uploads.rs"),
             include_str!("net.rs"),
             include_str!("workbench/mcp.rs"),
             include_str!("workbench/response.rs"),

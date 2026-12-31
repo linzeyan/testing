@@ -66,6 +66,9 @@ fn pool(proto: &str) -> Result<DescriptorPool, String> {
     if proto.is_empty() {
         return Err("No .proto file set".into());
     }
+    for path in source.lines() {
+        crate::uploads::reach(path.trim())?;
+    }
     let path = std::path::absolute(proto).map_err(|e| format!("{proto}: {e}"))?;
     let modified = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -1122,6 +1125,65 @@ service Shop { rpc Place(Order) returns (Order); }
                 .contains("\"value\"")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Looking for a file on `\\server` signs this Windows user in there, and a request's
+    /// methods are listed as soon as it shows. So its .proto and import folders on a share
+    /// wait until a file there was picked on this computer; local ones never do.
+    #[test]
+    fn regression_fb20261231h_a_shown_request_reaches_no_share() {
+        let local = proto_file();
+        let list = |proto: &str, imports: &[&str]| {
+            let imports: Vec<String> = imports.iter().map(|i| (*i).to_owned()).collect();
+            methods(&source(proto, "", &imports))
+        };
+        let refused = |list: Result<Vec<Rpc>, String>| {
+            list.is_err_and(|e| e.contains("only used once it's picked"))
+        };
+        for share in [
+            r"\\proto.test\share",
+            "//proto.test/share",
+            r"/\proto.test\share",
+            r"\\?\UNC\proto.test\share",
+            r"\??\UNC\proto.test\share",
+        ] {
+            let file = format!(r"{share}\a.proto");
+            assert!(refused(list(&file, &[])), "{file}");
+            assert!(refused(list(&local, &["protos", share])), "{share}");
+        }
+        assert!(list(&local, &["../shared", "/nowhere"]).is_ok());
+        // The compiler itself takes no such name in the file.
+        let naming = local.replace(".proto", "-naming.proto");
+        for name in [
+            "//proto.test/share/b.proto",
+            r"\\\\proto.test\\share\\b.proto",
+        ] {
+            std::fs::write(&naming, format!("syntax = \"proto3\"; import \"{name}\";")).unwrap();
+            let e = list(&naming, &[]).unwrap_err();
+            // What protox calls an import with an absolute path, `//` or a backslash.
+            assert!(e.contains("invalid group name"), "{e}");
+        }
+
+        let picked = r"\\nas.test\Protos\team\a.proto";
+        let long = r"\\?\UNC\nas.test\protos\b.proto";
+        crate::uploads::allow("", "", &[picked.into(), long.into()]).unwrap();
+        assert!(!refused(list(picked, &[])) && !refused(list(long, &[])));
+        assert!(list(&local, &[r"\\NAS.test\protos", "//nas.test/protos/b"]).is_ok());
+        for other in [
+            r"\\nas.test\other",
+            r"\\proto.test\protos",
+            r"\\nas.test",
+            r"\\?\UNC\nas.test\protos",
+        ] {
+            assert!(refused(list(&local, &[other])), "{other}");
+        }
+        // Here two slashes are as good as one, so this one is really read.
+        #[cfg(unix)]
+        {
+            let picked = format!("/{local}");
+            crate::uploads::allow("", "", &[picked.clone().into()]).unwrap();
+            assert_eq!(list(&picked, &[]).unwrap().len(), 2);
+        }
     }
 
     /// A server reached by address whose certificate names another host: with that name as

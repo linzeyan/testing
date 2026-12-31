@@ -10,8 +10,8 @@ use apitool_core::workbench::tabs::{ReqTab, ScriptTab};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardItem, ElementId, Entity, EntityId, Pixels, SharedString,
-    TestAppContext, WindowHandle, px, size,
+    AppContext as _, Bounds, ClipboardItem, ElementId, Entity, EntityId, Modifiers, Pixels,
+    SharedString, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 
 use super::auth::{edit_draft, found, pick, tab};
@@ -732,6 +732,34 @@ fn docs_preview_lays_out_the_markdown(cx: &mut TestAppContext) {
         !shows("](https://", handle, cx),
         "the link, not its Markdown"
     );
+}
+
+/// Docs come in with a collection, and the system's opener starts programs and signs in to
+/// file servers too: only a web page or a mail address goes to it.
+#[gpui_kit::test]
+fn regression_fb20261231e_docs_open_only_web_links(cx: &mut TestAppContext) {
+    let (handle, view, _) = on_request("docs-links", "https://example.test/users", |_| {}, cx);
+    tab(&view, ReqTab::Docs, handle, cx);
+    click_id(id("docs-preview"), handle, cx);
+    let mut open = |url: &str| {
+        let text = format!("open {}", url.len());
+        edit_draft(&view, handle, cx, |d| {
+            d.description = format!("[{text}]({url})")
+        });
+        let at = text_at(handle, cx, |t, _| t == text).expect("the link");
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.simulate_click(at.origin + point(px(4.), px(4.)), Modifiers::default());
+        cx.opened_url()
+    };
+    for url in [
+        "file:///System/Applications/Calculator.app",
+        "smb://files.example/share",
+    ] {
+        assert_eq!(open(url), None);
+    }
+    for url in ["https://example.com/guide", "mailto:help@example.com"] {
+        assert_eq!(open(url).as_deref(), Some(url));
+    }
 }
 
 /// Each editor says what goes in it: Vars name a variable and take a path, an assert's

@@ -84,6 +84,7 @@ NATS：
 - Key-value：Key-value 分頁可讀取、寫入、刪除 bucket 裡的 key，列出所有 key，並監看某個 key 或樣式的變更。
   結果與訊息一起出現在記錄中。
 - 登入方式：驗證分頁的 Basic（使用者與密碼）或 Bearer（token），或在「設定」指定 `.creds` 檔或 NKey seed。
+  不是你用 📂 選的 `.creds` 檔，把登入資料交給伺服器前會先問，和上傳檔案一樣（見「內容」）。
 - `tls://` 一定使用 TLS，`nats://` 在伺服器要求時升級，採用網路設定的 CA 檔、用戶端憑證與「接受任何憑證」。
   連線一律直連，不套用代理設定。
 
@@ -108,6 +109,11 @@ MQTT：
 
 - JSON（可美化，或壓縮成一行）；文字（選 Text、XML、HTML 或 JavaScript 會設定對應的 Content-Type；XML 可美化）；表單；
   multipart（值寫 `@path` 即上傳該檔案；每一列的 📂 都能直接選檔）。
+- 不是你自己選取或拖放的檔案（例如匯入的集合裡寫的），送出前會先問：哪個檔案、送到哪台主機。答案只
+  留在這台電腦，只對這個檔案與這台主機有效；別人給你的工作區不會帶來有效的答案，Linux 除外
+  （見「工作區與資料」）。工作區 `files/` 資料夾裡的檔案不會問。
+- 網路上的檔案（`\\server\share\…`）要先在視窗中用資料夾按鈕選過它，或選過同一個共用資料夾裡的其他檔案，
+  才會讀取。`.proto` 與它的匯入資料夾、Map Local，以及網路設定的 CA 檔、用戶端憑證與 PAC 指令碼也一樣。
 - 二進位：原樣送出檔案（從磁碟串流讀取，依副檔名判斷類型），或貼上 Base64（標準或 URL-safe）／hex，
   送出時解碼成位元組。下方顯示解碼後的大小，格式錯誤以橘色標示；兩者互切時位元組不變。
 - GraphQL 是獨立的請求類型（方法清單中的 GRAPHQL），不是內容類型。GraphQL 請求換成其他方法時，
@@ -221,7 +227,8 @@ Postman 風格的請求前與測試指令碼，預設是空的，由你自己撰
 - `pm.request.body.raw` 讀取 JSON 或文字 body，`pm.request.body.update(text)` 在送出前改寫它，
   例如加上簽章。
 - 指令碼丟出錯誤（包括其中的 async 函式）就不送出請求，並顯示錯誤種類與行號。
-- `pm.cookies` 與 `pm.cookies.jar()` 讀寫傳送時所用的同一個 Cookie jar。
+- `pm.cookies` 與 `pm.cookies.jar()` 讀寫傳送時所用的同一個 Cookie jar，但只限請求自己的網站（它的主機
+  與底下的子網域）會收到的 Cookie；`pm.sendRequest` 送到其他網站時，不會帶上該網站已存的 Cookie。
 - `pm.sendRequest` 支援 callback 或 `await`，走同一套用戶端，例如先取得 token。
 - 在執行器中，`pm.execution.setNextRequest(name)`（或 `postman.setNextRequest`）可跳轉或迴圈，
   傳入 `null` 則停止；`pm.execution.skipRequest()` 會跳過這個請求。
@@ -498,9 +505,13 @@ apitool-cli mcp [--window]                以 stdio 提供 MCP 伺服器
 | `-e, --env <name>` | 使用的環境 |
 | `-d, --data <file>` | CSV 或 JSON 資料檔；每一列跑一輪 |
 | `-n, --iterations <n>` | 沒有資料檔時的執行輪數（預設 1） |
+| `--files <dir>` | 允許請求上傳這個資料夾裡的檔案；可重複指定 |
 | `--delay <ms>` | 請求之間的間隔 |
 | `--bail` | 遇到第一個失敗的請求就停止 |
 | `--junit <file>` | 另外輸出 JUnit XML 報告 |
+
+沒有 `--files` 時，只會送出工作區 `files/` 資料夾裡的檔案，以及在視窗中已允許送到同一台主機的檔案；
+請求若用到其他檔案就會失敗，並指出是哪一個。
 
 結束碼：`0` 全部通過、`1` 有失敗、`2` 無法執行。
 
@@ -508,15 +519,19 @@ apitool-cli mcp [--window]                以 stdio 提供 MCP 伺服器
 
 `apitool-cli mcp` 讓 LLM 用戶端在工作區中列出、讀取、寫入、移動、刪除、傳送與執行請求，編輯
 資料夾與變數，匯入集合與規格，產生程式碼，讀取歷史紀錄，以及監聽串流（SSE、WebSocket、
-Socket.IO、MQTT、gRPC）。機密值除非明確要求，否則一律遮蔽，程式碼片段中也一樣。
+Socket.IO、MQTT、gRPC）。機密值除非明確要求，否則一律遮蔽，程式碼片段中也一樣。上傳檔案、用
+`.creds` 檔登入 NATS 的規則與命令列相同，也可以加 `--files <dir>`。
 
 「設定 > MCP」提供 Claude Code、Claude Desktop 或 Cursor 可直接複製的設定：
 
 ```json
 { "mcpServers": { "apitool": {
-    "command": "C:\\tools\\apitool\\apitool-cli.exe",
-    "args": ["mcp", "--workspace", "C:\\tools\\apitool\\workspace"] } } }
+    "command": "C:\\Users\\you\\apitool\\apitool-cli.exe",
+    "args": ["mcp", "--workspace", "C:\\Users\\you\\apitool\\workspace"] } } }
 ```
+
+在 Windows 上，請像這裡一樣把 apitool 放在自己的使用者資料夾裡：工作區就在執行檔旁邊，放在
+`C:\tools` 這類資料夾的話，電腦上每個帳號都讀得到。
 
 視窗重新取得焦點時，GUI 會重新讀取工作區。
 
@@ -546,7 +561,10 @@ HTTP/2（h2c，prior knowledge）皆可。此時用戶端還能看到目前開�
 
 機密值、歷史紀錄、Cookie 與 OAuth token 只存在資料庫中。機密值由作業系統加密（Windows 用
 DPAPI、macOS 用登入鑰匙圈中的金鑰；Linux 上不加密），因此資料庫複製給其他使用者或其他電腦後
-無法解開。
+無法解開。你允許過哪些檔案送到哪台主機，這份清單也一樣加密，而且只有在這台電腦上加密的才算數。
+Linux 不加密，所以別人給你的工作區若帶著清單，在 Linux 上會被當成你自己允許的。
+macOS 與 Linux 上，其他帳號讀不到資料庫，也讀不到預設的工作區、記錄檔與快取資料夾；
+自己指定的工作區資料夾則維持原有權限。
 
 ## 同步
 

@@ -21,6 +21,8 @@ use crate::theme;
 
 pub enum SettingsEvent {
     Changed,
+    /// The credentials file was chosen; `Changed` follows.
+    Picked(String),
     /// Reset was pressed: the request's Settings go back to a new one's.
     Reset,
 }
@@ -120,6 +122,12 @@ impl SettingsForm {
         self.refresh(window, cx);
         cx.emit(SettingsEvent::Changed);
         cx.notify();
+    }
+
+    pub fn creds_picked(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(|s| s.nats_creds = path.clone());
+        cx.emit(SettingsEvent::Picked(path));
+        self.changed(window, cx);
     }
 
     fn id(&self, part: &str) -> SharedString {
@@ -1102,8 +1110,7 @@ impl SettingsForm {
                         let Some(path) = paths.first() else { return };
                         let path = path.display().to_string();
                         let _ = this.update_in(cx, |this, window, cx| {
-                            this.edit(|s| s.nats_creds = path);
-                            this.changed(window, cx);
+                            this.creds_picked(path, window, cx);
                         });
                     })
                     .detach();
@@ -1304,6 +1311,11 @@ impl crate::window::ApiWindow {
                     "NATS" => d.nats = f.nats.clone(),
                     _ => {}
                 }
+            }
+            // The sync below would put the form back to before the choice.
+            SettingsEvent::Picked(file) => {
+                apitool_core::uploads::picked(&open.path, file);
+                return self.wb.ws.picked(file);
             }
             SettingsEvent::Reset => d.reset_settings(),
         }

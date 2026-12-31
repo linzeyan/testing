@@ -8,7 +8,7 @@ use crate::runner::{self, RunPlan, Vars};
 use crate::{net, store};
 
 const USAGE: &str = "usage: apitool-cli <folder|request> [options]
-       apitool-cli mcp [--workspace <dir>] [--window]
+       apitool-cli mcp [--workspace <dir>] [--files <dir>] [--window]
        apitool-cli docs [folder] [--workspace <dir>] [-o <file.md|.yaml|.json>]
        apitool-cli mock [folder] [--workspace <dir>] [--port <n>]
 
@@ -28,6 +28,9 @@ options:
                          on macOS and Linux, workspace/ next to the exe on Windows)
   -e, --env <name>       environment to use
   -d, --data <file>      CSV or JSON data file; one iteration per row
+  --files <dir>          requests may upload what is in this folder (repeatable). Without it
+                         they upload only from the workspace's files/ folder, and what was
+                         let go to the same host in the window; the rest is refused
   -n, --iterations <n>   iterations without a data file (default 1)
   --delay <ms>           pause between requests
   --bail                 stop at the first request that fails
@@ -49,13 +52,24 @@ pub fn main() -> i32 {
 
 fn run(args: Vec<String>) -> Result<bool, String> {
     if args.first().map(String::as_str) == Some("mcp") {
-        let window = args[1..].iter().any(|a| a == "--window");
-        let rest: Vec<&String> = args[1..].iter().filter(|a| *a != "--window").collect();
-        let workspace = match rest[..] {
-            [] => None,
-            [flag, dir] if flag == "--workspace" => Some(PathBuf::from(dir)),
-            _ => return Err("usage: apitool-cli mcp [--workspace <dir>] [--window]".into()),
-        };
+        let usage = "usage: apitool-cli mcp [--workspace <dir>] [--files <dir>] [--window]";
+        let (mut workspace, mut window, mut files) = (None, false, Vec::new());
+        let mut args = args[1..].iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().ok_or(usage);
+            match arg.as_str() {
+                "--window" => window = true,
+                "--workspace" => workspace = Some(PathBuf::from(value()?)),
+                "--files" => files.push(value()?),
+                _ => return Err(usage.into()),
+            }
+        }
+        if window && !files.is_empty() {
+            return Err("--files is for sending from here; with --window, the window sends".into());
+        }
+        for dir in files {
+            crate::uploads::allow_dir(dir.as_ref())?;
+        }
         // stdout carries only JSON-RPC; diagnostics go to stderr via `main`.
         let ws = store::open_workspace(workspace)?;
         let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
@@ -84,6 +98,7 @@ fn run(args: Vec<String>) -> Result<bool, String> {
             "-e" | "--env" => env = Some(value()?),
             "-d" | "--data" => data = Some(PathBuf::from(value()?)),
             "--junit" => junit = Some(PathBuf::from(value()?)),
+            "--files" => crate::uploads::allow_dir(value()?.as_ref())?,
             "--bail" => bail = true,
             "-n" | "--iterations" => {
                 iterations = value()?
@@ -106,6 +121,7 @@ fn run(args: Vec<String>) -> Result<bool, String> {
 
     let ws = store::open_workspace(workspace)?;
     crate::auth::import(&ws.load_tokens());
+    crate::uploads::import(&ws.load_uploads());
     let grants = crate::auth::grants();
     if let Some(name) = env.as_ref().filter(|n| !ws.env_names().contains(n)) {
         return Err(format!("unknown environment \"{name}\""));
@@ -326,6 +342,47 @@ mod tests {
         assert_eq!(xml.matches("<failure message=").count(), 1, "{xml}");
         assert!(xml.contains("name=\"smoke/b #1\""), "{xml}");
         assert!(run(args("missing")).unwrap_err().contains("no requests"));
+    }
+
+    /// A pipeline has nobody to ask: a file from outside the workspace's `files` is
+    /// refused, unless `--files` named its folder.
+    #[test]
+    fn regression_fb20261231a_uploads_come_from_the_folders_named() {
+        use crate::model::{Body, KeyValue, Request};
+        let dir = std::env::temp_dir().join(format!("apitool-cli-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/a.txt"), "CANARY").unwrap();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let addr = crate::http::tests::serve(move |raw| {
+            seen.lock().unwrap().push(raw.contains("CANARY"));
+            ("200 OK".into(), String::new())
+        });
+        let ws = store::Workspace::open(dir.join("ws")).unwrap();
+        let file = format!("@{}", dir.join("data/a.txt").display());
+        let request = Request {
+            method: "POST".into(),
+            url: format!("http://{addr}/"),
+            body: Body::Multipart {
+                parts: vec![KeyValue::new("f", file)],
+            },
+            ..Default::default()
+        };
+        ws.save_request(&ws.request_path("up").unwrap(), &request)
+            .unwrap();
+        let root = ws.root.display().to_string();
+        let mut args = vec!["up".into(), "--workspace".into(), root];
+        assert_eq!(run(args.clone()), Ok(false));
+        assert!(got.lock().unwrap().is_empty(), "refused, so nothing went");
+        args.extend(["--files".into(), dir.join("data").display().to_string()]);
+        assert_eq!(run(args), Ok(true));
+        assert_eq!(*got.lock().unwrap(), [true]);
+        let mcp = |rest: &[&str]| run(["mcp"].iter().chain(rest).map(|s| s.to_string()).collect());
+        let both = ["--window", "--files", "data"];
+        assert!(mcp(&both).is_err_and(|e| e.contains("--files")));
+        assert!(mcp(&["--files"]).is_err_and(|e| e.starts_with("usage")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A CI job signing in with client credentials keeps the token in the workspace, so

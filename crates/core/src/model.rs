@@ -906,6 +906,10 @@ pub struct KeyValue {
     /// What the row is for; documentation only, never sent.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Of a resolved multipart part: it was typed with the `@`, so it uploads that file.
+    /// One whose variable merely turned out to start with `@` is text.
+    #[serde(skip)]
+    pub file: bool,
 }
 
 fn enabled() -> bool {
@@ -927,7 +931,13 @@ impl KeyValue {
             value: value.into(),
             enabled: true,
             description: String::new(),
+            file: false,
         }
+    }
+
+    /// The file a resolved multipart part uploads.
+    pub fn upload(&self) -> Option<&str> {
+        self.value.strip_prefix('@').filter(|_| self.file)
     }
 }
 
@@ -1664,7 +1674,12 @@ impl Request {
                     fields: kv(fields, &mut r),
                 },
                 Body::Multipart { parts } => Body::Multipart {
-                    parts: kv(parts, &mut r),
+                    parts: (parts.iter().filter(|p| p.enabled && !p.key.is_empty()))
+                        .map(|p| KeyValue {
+                            file: p.value.starts_with('@'),
+                            ..KeyValue::new(r(&p.key), r(&p.value))
+                        })
+                        .collect(),
                 },
                 Body::File { path } => Body::File { path: r(path) },
                 Body::Base64 { text } => Body::Base64 { text: r(text) },

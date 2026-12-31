@@ -418,6 +418,12 @@ async fn sign_in(
     };
     let mut url =
         reqwest::Url::parse(o.auth_url.trim()).map_err(|e| format!("OAuth 2.0 auth URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "OAuth 2.0 auth URL: signing in opens only http:// and https:// pages, not {}:",
+            url.scheme()
+        ));
+    }
     url.query_pairs_mut()
         .append_pair("response_type", if implicit { "token" } else { "code" })
         .append_pair("client_id", &o.client_id)
@@ -525,6 +531,12 @@ async fn callback(
         let _ = stream.write_all(reply.as_bytes()).await;
         return result.map_err(|e| format!("OAuth 2.0 sign-in: {e}"));
     }
+}
+
+/// Whether a link in docs or a release may go to the system: its opener also starts
+/// programs (`file:`) and signs in to file servers (`smb:`), and anybody may have written it.
+pub fn link_opens(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
 }
 
 /// ponytail: the OS's own opener rather than a crate; covers macOS, Windows and Linux
@@ -874,6 +886,47 @@ mod tests {
         let again = rt.block_on(token(&client, &o, false, browser(seen, answer)));
         assert_eq!(again.as_deref(), Ok("signed"), "refused refresh: sign in");
         assert_eq!(refreshes.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn regression_fb20261231e_only_a_web_page_is_opened_to_sign_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let opened = |auth_url: &str| {
+            let o = OAuth2 {
+                auth_url: auth_url.into(),
+                ..code_grant("http://127.0.0.1:9/".into())
+            };
+            let mut at = None;
+            let open = |url: &str| {
+                at = Some(url.split('?').next().unwrap_or_default().to_owned());
+                Err("no browser here".to_owned())
+            };
+            let failed = rt.block_on(token(&client(&rt), &o, true, open));
+            (at, failed.unwrap_err())
+        };
+        for url in [
+            "file:///System/Applications/Calculator.app",
+            "smb://files.example/share",
+            "ms-search:query",
+            "javascript:alert(1)",
+        ] {
+            let (at, why) = opened(url);
+            assert_eq!(at, None, "{url}");
+            assert!(why.contains("http://"), "{why}");
+        }
+        for url in ["https://idp.example/authorize", "http://127.0.0.1:9/login"] {
+            assert_eq!(opened(url).0.as_deref(), Some(url));
+            assert!(link_opens(url));
+        }
+        assert!(link_opens("mailto:help@example.com"));
+        for url in [
+            "file:///Applications/X.app",
+            "SMB://files.example/x",
+            "guide.md",
+            "/etc",
+        ] {
+            assert!(!link_opens(url), "{url}");
+        }
     }
 
     #[test]

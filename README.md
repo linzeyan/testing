@@ -91,7 +91,8 @@ NATS:
 - Key-value: the Key-value tab gets, puts and deletes a key of a bucket, lists the keys,
   and watches a key or pattern for changes. Results go to the log with the messages.
 - Signs in with Auth's Basic (user and password) or Bearer (token), or with a `.creds` file
-  or an NKey seed in Settings.
+  or an NKey seed in Settings. A `.creds` file you didn't choose with 📂 is asked about before
+  a server gets the login in it, as an upload is (see Bodies).
 - `tls://` requires TLS and `nats://` upgrades when the server asks, with the network
   settings' CA file, client certificate and "accept any certificate". The connection is
   always direct: the proxy settings don't apply.
@@ -124,6 +125,13 @@ closes it.
 - JSON (Beautify, or Minify to one line); text (Text, XML, HTML or JavaScript sets the
   Content-Type; XML has Beautify); form;
   multipart (a value `@path` uploads a file; each part's 📂 picks one).
+- A file you didn't pick or drop yourself, such as one an imported collection names, is asked
+  about before it goes: which file, to which host. The answer is kept on this machine for that
+  file and host; a workspace somebody gives you brings none that count, except on Linux (see
+  Workspace and data). What is in the workspace's `files/` folder goes without asking.
+- A file on the network (`\\server\share\…`) is only read once you picked it, or another file on
+  that share, with its folder button in the window. This holds for a `.proto` and its import
+  folders, Map Local, and the network settings' CA file, client certificates and PAC script too.
 - Binary sends a file as it is, streamed from disk, its type guessed from the extension;
   or bytes pasted as Base64 (standard or URL-safe) or hex, decoded when sent. The size they
   decode to shows under them, a typo in orange; switching between the two keeps the bytes.
@@ -268,7 +276,9 @@ and runs, with errors on the lines as typed. Types aren't checked.
   it before it's sent, e.g. to sign it.
 - A script that throws, an async function in it included, stops the request, with the
   error's kind and line.
-- `pm.cookies` and `pm.cookies.jar()` read and write the jar Send uses.
+- `pm.cookies` and `pm.cookies.jar()` read and write the jar Send uses, but only the cookies
+  the request's own site gets: its host and the hosts under it. `pm.sendRequest` to another
+  site goes without that site's stored cookies.
 - `pm.sendRequest` with a callback or `await`, through the same clients, e.g. to fetch a
   token first.
 - In the runner, `pm.execution.setNextRequest(name)` (or `postman.setNextRequest`) jumps or
@@ -598,9 +608,13 @@ Every command takes `--workspace <dir>`. Requests are named as in the tree (`use
 | `-e, --env <name>` | Environment to use |
 | `-d, --data <file>` | CSV or JSON data file; one iteration per row |
 | `-n, --iterations <n>` | Iterations without a data file (default 1) |
+| `--files <dir>` | Requests may upload what is in this folder; repeatable |
 | `--delay <ms>` | Pause between requests |
 | `--bail` | Stop at the first request that fails |
 | `--junit <file>` | Also write a JUnit XML report |
+
+Without `--files`, only files in the workspace's `files/` folder are sent, and those the
+window was allowed to send to the same host; a request with any other fails and names it.
 
 Exit code: `0` all passed, `1` something failed, `2` could not run.
 
@@ -609,15 +623,19 @@ Exit code: `0` all passed, `1` something failed, `2` could not run.
 `apitool-cli mcp` lets an LLM client list, read, write, move, delete, send and run requests,
 edit folders and variables, import collections and specs, generate code, read the history
 and listen to streams (SSE, WebSocket, Socket.IO, MQTT, gRPC) in the workspace. Secret
-values are masked unless asked for, in snippets too.
+values are masked unless asked for, in snippets too. It uploads files, and signs in to NATS
+with a `.creds` file, under the same rule as the command line; `--files <dir>` works here too.
 
 Settings > MCP gives the setup to copy for Claude Code, Claude Desktop or Cursor:
 
 ```json
 { "mcpServers": { "apitool": {
-    "command": "C:\\tools\\apitool\\apitool-cli.exe",
-    "args": ["mcp", "--workspace", "C:\\tools\\apitool\\workspace"] } } }
+    "command": "C:\\Users\\you\\apitool\\apitool-cli.exe",
+    "args": ["mcp", "--workspace", "C:\\Users\\you\\apitool\\workspace"] } } }
 ```
+
+On Windows keep apitool in a folder of your user profile, as here: the workspace sits beside
+the executable, and in a folder such as `C:\tools` every account on the computer can read it.
 
 The GUI re-reads the workspace when its window regains focus.
 
@@ -650,7 +668,11 @@ environments and globals are also written beside it as TOML for git (`collection
 
 Secret values, history, cookies and OAuth tokens stay in the database. Secret values are
 sealed by the OS (DPAPI on Windows, a login-keychain key on macOS, plain on Linux), so a
-database copied to another user or machine can't open them.
+database copied to another user or machine can't open them. The list of files you allowed to
+go to a host is sealed too, and only one sealed on this computer counts. Linux seals nothing:
+there, a list in a workspace from somebody else counts as yours. On macOS and Linux no other
+account can read the database, nor the default workspace, log and cache folders; a workspace
+folder you choose yourself keeps its permissions.
 
 ## Sync
 

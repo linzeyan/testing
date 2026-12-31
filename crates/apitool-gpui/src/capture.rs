@@ -977,6 +977,7 @@ impl ApiWindow {
             {
                 let path = path.display().to_string();
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.wb.ws.picked(&path);
                     this.edit_rules(
                         |rules| {
                             if let Some(Act::MapLocal(file)) = rules.get_mut(ix).map(|r| &mut r.act)

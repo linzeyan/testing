@@ -31,6 +31,8 @@ pub enum Msg {
     /// An update was installed, or why not.
     Installed(crate::update::Release, Result<(), String>),
     Synced(Result<crate::sync::Outcome, String>),
+    /// A send waits to hear whether its files may go.
+    Upload(crate::uploads::Ask),
 }
 
 pub struct Pending {

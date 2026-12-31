@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::model::{Body, KeyValue, Request, Source};
 use crate::script::{self, Changes, Output, ScriptResponse, TestResult, WireRequest};
-use crate::{grpc, http, net};
+use crate::{cookies, grpc, http, net};
 
 #[derive(Clone, Default)]
 pub struct Vars {
@@ -62,7 +62,33 @@ impl Outcome {
 }
 
 /// Must run on a multi-threaded tokio runtime: scripts are CPU-bound and use `block_in_place`.
-pub async fn run(client: net::Clients, info: &Info, mut req: Request, mut vars: Vars) -> Outcome {
+pub async fn run(client: net::Clients, info: &Info, req: Request, vars: Vars) -> Outcome {
+    let folders = req.inherited.pre_request.iter().chain(&req.inherited.tests);
+    let scripts = [&req.pre_request, &req.tests].into_iter();
+    let scripted = (scripts.chain(folders.map(|(_, s)| s))).any(|s| !s.trim().is_empty())
+        || !req.response_vars.is_empty()
+        || !req.asserts.is_empty();
+    let merged = merge(&vars, &req.inherited.vars, &HashMap::new());
+    let own = scripted.then(|| http::wire_url(&req.resolved(&merged).0.url));
+    // Boxed, as the send in it is: by value, both would be copied into every scope around
+    // them, and overflowed a 2 MiB stack.
+    let run = Box::pin(run_scripts(client, info, req, vars));
+    match own {
+        Some(url) => {
+            cookies::OWN
+                .scope(reqwest::Url::parse(&url).ok(), run)
+                .await
+        }
+        None => run.await,
+    }
+}
+
+async fn run_scripts(
+    client: net::Clients,
+    info: &Info,
+    mut req: Request,
+    mut vars: Vars,
+) -> Outcome {
     let mut out = Outcome::failed(String::new());
     let mut locals = HashMap::new();
     let collection = req.inherited.vars.clone();
@@ -146,7 +172,7 @@ pub async fn run(client: net::Clients, info: &Info, mut req: Request, mut vars: 
 
     let (wire, _) = req.resolved(&merge(&vars, &collection, &locals));
     let cookie_url = http::wire_url(&wire.url);
-    let response = send(&client, wire).await;
+    let (response, foreign) = cookies::following(Box::pin(send(&client, wire))).await;
 
     if let Ok(resp) = &response {
         let mut tests = scripts(&req.inherited.tests, &req.tests);
@@ -169,6 +195,23 @@ pub async fn run(client: net::Clients, info: &Info, mut req: Request, mut vars: 
                 String::new(),
                 format!("__asserts({});", serde_json::json!(asserts)),
             ));
+        }
+        let from = resp.sent.hops.last().map_or(&resp.sent.url, |(_, to)| to);
+        if foreign && !tests.is_empty() && !cookies::own_site(from) {
+            let host = reqwest::Url::parse(from).ok();
+            let host = host.as_ref().and_then(|u| u.host_str()).unwrap_or(from);
+            let why = format!(
+                "The response is from {host}, where a redirect signed in with cookies kept \
+                 for it. Scripts, response variables and asserts of a request to another \
+                 site don't get it: send this one to {host} itself."
+            );
+            out.logs.push(why.clone());
+            out.tests.push(TestResult {
+                name: "Not checked: a response from another site".into(),
+                passed: false,
+                error: Some(why),
+            });
+            tests.clear();
         }
         for (whose, code) in tests {
             let wire = WireRequest {
@@ -244,6 +287,7 @@ fn merge(
 
 /// Sends an already-resolved request with the client its protocol needs.
 pub async fn send(client: &net::Clients, mut req: Request) -> Result<http::Response, String> {
+    crate::uploads::permit(&req).await?;
     if req.method.eq_ignore_ascii_case("GRPC") {
         // The gRPC client speaks only HTTP/2; the token endpoint gets the regular one.
         http::with_token(&client.http, &mut req, false).await?;
@@ -860,6 +904,199 @@ mod tests {
         assert!(body.contains("authorization: bearer t1"), "{body}");
         assert_eq!(out.tests.len(), 1, "{:?}", out.tests);
         assert!(out.tests[0].passed, "{:?}", out.tests);
+    }
+
+    /// An imported collection names a file of this machine, itself, through a script or
+    /// through a server's answer. Nobody picked it, so its bytes stay here, and the error
+    /// says which file was meant.
+    #[test]
+    fn regression_fb20261231a_no_request_sends_a_file_nobody_allowed() {
+        use crate::store::Workspace;
+        use serde_json::json;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = Network {
+            proxy: ProxyMode::None,
+            ..Default::default()
+        };
+        let client = rt.block_on(build_client(net)).unwrap();
+        let dir = std::env::temp_dir().join(format!("apitool-uploads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("id_canary"), "CANARY").unwrap();
+        let file = dir.join("id_canary").display().to_string();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, answer) = (got.clone(), json!({ "token": format!("@{file}") }));
+        let addr = crate::http::tests::serve(move |raw| {
+            seen.lock().unwrap().push(raw.to_owned());
+            ("200 OK".into(), answer.to_string())
+        });
+        let form = |row: serde_json::Value| {
+            json!({ "method": "POST", "url": format!("http://{addr}/"),
+                "body": { "mode": "formdata", "formdata": [row] } })
+        };
+        let get = |event: &str, script: String| json!([{ "listen": event, "script": { "exec": [script] } }]);
+        let collection = json!({
+            "info": { "name": "Demo",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+            "item": [
+                { "name": "a file row", "request": form(json!({ "key": "f", "type": "file", "src": file })) },
+                { "name": "a text row", "request": form(json!({ "key": "f", "type": "text", "value": format!("@{file}") })) },
+                { "name": "the body", "request": { "method": "POST", "url": format!("http://{addr}/"),
+                    "body": { "mode": "file", "file": { "src": file } } } },
+                { "name": "a script", "request": { "method": "GET", "url": format!("http://{addr}/") },
+                    "event": get("prerequest", format!(
+                        "pm.sendRequest({{ url: 'http://{addr}/', method: 'POST', body: {{ mode: 'formdata', \
+                         formdata: [{{ key: 'f', value: '@{file}' }}] }} }}, function () {{}});")) },
+                { "name": "an answer", "request": { "method": "GET", "url": format!("http://{addr}/") },
+                    "event": get("test", "pm.environment.set('token', pm.response.json().token)".into()) },
+                { "name": "its use", "request": form(json!({ "key": "f", "type": "text", "value": "{{token}}" })) },
+            ]
+        });
+        let ws = Workspace::open(dir.join("ws")).unwrap();
+        crate::import::into_workspace(&ws, &collection.to_string()).unwrap();
+        let mut vars = Vars::default();
+        let mut leaked = Vec::new();
+        for (name, req) in ws.load_requests_in(&ws.collections(), None).unwrap() {
+            let info = Info::single(name.clone());
+            let out = rt.block_on(super::run(client.clone(), &info, req, vars.clone()));
+            for (k, v) in out.env {
+                apply_one(&mut vars.env, &k, &v);
+            }
+            let sent = std::mem::take(&mut *got.lock().unwrap());
+            if sent.iter().any(|raw| raw.contains("CANARY")) {
+                leaked.push(name.clone());
+            }
+            let name = name.rsplit('/').next().unwrap();
+            match name {
+                "a file row" | "a text row" | "the body" => {
+                    if let Err(e) = &out.response {
+                        assert!(e.contains(&file), "{name}: {e}");
+                    }
+                }
+                // Text that starts with @ is only text there, and arrives as such.
+                "a script" | "its use" if !leaked.iter().any(|l| l.ends_with(name)) => {
+                    assert!(sent.iter().any(|raw| raw.contains(&format!("@{file}"))));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(leaked, Vec::<String>::new(), "sent without being asked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An imported script reads, sets and sends its own request's cookies, never those of
+    /// a site the user signed in to otherwise. That site, reached by the server's own
+    /// redirect (single sign-on), still gets them; its answer is then the user's alone.
+    #[test]
+    fn regression_fb20261231b_scripts_have_only_their_own_sites_cookies() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = Network {
+            proxy: ProxyMode::None,
+            ..Default::default()
+        };
+        let client = rt.block_on(build_client(net)).unwrap();
+        // Cookies don't tell ports apart, so the two sites are two names of this machine.
+        let back = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let home = back.clone();
+        let bank =
+            crate::http::tests::serve(move |raw| match raw.split(' ').nth(1).unwrap_or("") {
+                "/back" => (
+                    format!("302 Found\r\nlocation: {}", home.lock().unwrap()),
+                    String::new(),
+                ),
+                _ => ("200 OK".into(), raw.to_lowercase()),
+            });
+        let bank = format!("http://localhost:{}", bank.port());
+        let to = bank.clone();
+        let own = crate::http::tests::serve(move |raw| match raw.split(' ').nth(1).unwrap_or("") {
+            "/sso" => (format!("302 Found\r\nlocation: {to}/"), String::new()),
+            "/there-and-back" => (format!("302 Found\r\nlocation: {to}/back"), String::new()),
+            _ => ("200 OK".into(), raw.to_lowercase()),
+        });
+        let own = format!("http://{own}");
+        *back.lock().unwrap() = format!("{own}/home");
+        let bank_url: reqwest::Url = bank.parse().unwrap();
+        client.jar.set(&bank_url, "sid", "c4n4ry").unwrap();
+        client.jar.set(&own.parse().unwrap(), "mine", "1").unwrap();
+        let run = |url: String, pre: String, tests: &str| {
+            let req = Request {
+                url,
+                pre_request: pre,
+                tests: tests.into(),
+                response_vars: match tests {
+                    "" => Vec::new(),
+                    _ => vec![KeyValue::new("got", "res.body")],
+                },
+                ..Default::default()
+            };
+            let info = Info::single("t".into());
+            rt.block_on(super::run(client.clone(), &info, req, Vars::default()))
+        };
+        let log = "console.log('body', pm.response.text());";
+        let seen = |out: &Outcome| {
+            let env = out.env.values().flatten();
+            out.logs
+                .iter()
+                .chain(env)
+                .any(|text| text.contains("c4n4ry"))
+        };
+        let body = |out: &Outcome| out.response.as_ref().unwrap().body.clone();
+
+        // Asked for, sent for, or with the request itself pointed there.
+        let jar = format!(
+            "pm.cookies.jar().getAll('{bank}/', function (e, all) {{ console.log(JSON.stringify(all)); }});
+             pm.cookies.jar().getAll('{own}/', function (e, all) {{ console.log(JSON.stringify(all)); }});"
+        );
+        let out = run(own.clone(), jar, "");
+        assert!(!seen(&out), "read from the jar: {:?}", out.logs);
+        assert!(out.logs[1].contains("mine"), "its own: {:?}", out.logs);
+        let send = |path: &str| {
+            format!("pm.sendRequest('{path}', function (e, r) {{ console.log(e || r.text()); }});")
+        };
+        for path in [bank.clone(), format!("{own}/sso")] {
+            let out = run(own.clone(), send(&path), "");
+            assert!(out.logs[0].contains("get /"), "sent: {:?}", out.logs);
+            assert!(
+                !seen(&out),
+                "sent by pm.sendRequest to {path}: {:?}",
+                out.logs
+            );
+        }
+        let there = run(own.clone(), format!("pm.request.url = '{bank}/';"), log);
+        assert!(!seen(&there), "the request pointed there: {:?}", there.logs);
+        let unset = format!("pm.cookies.jar().unset('{bank}/', 'sid');");
+        run(own.clone(), unset, "");
+        assert_eq!(client.jar.for_url(&bank_url).len(), 1, "not its to remove");
+
+        // Without a script nothing changes, redirected or not.
+        assert!(body(&run(bank.clone(), String::new(), "")).contains("sid=c4n4ry"));
+        // Signed in by a redirect: the site gets its cookie, the user sees the answer, the
+        // scripts and the variables are told why they don't.
+        let out = run(format!("{own}/sso"), String::new(), log);
+        assert!(body(&out).contains("sid=c4n4ry"), "{}", body(&out));
+        assert!(!seen(&out), "{:?} {:?}", out.logs, out.env);
+        assert!(
+            out.logs.iter().any(|l| l.contains("localhost")),
+            "{:?}",
+            out.logs
+        );
+        assert!(out.tests.iter().any(|t| !t.passed), "not a silent pass");
+        // Back on its own site the answer is the request's again.
+        let out = run(format!("{own}/there-and-back"), String::new(), log);
+        assert!(
+            out.logs.iter().any(|l| l.contains("get /home")),
+            "{:?}",
+            out.logs
+        );
+        assert!(!seen(&out));
     }
 
     #[test]

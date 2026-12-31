@@ -98,7 +98,7 @@ impl<I, U> Workbench<I, U> {
         let dir = store::cache_dir();
         let path = dir.join(format!("apitool-response.{ext}"));
         let body = view.head.bytes.as_deref().unwrap_or(view.raw().as_bytes());
-        let opened = (std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, body)))
+        let opened = (store::create_dir(&dir).and_then(|()| std::fs::write(&path, body)))
             .map_err(|e| e.to_string())
             .and_then(|()| crate::auth::open_browser(&path.display().to_string()));
         if let Err(e) = opened {
@@ -219,6 +219,10 @@ impl<I, U> Workbench<I, U> {
             "request": open.map(|o| &o.draft),
             "environment": self.active_env,
             "sending": open.is_some_and(|o| self.pending.iter().any(|p| p.path == o.path)),
+            "asking_to_upload": match &self.dialog {
+                Some(Dialog::Upload(ask)) => json!({ "host": ask.host, "files": ask.files }),
+                _ => Value::Null,
+            },
             "response": response,
             "stream": stream,
         })

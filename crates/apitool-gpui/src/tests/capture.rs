@@ -559,6 +559,25 @@ fn a_rule_from_the_pane_applies_and_is_kept(cx: &mut TestAppContext) {
     assert_eq!(kept[0].url, "/items");
 }
 
+/// A Map Local's file on a share, chosen with its folder button, is one the capture may
+/// read, now and after a restart.
+#[gpui_kit::test]
+fn regression_fb20261231h_a_map_local_on_a_share_is_picked(cx: &mut TestAppContext) {
+    let (handle, view) = open(empty("capture-share"), cx);
+    open_capture(handle, cx);
+    click("capture-rules", handle, cx);
+    click("rule-add", handle, cx);
+    click_id(("rule-browse", 0usize), handle, cx);
+    let file = r"\\gpui-map.test\share\a.json";
+    cx.simulate_path_prompt_response(|_| Some(vec![file.into()]));
+    settle(handle, cx);
+    let (rules, kept) = view.read_with(cx, |v, _| {
+        (v.wb.ws.load_capture_rules(), v.wb.ws.load_uploads())
+    });
+    assert!(rules.contains("gpui-map.test"), "{rules}");
+    assert!(kept.contains("gpui-map.test"), "{kept}");
+}
+
 /// A failure says why in the bar, as Postman's does: the chain's last cause is the
 /// one to act on. And the load test has its own way back to the response.
 #[gpui_kit::test]

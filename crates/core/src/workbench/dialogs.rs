@@ -120,6 +120,9 @@ pub enum Dialog {
         values: Vec<(String, String)>,
         download: Option<PathBuf>,
     },
+    /// A request names files nobody picked here: may that host have them? Closed any
+    /// other way than by Allow, it isn't sent.
+    Upload(crate::uploads::Ask),
     /// Ctrl+/: the empty response pane's list, for when a response hides it.
     Shortcuts,
 }

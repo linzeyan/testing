@@ -127,7 +127,15 @@ impl Render for DocsForm {
                             .child(t("Nothing written yet.")),
                     )
                 })
-                .child(TextView::markdown(self.id("markdown"), text).selectable(true))
+                .child(
+                    TextView::markdown(self.id("markdown"), text)
+                        .selectable(true)
+                        .on_link_click(|url, event, _, cx| {
+                            if !event.is_right_click() && apitool_core::auth::link_opens(url) {
+                                cx.open_url(url);
+                            }
+                        }),
+                )
                 .into_any_element(),
             false => Textarea::new(&self.text)
                 .flex_1()

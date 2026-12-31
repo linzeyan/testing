@@ -4,7 +4,7 @@
 use apitool_core::script;
 use apitool_core::{
     auth, capture, codegen, conns, graphql, grpc, hawk, http, i18n, jwt, logfile, model, nats, net,
-    oauth1, runner, store, stream, sync, update, workbench,
+    oauth1, runner, store, stream, sync, update, uploads, workbench,
 };
 
 pub mod app;

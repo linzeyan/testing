@@ -8,8 +8,13 @@ pub const PREFIX: &str = "sealed:";
 
 /// `plain` as stored: sealed where the OS can, else as it is.
 pub fn seal(plain: &str) -> Result<String, String> {
+    seal_for("", plain)
+}
+
+/// As `seal`; only `open_own` opens it, with the same `purpose`.
+pub fn seal_for(purpose: &str, plain: &str) -> Result<String, String> {
     use base64::Engine as _;
-    match os::seal(plain.as_bytes())? {
+    match os::seal(plain.as_bytes(), purpose.as_bytes())? {
         Some(blob) => Ok(format!(
             "{PREFIX}{}",
             base64::engine::general_purpose::STANDARD.encode(blob)
@@ -20,13 +25,27 @@ pub fn seal(plain: &str) -> Result<String, String> {
 
 /// What `seal` stored; plain text (from before sealing, or another OS) passes through.
 pub fn open(stored: &str) -> Result<String, String> {
+    match stored.strip_prefix(PREFIX) {
+        Some(b64) => unsealed(b64, ""),
+        None => Ok(stored.to_owned()),
+    }
+}
+
+/// What `seal_for` stored for `purpose` on this computer. Where the OS seals, plain text is
+/// somebody else's and an error.
+pub fn open_own(purpose: &str, stored: &str) -> Result<String, String> {
+    match stored.strip_prefix(PREFIX) {
+        Some(b64) => unsealed(b64, purpose),
+        None if cfg!(any(windows, target_os = "macos")) => Err("it isn't sealed".into()),
+        None => Ok(stored.to_owned()),
+    }
+}
+
+fn unsealed(b64: &str, purpose: &str) -> Result<String, String> {
     use base64::Engine as _;
-    let Some(b64) = stored.strip_prefix(PREFIX) else {
-        return Ok(stored.to_owned());
-    };
     let blob =
         (base64::engine::general_purpose::STANDARD.decode(b64)).map_err(|e| e.to_string())?;
-    let plain = os::open(&blob)?;
+    let plain = os::open(&blob, purpose.as_bytes())?;
     String::from_utf8(plain).map_err(|e| e.to_string())
 }
 
@@ -39,31 +58,40 @@ mod os {
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
 
-    pub fn seal(plain: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        dpapi(plain, true).map(Some)
+    pub fn seal(plain: &[u8], purpose: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        dpapi(plain, purpose, true).map(Some)
     }
 
-    pub fn open(blob: &[u8]) -> Result<Vec<u8>, String> {
-        dpapi(blob, false).map_err(|e| format!("{e} (sealed by another Windows user or machine?)"))
+    pub fn open(blob: &[u8], purpose: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi(blob, purpose, false)
+            .map_err(|e| format!("{e} (sealed by another Windows user or machine?)"))
     }
 
-    fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: u32::try_from(data.len()).map_err(|e| e.to_string())?,
-            pbData: data.as_ptr().cast_mut(),
+    fn dpapi(data: &[u8], purpose: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        let blob = |data: &[u8]| {
+            Ok::<_, String>(CRYPT_INTEGER_BLOB {
+                cbData: u32::try_from(data.len()).map_err(|e| e.to_string())?,
+                pbData: data.as_ptr().cast_mut(),
+            })
+        };
+        let (input, entropy) = (blob(data)?, blob(purpose)?);
+        let entropy = match purpose {
+            [] => null(),
+            _ => &raw const entropy,
         };
         let mut out = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: null_mut(),
         };
-        // SAFETY: `input` points at `data` for the call, which only reads it; `out` is
-        // filled by the OS with a LocalAlloc'd buffer, copied and freed below.
+        // SAFETY: `input` and `entropy` point at `data` and `purpose` for the call, which
+        // only reads them; `out` is filled by the OS with a LocalAlloc'd buffer, copied and
+        // freed below.
         let ok = unsafe {
             match protect {
                 true => CryptProtectData(
                     &input,
                     null(),
-                    null(),
+                    entropy,
                     null(),
                     null(),
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -72,7 +100,7 @@ mod os {
                 false => CryptUnprotectData(
                     &input,
                     null_mut(),
-                    null(),
+                    entropy,
                     null(),
                     null(),
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -101,21 +129,21 @@ mod os {
     /// can be unlocked and tried again.
     static KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
-    pub fn seal(plain: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub fn seal(plain: &[u8], purpose: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let key = cipher()?;
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let mut sealed = plain.to_vec();
         (key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
-            Aad::empty(),
+            Aad::from(purpose),
             &mut sealed,
         ))
         .map_err(|_| "sealing failed".to_owned())?;
         Ok(Some([&nonce[..], &sealed].concat()))
     }
 
-    pub fn open(blob: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn open(blob: &[u8], purpose: &[u8]) -> Result<Vec<u8>, String> {
         let key = cipher()?;
         if blob.len() < NONCE_LEN {
             return Err("sealed value is cut short".into());
@@ -123,7 +151,7 @@ mod os {
         let (nonce, sealed) = blob.split_at(NONCE_LEN);
         let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| "bad nonce")?;
         let mut sealed = sealed.to_vec();
-        let plain = (key.open_in_place(nonce, Aad::empty(), &mut sealed)).map_err(|_| {
+        let plain = (key.open_in_place(nonce, Aad::from(purpose), &mut sealed)).map_err(|_| {
             "the keychain's apitool key doesn't open it (sealed on another Mac or user?)".to_owned()
         })?;
         Ok(plain.to_vec())
@@ -205,11 +233,11 @@ mod os {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod os {
-    pub fn seal(_: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub fn seal(_: &[u8], _: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
 
-    pub fn open(_: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn open(_: &[u8], _: &[u8]) -> Result<Vec<u8>, String> {
         Err("sealed on Windows or macOS; this system can't open it".into())
     }
 }
@@ -233,6 +261,14 @@ mod tests {
         assert_eq!(open(&stored).unwrap(), plain);
         // From before sealing, read as it is.
         assert_eq!(open(plain).unwrap(), plain);
+        let own = seal_for("a", plain).unwrap();
+        assert_eq!(open_own("a", &own).unwrap(), plain);
+        // Sealed for something else, or not at all where the OS seals.
+        for (purpose, theirs) in [("b", own.as_str()), ("a", stored.as_str()), ("a", plain)] {
+            let seals = cfg!(any(windows, target_os = "macos"));
+            assert_eq!(open_own(purpose, theirs).is_err(), seals, "{theirs}");
+        }
+        assert_eq!(open(&own).is_err(), own.starts_with(PREFIX));
         // Tampered or foreign: an error, not garbage or nothing.
         if let Some(b64) = stored.strip_prefix(PREFIX) {
             use base64::Engine as _;

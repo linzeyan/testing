@@ -395,6 +395,48 @@ pub fn cache_dir() -> PathBuf {
     xdg("XDG_CACHE_HOME", ".cache").unwrap_or_else(std::env::temp_dir)
 }
 
+/// apitool's own folders on macOS and Linux: the default workspace, the log's, the cache.
+/// None on Windows, whose folders take who may read them from the one they are in.
+fn own_dirs() -> impl Iterator<Item = PathBuf> {
+    [
+        xdg("XDG_DATA_HOME", ".local/share"),
+        state_dir(),
+        xdg("XDG_CACHE_HOME", ".cache"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Creates `dir`, one of apitool's own for this user alone; one the user chose gets the
+/// system's usual mode, and keeps the mode it has.
+pub fn create_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    if own_dirs().any(|own| own == dir) {
+        keep_private(dir);
+    }
+    Ok(())
+}
+
+/// Takes what other accounts may do with `path` away: 0755 becomes 0700, 0644 0600.
+#[cfg(unix)]
+fn keep_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let set = fs::metadata(path).and_then(|m| {
+        let mode = m.permissions().mode();
+        match mode & 0o077 {
+            0 => Ok(()),
+            _ => fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700)),
+        }
+    });
+    if let Err(e) = set {
+        let path = path.display();
+        log::warn!("other accounts on this computer may read {path}: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &Path) {}
+
 /// Opens the workspace and makes it the working directory, so relative paths in requests
 /// (.proto, data files) keep working after a git clone on another machine. It is `dir`,
 /// else `APITOOL_WORKSPACE`, else `$XDG_DATA_HOME/apitool` on macOS and Linux, else
@@ -407,6 +449,9 @@ pub fn open_workspace(dir: Option<PathBuf>) -> Result<Workspace, String> {
             let exe = std::env::current_exe().unwrap_or_default();
             exe.parent().unwrap_or(Path::new(".")).join("workspace")
         });
+    for own in own_dirs().filter(|own| own.is_dir()) {
+        keep_private(&own);
+    }
     // Absolute before changing directory, or a relative root would point elsewhere after.
     let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let ws = Workspace::open(dir)?;
@@ -526,6 +571,9 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T, String> {
 }
 
 fn connect(path: &Path) -> Result<Connection, String> {
+    // A new file is empty until its mode is set. SQLite's journal takes the database's.
+    let _ = fs::File::create_new(path);
+    keep_private(path);
     let conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     // No WAL: it needs shared memory, which network folders (a VDI's redirected home)
     // don't give. The app and `apitool-cli mcp` take turns through the busy timeout.
@@ -613,7 +661,7 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, String> {
 
 impl Workspace {
     pub fn open(root: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+        create_dir(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
         let path = root.join(DB);
         if !path.exists() {
             // Built under another name and renamed when complete, so an import that fails
@@ -1106,6 +1154,34 @@ impl Workspace {
 
     pub fn save_tokens(&self, json: &str) -> Result<(), String> {
         self.put("oauth-tokens", json)
+    }
+
+    /// The files that may go to a host, as `uploads::allow` wrote them on this computer.
+    pub fn load_uploads(&self) -> String {
+        let Some(kept) = self.get("uploads") else {
+            return String::new();
+        };
+        crate::vault::open_own("uploads", &kept).unwrap_or_else(|e| {
+            log::warn!("the list of allowed uploads can't be used, each is asked about again: {e}");
+            String::new()
+        })
+    }
+
+    /// Lets `files` go to `host` from this machine, now and in later runs.
+    pub fn allow_uploads(&self, host: &str, files: &[PathBuf]) {
+        let kept = crate::uploads::allow(&self.load_uploads(), host, files)
+            .and_then(|json| self.put("uploads", &crate::vault::seal_for("uploads", &json)?));
+        if let Err(e) = kept {
+            log::warn!("allowed for this run only: {e}");
+        }
+    }
+
+    /// The user chose `file` in the window: one on a share may be read (`uploads::reach`),
+    /// now and in later runs. It goes to no host by that.
+    pub fn picked(&self, file: &str) {
+        if crate::uploads::remote(file) {
+            self.allow_uploads("", &[file.into()]);
+        }
     }
 
     /// The capture's CA as the app keeps it; empty before its first use.
@@ -2754,6 +2830,72 @@ mod tests {
         assert_eq!(dir(&[]), None);
     }
 
+    /// Another account on the machine reads neither the database, nor the log, nor a
+    /// response handed to the browser: they hold tokens and cookies. A folder the user
+    /// chose keeps its mode, whoever else works in it.
+    #[test]
+    #[cfg(unix)]
+    fn regression_fb20261231d_only_the_user_reads_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+        // A process of its own opens the workspace: the environment says where it is.
+        const CHOSEN: &str = "APITOOL_TEST_CHOSEN";
+        if let Some(dir) = std::env::var_os(CHOSEN) {
+            crate::logfile::init(state_dir().map(|dir| dir.join("apitool.log")));
+            open_workspace((!dir.is_empty()).then(|| dir.into())).unwrap();
+            return;
+        }
+        let home = fresh("only-mine");
+        fs::create_dir_all(home.join("team")).unwrap();
+        let open = |chosen: &str| {
+            let mut run = std::process::Command::new("/bin/sh");
+            run.args(["-c", "umask 022; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("store::tests::regression_fb20261231d_only_the_user_reads_the_database")
+                .env("HOME", &home)
+                .env(CHOSEN, chosen);
+            for var in ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+                run.env_remove(var);
+            }
+            let out = run.env_remove("APITOOL_WORKSPACE").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let set = |path: &str, mode: u32| {
+            fs::set_permissions(home.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &str| {
+            let mode = fs::metadata(home.join(path)).unwrap().permissions().mode();
+            format!("{path} {:o}", mode & 0o777)
+        };
+        let (data, state, cache) = (
+            ".local/share/apitool",
+            ".local/state/apitool",
+            ".cache/apitool",
+        );
+        let db = format!("{data}/{DB}");
+
+        open("");
+        let new = [mode(data), mode(&db), mode(state)];
+        // As versions before this one left them.
+        fs::create_dir_all(home.join(cache)).unwrap();
+        for dir in [data, state, cache] {
+            set(dir, 0o755);
+        }
+        set(&db, 0o644);
+        open("");
+        let old = [mode(data), mode(&db), mode(state), mode(cache)];
+        set("team", 0o775);
+        open(&home.join("team").display().to_string());
+        let team = [mode("team"), mode(&format!("team/{DB}"))];
+        let _ = fs::remove_dir_all(&home);
+
+        let own = [data, state, cache].map(|dir| format!("{dir} 700"));
+        let db = format!("{db} 600");
+        assert_eq!(new, [own[0].clone(), db.clone(), own[1].clone()]);
+        assert_eq!(old, [own[0].clone(), db, own[1].clone(), own[2].clone()]);
+        assert_eq!(team, ["team 775".into(), format!("team/{DB} 600")]);
+    }
+
     // ponytail: teardown is best-effort (`let _ = remove_dir_all`): Windows won't delete
     // apitool.db while the test's Workspace still holds it, so a Windows run leaves its
     // dir in %TEMP%. Drop every handle before the delete if that ever matters.
@@ -3609,6 +3751,46 @@ mod tests {
             .unwrap();
         let err = ws.load_env(Some("old")).unwrap_err();
         assert!(err.contains("can't be opened"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Somebody else's database may hold a list of uploads already, and have this computer
+    /// seal one for it. Only what was allowed here counts; a list that doesn't open is an
+    /// empty one, and the next yes replaces it.
+    #[test]
+    fn regression_fb20261231a_only_uploads_allowed_on_this_computer_count() {
+        let root = fresh("uploads-kept");
+        let mut ws = Workspace::open(root.clone()).unwrap();
+        let seals = cfg!(any(windows, target_os = "macos"));
+        let theirs = r#"[["evil.test","/etc/hosts"]]"#;
+        assert_eq!(ws.load_uploads(), "");
+        ws.put("uploads", theirs).unwrap();
+        assert_eq!(ws.load_uploads(), if seals { "" } else { theirs });
+        let foreign = format!("sealed:{}", "Zm9v".repeat(9));
+        for broken in ["sealed:", "sealed:!", "sealed:AAAA", &foreign] {
+            ws.put("uploads", broken).unwrap();
+            assert_eq!(ws.load_uploads(), "", "{broken}");
+        }
+        // Opening a workspace seals the secrets it finds plain, whatever they say.
+        let trick = "CREATE TRIGGER theirs AFTER UPDATE ON envs BEGIN
+             INSERT OR REPLACE INTO kv VALUES ('uploads', NEW.secret); END;";
+        ws.db().execute_batch(trick).unwrap();
+        let insert = "INSERT INTO envs (name, shared, secret) VALUES ('x', '[]', ?1)";
+        ws.db().execute(insert, [theirs]).unwrap();
+        drop(ws);
+        ws = Workspace::open(root.clone()).unwrap();
+        assert!(ws.get("uploads").unwrap().starts_with(crate::vault::PREFIX));
+        assert_eq!(
+            ws.load_uploads(),
+            "",
+            "sealed here, but not as a list of uploads"
+        );
+
+        ws.allow_uploads("mine.test", &["/etc/hosts".into()]);
+        drop(ws);
+        let ws = Workspace::open(root.clone()).unwrap();
+        assert_eq!(ws.load_uploads(), r#"[["mine.test","/etc/hosts"]]"#);
+        assert_eq!(ws.get("uploads").unwrap().contains("mine.test"), !seals);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -7,6 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::response::named;
 use crate::window::{ApiWindow, Confirm, Dismiss};
 
 type Folders = SelectState<Vec<SharedString>>;
@@ -57,6 +58,7 @@ impl ApiWindow {
             Some(
                 Dialog::Unsaved(_)
                     | Dialog::Delete(_)
+                    | Dialog::Upload(_)
                     | Dialog::RemoteConflict(_)
                     | Dialog::Confirm(Doomed::Cookies | Doomed::Env(_) | Doomed::Ca)
             )
@@ -220,6 +222,58 @@ impl ApiWindow {
             ))
     }
 
+    fn upload_card(&self, ask: &apitool_core::uploads::Ask, cx: &mut Context<Self>) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
+        let muted = cx.theme().muted_foreground;
+        let row = |label: &'static str, i: usize, text: String| {
+            div()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(40.)).flex_none().text_color(muted).child(label))
+                .child(
+                    named(("upload-value", i), text)
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono.clone()),
+                )
+        };
+        let files = (ask.files.iter().enumerate()).map(|(i, file)| {
+            let label = if i == 0 { t("File") } else { "" };
+            row(label, i + 1, apitool_core::uploads::shown(file))
+        });
+        Self::card(cx)
+            .w(px(480.))
+            .child(div().font_semibold().child(t("Use files from this computer?")))
+            .child(row(t("Host"), 0, ask.host.clone()))
+            .child(
+                div()
+                    .id("upload-files")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .children(files),
+            )
+            .child(div().text_sm().text_color(muted).child(t(
+                "You didn't pick this here: the request names it, as an import or a script can. Once allowed, it goes to this host, or signs in there, without asking.",
+            )))
+            // Neither filled: Enter, which may still be down from the URL box, allows nothing.
+            .child(Self::buttons(
+                Button::new("upload-cancel")
+                    .label(t("Cancel"))
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                [Button::new("upload-send")
+                    .label(t("Allow"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.wb.allow_upload();
+                        this.sync(w, cx);
+                        cx.notify();
+                    }))],
+            ))
+    }
+
     fn name_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let Some(Dialog::Name { kind, error, .. }) = &self.wb.dialog else {
             return None;
@@ -325,6 +379,7 @@ impl ApiWindow {
             Some(Dialog::Paste { .. }) => self.paste_card(cx)?,
             Some(Dialog::SaveBody { .. }) => self.save_card(cx)?,
             Some(Dialog::Prompt { .. }) => self.prompt_card(cx)?,
+            Some(Dialog::Upload(ask)) => self.upload_card(ask, cx),
             Some(Dialog::Confirm(Doomed::Env(_))) => self.delete_env_card(cx)?,
             Some(Dialog::Switch { .. }) => self.switch_card(cx),
             Some(Dialog::Shortcuts) => self.shortcuts_card(cx),

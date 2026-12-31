@@ -713,6 +713,9 @@ async fn forward(req: Request<Incoming>, p: &Proxy) -> Response<Body> {
         rate: pace.1,
     };
     if let Some(path) = local {
+        if let Err(e) = crate::uploads::reach(&path) {
+            return fail(e);
+        }
         let body = match tokio::fs::read(&path).await {
             Ok(body) => body,
             Err(e) => return fail(format!("{path}: {e}")),
@@ -2004,6 +2007,37 @@ mod tests {
         for miss in ["", "  ", "/v2/", "*/users/*/posts", "full*v1"] {
             assert!(!matches(miss, url), "{miss}");
         }
+    }
+
+    /// The rules come with the workspace's database, so whose file on a share a Map Local
+    /// answers with is its user's to pick.
+    #[test]
+    fn regression_fb20261231h_a_map_local_reaches_no_share() {
+        let rt = runtime();
+        let on = |url: &str, file: &str| Rule {
+            on: true,
+            url: url.into(),
+            act: Act::MapLocal(file.into()),
+        };
+        let controls = Controls {
+            rules: Mutex::new(vec![
+                on("/theirs", r"\\map.test\share\a.json"),
+                on("/picked", r"\\picked-map.test\share\a.json"),
+            ]),
+            ..Default::default()
+        };
+        crate::uploads::allow("", "", &[r"\\picked-map.test\share\a.json".into()]).unwrap();
+        let (addr, _) = proxy_with(&rt, direct(), controls);
+        let app = through(addr);
+        let get = |path: &str| {
+            let sent = app.get(format!("http://127.0.0.1:1{path}")).send();
+            rt.block_on(async { sent.await.unwrap().text().await.unwrap() })
+        };
+        let theirs = get("/theirs");
+        assert!(theirs.contains("only used once it's picked"), "{theirs}");
+        let picked = get("/picked");
+        assert!(picked.contains("picked-map.test"), "{picked}");
+        assert!(!picked.contains("only used once"), "{picked}");
     }
 
     /// Proxyman's tools as rules: a Map Local answers from its file and never reaches the

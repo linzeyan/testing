@@ -2,6 +2,7 @@
 //! (redirect hops included) and sent back to matching URLs. A request with its own Cookie
 //! header sends only that.
 
+use std::cell::Cell;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use cookie_store::{CookieStore, RawCookie};
@@ -10,6 +11,40 @@ use reqwest::header::HeaderValue;
 
 #[derive(Default)]
 pub struct Jar(RwLock<CookieStore>);
+
+tokio::task_local! {
+    /// The site of the request whose scripts run, as it was before any of them: they read,
+    /// set, remove and send only the cookies that site would be sent. None: no site, no
+    /// cookies. Not set for a request without scripts.
+    pub static OWN: Option<Url>;
+    /// Around the request itself, not what its scripts send: whether a redirect took
+    /// cookies along that are out of its scripts' reach.
+    static FOREIGN: Cell<bool>;
+}
+
+fn within_reach(c: &cookie_store::Cookie) -> bool {
+    OWN.try_with(|own| own.as_ref().is_some_and(|o| c.domain.matches(o)))
+        .unwrap_or(true)
+}
+
+/// Whether `url` is on `OWN`'s host or one under it, which whoever has that host can run.
+pub fn own_site(url: &str) -> bool {
+    let url = Url::parse(url).ok();
+    let host = url.as_ref().and_then(Url::host_str).unwrap_or_default();
+    OWN.try_with(|own| {
+        let own = own.as_ref().and_then(Url::host_str).unwrap_or_default();
+        let under = host.strip_suffix(own).is_some_and(|sub| sub.ends_with('.'));
+        !own.is_empty() && (host == own || under)
+    })
+    .unwrap_or(true)
+}
+
+/// Runs `send`, where a redirect by the server takes the cookies of the site it goes to
+/// along, as in a browser; also whether any of those were out of the scripts' reach.
+pub async fn following<F: Future>(send: F) -> (F::Output, bool) {
+    let send = async { (send.await, FOREIGN.with(Cell::get)) };
+    FOREIGN.scope(Cell::new(false), send).await
+}
 
 /// One cookie as the manager lists it.
 #[derive(Clone)]
@@ -104,8 +139,9 @@ impl Jar {
 
     /// What a request to `url` would send, as (name, value).
     pub fn for_url(&self, url: &Url) -> Vec<(String, String)> {
-        (self.read().get_request_values(url))
-            .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        (self.read().matches(url).into_iter())
+            .filter(|c| within_reach(c))
+            .map(|c| (c.name().to_owned(), c.value().to_owned()))
             .collect()
     }
 
@@ -113,6 +149,11 @@ impl Jar {
     pub fn set(&self, url: &Url, name: &str, value: &str) -> Result<(), String> {
         let cookie = RawCookie::parse(format!("{name}={value}"))
             .map_err(|e| format!("cookie {name}: {e}"))?;
+        let own =
+            |own: &Option<Url>| (own.as_ref()).is_some_and(|o| o.host_str() == url.host_str());
+        if !OWN.try_with(own).unwrap_or(true) {
+            return Err(format!("cookie {name}: {url} isn't the request's own site"));
+        }
         (self.write().insert_raw(&cookie, url))
             .map(drop)
             .map_err(|e| format!("cookie {name}: {e}"))
@@ -122,7 +163,7 @@ impl Jar {
     pub fn unset(&self, url: &Url, name: Option<&str>) {
         let mut store = self.write();
         let doomed: Vec<(String, String, String)> = (store.matches(url).into_iter())
-            .filter(|c| name.is_none_or(|n| c.name() == n))
+            .filter(|c| within_reach(c) && name.is_none_or(|n| c.name() == n))
             .map(|c| {
                 (
                     String::from(&c.domain),
@@ -170,10 +211,18 @@ impl reqwest::cookie::CookieStore for Jar {
     }
 
     fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        let pairs: Vec<String> = self
-            .read()
-            .get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}"))
+        let store = self.read();
+        let all = store.matches(url);
+        let redirected = FOREIGN.try_with(|foreign| {
+            let mut hops = 0;
+            crate::http::trace(|t| hops = t.hops.len());
+            foreign.set(foreign.get() || hops > 0 && all.iter().any(|c| !within_reach(c)));
+            hops > 0
+        });
+        let redirected = redirected.unwrap_or(false);
+        let pairs: Vec<String> = (all.into_iter())
+            .filter(|c| redirected || within_reach(c))
+            .map(|c| format!("{}={}", c.name(), c.value()))
             .collect();
         if pairs.is_empty() {
             return None;
@@ -190,6 +239,28 @@ impl reqwest::cookie::CookieStore for Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whose answer a script may read: its own host's and what is under it, not its
+    /// parent's (`someone.pages.test` is anybody) nor one that only looks alike.
+    #[tokio::test]
+    async fn regression_fb20261231b_a_site_is_its_host_and_what_is_under_it() {
+        let own = |own: &str, url: &'static str| {
+            let own = Url::parse(own).ok();
+            async move { OWN.scope(own, async { own_site(url) }).await }
+        };
+        assert!(own("https://a.test/x", "http://a.test:8080/y").await);
+        assert!(own("https://a.test/", "https://www.a.test/").await);
+        for other in [
+            "https://test/",
+            "https://b.a.test.evil.test/",
+            "https://nota.test/",
+            "https://evil.test/a.test",
+        ] {
+            assert!(!own("https://a.test/", other).await, "{other}");
+        }
+        assert!(!own("not a url", "https://a.test/").await);
+        assert!(own_site("https://a.test/"), "no script, no limit");
+    }
 
     #[test]
     fn expired_cookies_are_not_carried_forever() {

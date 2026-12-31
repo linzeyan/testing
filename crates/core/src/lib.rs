@@ -46,6 +46,7 @@ mod stress_tests;
 pub mod sync;
 pub mod sysproxy;
 pub mod update;
+pub mod uploads;
 pub mod vault;
 pub mod workbench;
 pub mod xpath;

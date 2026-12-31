@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::http::error_chain;
+
 const LATEST: &str = "https://api.github.com/repos/linzeyan/testing/releases/latest";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const TARGET: &str = env!("APITOOL_TARGET");
@@ -128,7 +130,7 @@ pub async fn latest(client: &reqwest::Client, edition: Edition) -> Result<Releas
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| error_chain(&e))?;
     let status = response.status();
     let text = response.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -175,7 +177,7 @@ async fn download(client: &reqwest::Client, url: &str, to: &Path) -> Result<(), 
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("download: {e}"))?;
+        .map_err(|e| format!("download: {}", error_chain(&e)))?;
     let write = |e: std::io::Error| format!("{}: {e}", to.display());
     // In pieces: RAM is tight, and the archive is tens of MB.
     let mut file = std::fs::File::create(to).map_err(write)?;

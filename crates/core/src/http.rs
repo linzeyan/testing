@@ -220,9 +220,25 @@ pub fn wire_url(url: &str) -> String {
     }
 }
 
+/// A file as a body, and its size, for a path and the URL it goes to.
+type Upload = fn(&str, &str) -> Result<(reqwest::Body, u64), String>;
+
 /// Builds the wire request for an already-resolved `Request` (see `Request::resolved`).
 /// Shared by plain sends, SSE and WebSocket so all get the same auth/headers/proxy.
 pub fn build(client: &reqwest::Client, req: Request) -> Result<reqwest::RequestBuilder, String> {
+    build_with(client, req, |path, url| {
+        let file = crate::uploads::open(path, &crate::uploads::host(url)?)?;
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+        // Streamed from disk when the request is sent, not read into memory first.
+        Ok((tokio::fs::File::from_std(file).into(), len))
+    })
+}
+
+fn build_with(
+    client: &reqwest::Client,
+    req: Request,
+    upload: Upload,
+) -> Result<reqwest::RequestBuilder, String> {
     let method = wire_method(&req.method)?;
     let url = req.url.trim();
     if url.is_empty() {
@@ -237,7 +253,7 @@ pub fn build(client: &reqwest::Client, req: Request) -> Result<reqwest::RequestB
     };
     // The query lives in the URL itself (see `Request::url_from_params`); the params table is
     // only its editor, so it is not appended again here.
-    let mut b = client.request(method, url);
+    let mut b = client.request(method, &url);
     if req.settings.timeout_ms > 0 {
         b = b.timeout(Duration::from_millis(req.settings.timeout_ms));
     }
@@ -312,18 +328,16 @@ pub fn build(client: &reqwest::Client, req: Request) -> Result<reqwest::RequestB
         Body::Json { text } => typed(b, "application/json").body(text),
         Body::Text { text } => typed(b, "text/plain; charset=utf-8").body(text),
         Body::Form { fields } => b.form(&pairs(&fields)),
-        Body::Multipart { parts } => b.multipart(multipart(parts)?),
-        // Streamed like multipart files, so a large upload never sits in memory.
+        Body::Multipart { parts } => b.multipart(multipart(parts, &url, upload)?),
         Body::File { path } => {
             if path.trim().is_empty() {
                 return Err("Pick a file to send as the body".into());
             }
-            let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-            let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+            let (file, len) = upload(&path, &url)?;
             let mime = mime_guess::from_path(&path).first_or_octet_stream();
             typed(b, mime.as_ref())
                 .header(reqwest::header::CONTENT_LENGTH, len)
-                .body(tokio::fs::File::from_std(file))
+                .body(file)
         }
         body @ (Body::Base64 { .. } | Body::Hex { .. }) => {
             let bytes = body.typed_bytes().unwrap_or(Ok(Vec::new()))?;
@@ -351,23 +365,25 @@ pub fn build(client: &reqwest::Client, req: Request) -> Result<reqwest::RequestB
     Ok(reqwest::RequestBuilder::from_parts(client.clone(), wire))
 }
 
-/// Files are streamed from disk when the request is sent, not read into memory first.
-fn multipart(parts: Vec<KeyValue>) -> Result<reqwest::multipart::Form, String> {
+fn multipart(
+    parts: Vec<KeyValue>,
+    url: &str,
+    upload: Upload,
+) -> Result<reqwest::multipart::Form, String> {
     use reqwest::multipart::Part;
     let mut form = reqwest::multipart::Form::new();
     for p in parts {
-        let Some(path) = p.value.strip_prefix('@') else {
+        let Some(path) = p.upload() else {
             form = form.text(p.key, p.value);
             continue;
         };
-        let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+        let (file, len) = upload(path, url)?;
         let name = std::path::Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let part = Part::stream_with_length(tokio::fs::File::from_std(file), len)
+        let part = Part::stream_with_length(file, len)
             .file_name(name)
             .mime_str(mime.as_ref())
             .map_err(|e| error_chain(&e))?;
@@ -765,7 +781,10 @@ pub fn auto_headers(
         }
         _ => {}
     }
-    let Ok(wire) = build(&OFFLINE, req).and_then(|b| b.build().map_err(|e| error_chain(&e))) else {
+    let built = build_with(&OFFLINE, req, |path, _| {
+        Ok(("".into(), crate::uploads::look(path)?.len()))
+    });
+    let Ok(wire) = built.and_then(|b| b.build().map_err(|e| error_chain(&e))) else {
         return Vec::new();
     };
     let mut sent = Sent {
@@ -1242,6 +1261,12 @@ pub mod tests {
         assert_eq!(resp.sent.body.as_deref(), Some("{\"n\":1}"));
     }
 
+    /// As the user does in the window: `file` may go to the server at `url`.
+    fn let_go(url: &str, file: &std::path::Path) {
+        let host = url.split('/').next().unwrap();
+        crate::uploads::allow("", host, &[file.canonicalize().unwrap()]).unwrap();
+    }
+
     #[test]
     fn a_file_body_goes_out_as_its_bytes_typed_by_its_extension() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1258,6 +1283,7 @@ pub mod tests {
             },
             ..Default::default()
         };
+        let_go(&req.url, &path);
         let resp = rt.block_on(execute(client(&rt), req)).unwrap();
         std::fs::remove_file(&path).unwrap();
         let wire = resp.body.to_lowercase();
@@ -1536,6 +1562,45 @@ pub mod tests {
         assert!(value("authorization").starts_with("Digest"));
     }
 
+    /// Looking at the Headers tab of a request somebody else wrote reads nothing: the size
+    /// shown is there even for a file that can't be opened.
+    #[cfg(unix)]
+    #[test]
+    fn regression_fb20261231a_the_headers_tab_opens_no_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("apitool-shut-{}.png", std::process::id()));
+        std::fs::write(&path, "1234").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        for (body, len) in [
+            (
+                Body::File {
+                    path: path.display().to_string(),
+                },
+                4,
+            ),
+            (
+                Body::Multipart {
+                    parts: vec![KeyValue::new("f", format!("@{}", path.display()))],
+                },
+                // The boundary lines and the part's headers around the 4 bytes.
+                300,
+            ),
+        ] {
+            let req = Request {
+                method: "PUT".into(),
+                url: "http://x.test/a".into(),
+                body,
+                ..Default::default()
+            };
+            let (req, _) = req.resolved(&Default::default());
+            let auto = auto_headers(req, &[], &Default::default());
+            let shown = auto.iter().find(|(k, ..)| k == "content-length");
+            let shown: usize = shown.expect("a size").1.parse().unwrap();
+            assert!((len / 2..=len * 2).contains(&shown), "{shown} for {len}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn xml_is_indented_with_leaves_on_one_line() {
         let xml = r#"<?xml version="1.0"?><a x="1"><b>text</b><c/><d></d><!-- <no> --><e><f>1</f></e></a>"#;
@@ -1676,13 +1741,18 @@ pub mod tests {
             ..Default::default()
         };
         let client = rt.block_on(crate::net::build_client(net)).unwrap().http;
-        let upload = |value: String| Request {
-            method: "POST".into(),
-            url: echo_server(),
-            body: Body::Multipart {
-                parts: vec![KeyValue::new("doc", value), KeyValue::new("note", "hi")],
-            },
-            ..Default::default()
+        let url = echo_server();
+        let_go(&url, &file);
+        let upload = |value: String| {
+            let req = Request {
+                method: "POST".into(),
+                url: url.clone(),
+                body: Body::Multipart {
+                    parts: vec![KeyValue::new("doc", value), KeyValue::new("note", "hi")],
+                },
+                ..Default::default()
+            };
+            req.resolved(&Default::default()).0
         };
 
         let resp = rt.block_on(execute(

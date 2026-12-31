@@ -17,6 +17,8 @@ use crate::varfield::{self, Completing, var_field};
 
 pub enum KvEvent {
     Changed,
+    /// A row's file was chosen; `Changed` follows.
+    Picked(String),
 }
 
 struct Row {
@@ -414,6 +416,7 @@ impl KvTable {
         if let Some(row) = self.rows.get(ix) {
             let value = format!("@{path}");
             row.value.update(cx, |v, cx| v.set_value(value, window, cx));
+            cx.emit(KvEvent::Picked(path.to_owned()));
             cx.emit(KvEvent::Changed);
             cx.notify();
         }

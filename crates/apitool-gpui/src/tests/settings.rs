@@ -108,6 +108,58 @@ fn network_settings_take_effect_only_on_apply(cx: &mut TestAppContext) {
     assert_eq!(status, "Network settings not applied: closed without Apply");
 }
 
+/// A CA file on a share that came with the workspace's database is used once its user
+/// picks it, the same file too: nothing is left to Apply then.
+#[gpui_kit::test]
+fn regression_fb20261231h_a_ca_file_on_a_share_is_used_once_picked(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (ws, path) = workspace("settings-share", "http://127.0.0.1:1/");
+    let file = r"\\gpui-ca.test\share\ca.pem";
+    let mut state = ws.load_state();
+    state.network.ca_file = file.into();
+    ws.save_state(&state);
+    let (handle, view) = open(ws, cx);
+    show(&view, path, handle, cx);
+    let sent = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| v.wb.response = None);
+        settle(handle, cx);
+        click("send", handle, cx);
+        let done = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.wb.response.is_some());
+        for _ in 0..1500 {
+            settle(handle, cx);
+            if done(cx) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let error = |v: &ApiWindow| {
+            v.wb.response
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .err()
+                .cloned()
+        };
+        view.read_with(cx, |v, _| error(v)).unwrap()
+    };
+    let e = sent(cx);
+    assert!(e.contains("only used once it's picked"), "{e}");
+    press("secondary-,", handle, cx);
+    tab(1, handle, cx);
+    click_id(("ca-browse", 0usize), handle, cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![file.into()]));
+    settle(handle, cx);
+    click("settings-close", handle, cx);
+    let e = sent(cx);
+    assert!(
+        e.contains("gpui-ca.test") && !e.contains("only used once"),
+        "{e}"
+    );
+    let kept = view.read_with(cx, |v, _| v.wb.ws.load_uploads());
+    assert!(kept.contains("gpui-ca.test"), "{kept}");
+}
+
 /// A timeout out of range is said to be wrong, with what to type, and isn't applied:
 /// it used to be clamped to the nearest one without a word.
 #[gpui_kit::test]

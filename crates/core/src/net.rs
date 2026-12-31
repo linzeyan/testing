@@ -201,6 +201,8 @@ struct Variant {
     /// A Referer on the redirects reqwest follows.
     referer: bool,
     insecure: bool,
+    /// Checks certificates whatever the network settings say (`Clients::checked`).
+    strict: bool,
     cookies: bool,
     /// Which of `host_certs` to present; None is the default certificate.
     cert: Option<usize>,
@@ -225,6 +227,7 @@ impl From<&Settings> for Variant {
             redirects,
             referer: !(s.remove_referer && redirects.is_some()),
             insecure: !s.verify_tls,
+            strict: false,
             cookies: s.cookies,
             cert: None,
             no_tls12: s.disable_tls12,
@@ -268,6 +271,15 @@ impl Clients {
     pub fn for_settings(&self, s: &Settings, url: &str) -> Result<reqwest::Client, String> {
         let cert = self.variants.net.host_cert(url);
         self.variant(Variant { cert, ..s.into() })
+    }
+
+    /// The client for apitool's own connections (updates, sync): the same proxy and CA
+    /// file, the server's certificate always checked.
+    pub fn checked(&self) -> Result<reqwest::Client, String> {
+        self.variant(Variant {
+            strict: true,
+            ..Variant::from(&Settings::default())
+        })
     }
 
     /// The client for a WebSocket handshake to `url` (WebSocket, Socket.IO, GraphQL
@@ -440,7 +452,13 @@ pub async fn build_client_with_jar(
             )
         }
         ProxyMode::Pac => {
-            let pac = load_pac(net.pac_url.trim()).await?;
+            let at = net.pac_url.trim();
+            let file = reqwest::Url::parse(at)
+                .ok()
+                .filter(|u| u.scheme() == "file");
+            let share = file.and_then(|u| Some(format!("//{}{}", u.host_str()?, u.path())));
+            crate::uploads::reach(share.as_deref().unwrap_or(at))?;
+            let pac = load_pac(at).await?;
             (Some(pac_proxy(&pac)), Route::Pac(pac))
         }
     };
@@ -462,6 +480,7 @@ pub async fn build_client_with_jar(
     let ca = net.ca_file.trim();
     let mut certs = Vec::new();
     if !ca.is_empty() {
+        crate::uploads::reach(ca)?;
         let pem = std::fs::read(ca).map_err(|e| format!("CA file {ca}: {e}"))?;
         certs = reqwest::Certificate::from_pem_bundle(&pem)
             .map_err(|e| format!("CA file {ca}: {e}"))?;
@@ -481,7 +500,8 @@ pub async fn build_client_with_jar(
         .collect::<Result<Vec<_>, _>>()?;
     let picking = net.clone();
 
-    let build = move |v: Variant, jar: &Arc<crate::cookies::Jar>, ntlm: Option<Handshake>| {
+    let build = move |mut v: Variant, jar: &Arc<crate::cookies::Jar>, ntlm: Option<Handshake>| {
+        v.insecure = !v.strict && (net.insecure || v.insecure);
         // Replaces reqwest's own `*/*`; a request's Accept still wins over it.
         let accept = reqwest::header::HeaderValue::from_str(net.accept())
             .map_err(|_| format!("Accept {:?}: not a valid header value", net.accept()))?;
@@ -492,7 +512,7 @@ pub async fn build_client_with_jar(
                 .default_headers([(reqwest::header::ACCEPT, accept)].into_iter().collect())
                 .timeout(wait),
         }
-        .tls_danger_accept_invalid_certs(net.insecure || v.insecure)
+        .tls_danger_accept_invalid_certs(v.insecure)
         .redirect(match v.redirects {
             // `Policy::limited`, plus noting each hop for the Timeline.
             Some(n) => reqwest::redirect::Policy::custom(move |attempt| {
@@ -614,8 +634,7 @@ fn custom_tls(net: &Network, v: &Variant) -> Result<rustls::ClientConfig, String
         cipher_suites: suites,
         ..provider()
     };
-    let insecure = net.insecure || v.insecure;
-    let mut tls = crate::mqtt::tls_config(net, cert, insecure, provider, &versions)?;
+    let mut tls = crate::mqtt::tls_config(net, cert, v.insecure, provider, &versions)?;
     tls.alpn_protocols = match v.version {
         HttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         HttpVersion::Http1 => vec![b"http/1.1".to_vec()],
@@ -714,6 +733,7 @@ fn load_identity(path: &Path, password: &str) -> Result<reqwest::Identity, Strin
 /// and for MQTT's own TLS.
 pub fn identity_pem(path: &Path, password: &str) -> Result<Vec<u8>, String> {
     let shown = path.display();
+    crate::uploads::reach(&path.to_string_lossy())?;
     let data = std::fs::read(path).map_err(|e| format!("client certificate {shown}: {e}"))?;
     let is_pkcs12 = path
         .extension()
@@ -1472,6 +1492,65 @@ mod tests {
         assert_eq!(at("[::1]:8443", "https://[::1]:8443/"), "host.pem");
         assert_eq!(at("[::1]", "https://[::1]:8443/"), "host.pem");
         assert_eq!(at("", "https://api.corp.com/"), "default.pem");
+    }
+
+    /// The client is built at the start (the daily update check), from settings a database
+    /// somebody else made may hold: their files on a share wait for a pick too.
+    #[test]
+    fn regression_fb20261231h_the_settings_files_reach_no_share() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let every = |server: &str| {
+            let file = format!(r"\\{server}\share\x.pem");
+            let of = Network {
+                proxy: ProxyMode::None,
+                ..Default::default()
+            };
+            let ca = Network {
+                ca_file: file.clone(),
+                ..of.clone()
+            };
+            let cert = Network {
+                client_cert: file.clone(),
+                ..of.clone()
+            };
+            let host = Network {
+                host_certs: vec![HostCert {
+                    cert: file.clone(),
+                    ..Default::default()
+                }],
+                ..of.clone()
+            };
+            let pac = Network {
+                proxy: ProxyMode::Pac,
+                pac_url: file.clone(),
+                ..of.clone()
+            };
+            let url = Network {
+                pac_url: format!("file://{server}/share/x.pac"),
+                ..pac.clone()
+            };
+            let mut errors: Vec<String> = [&ca, &cert, &host, &pac, &url]
+                .map(|net| rt.block_on(build_client(net.clone())).err().unwrap())
+                .into();
+            for net in [&ca, &cert] {
+                let own = (net.client_cert.as_str(), "");
+                let ring = rustls::crypto::ring::default_provider();
+                let tls = crate::mqtt::tls_config(net, own, false, ring, rustls::ALL_VERSIONS);
+                errors.push(tls.err().unwrap());
+            }
+            errors
+        };
+        for e in every("certs.test") {
+            assert!(e.contains("only used once it's picked"), "{e}");
+        }
+        let picked = r"\\picked-certs.test\share\x.pem".into();
+        crate::uploads::allow("", "", &[picked]).unwrap();
+        for e in every("picked-certs.test") {
+            assert!(!e.contains("only used once"), "{e}");
+        }
     }
 
     #[test]

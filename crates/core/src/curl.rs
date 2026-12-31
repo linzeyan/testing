@@ -397,7 +397,7 @@ mod tests {
     use crate::model::Settings;
 
     fn to_curl(req: Request) -> Result<String, String> {
-        crate::codegen::generate("cURL", req)
+        crate::codegen::generate("cURL", req.resolved(&Default::default()).0)
     }
 
     #[test]

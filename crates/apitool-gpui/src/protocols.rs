@@ -598,6 +598,8 @@ impl ApiWindow {
                     };
                     let _ = this.update_in(cx, |this, window, cx| {
                         let path = path.display().to_string();
+                        this.wb.ws.picked(&path);
+                        this.wb.grpc_methods = None;
                         this.edit_draft(false, |d| d.proto = path, window, cx);
                     });
                 })

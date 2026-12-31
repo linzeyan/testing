@@ -591,6 +591,7 @@ pub(crate) fn tls_config(
         let ca_file = net.ca_file.trim();
         let mut extra = Vec::new();
         if !ca_file.is_empty() {
+            crate::uploads::reach(ca_file)?;
             let pem = std::fs::read(ca_file).map_err(|e| format!("CA file {ca_file}: {e}"))?;
             for cert in CertificateDer::pem_slice_iter(&pem) {
                 extra.push(cert.map_err(|e| format!("CA file {ca_file}: {e}"))?);

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use apitool_core::model::{Auth, KeyValue};
+use apitool_core::model::{Auth, Body, KeyValue};
 use apitool_core::store::Workspace;
 use apitool_core::workbench::dialogs::{Dialog, NameKind};
 use apitool_core::workbench::palette::RED;
@@ -130,6 +130,22 @@ fn answered(view: &Entity<ApiWindow>, handle: Handle, cx: &mut TestAppContext) -
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("no answer");
+}
+
+fn until(
+    view: &Entity<ApiWindow>,
+    handle: Handle,
+    cx: &mut TestAppContext,
+    done: impl Fn(&ApiWindow) -> bool,
+) {
+    for _ in 0..300 {
+        settle(handle, cx);
+        if view.read_with(cx, |v, _| done(v)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out");
 }
 
 fn painted(field: EntityId) -> Vec<(String, bool)> {
@@ -678,6 +694,108 @@ fn prompt_variables_are_asked_for_on_send(cx: &mut TestAppContext) {
     click("send", handle, cx);
     let first = view.read_with(cx, |v, cx| v.env_ui.prompts[0].read(cx).value().to_string());
     assert_eq!(first, "7", "the last answer is offered");
+}
+
+/// A request that names a file nobody picked (an import's) asks before it goes, saying
+/// which file and where to; Cancel keeps it here, Send lets it go, now and next time.
+#[gpui_kit::test]
+fn regression_fb20261231a_send_asks_before_a_file_leaves(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (handle, view, ws) = with_request("upload-asks", cx);
+    let file = ws.root.join("id_canary");
+    std::fs::write(&file, "CANARY").unwrap();
+    let real = file.canonicalize().unwrap().display().to_string();
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = got.clone();
+    let addr = apitool_core::http::tests::serve(move |raw| {
+        seen.lock().unwrap().push(raw.to_owned());
+        ("200 OK".into(), String::new())
+    });
+    act(&view, handle, cx, |v, _, _| {
+        let draft = &mut v.wb.open.as_mut().unwrap().draft;
+        (draft.method, draft.url) = ("POST".into(), format!("http://{addr}/"));
+        draft.body = Body::File {
+            path: file.display().to_string(),
+        };
+    });
+    let arrived = || {
+        (got.lock().unwrap().iter())
+            .filter(|r| r.contains("CANARY"))
+            .count()
+    };
+    let send = |cx: &mut TestAppContext| {
+        act(&view, handle, cx, |v, _, _| v.wb.response = None);
+        click("send", handle, cx);
+        until(&view, handle, cx, |v| {
+            v.wb.dialog.is_some() || v.wb.pending.is_empty() && v.wb.response.is_some()
+        });
+    };
+    send(cx);
+    assert_eq!(arrived(), 0, "sent without being asked");
+    assert_eq!(labels(&real, handle, cx), 1, "the full path");
+    click("upload-cancel", handle, cx);
+    until(&view, handle, cx, |v| v.wb.response.is_some());
+    let said = view.read_with(cx, |v, _| {
+        v.wb.response
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .err()
+            .cloned()
+    });
+    assert!(said.is_some_and(|e| e.contains(&real)));
+    assert_eq!(arrived(), 0);
+
+    send(cx);
+    click("upload-send", handle, cx);
+    until(&view, handle, cx, |v| v.wb.response.is_some());
+    assert_eq!(arrived(), 1);
+    send(cx);
+    assert!(
+        view.read_with(cx, |v, _| v.wb.dialog.is_none()),
+        "allowed before"
+    );
+    assert_eq!(arrived(), 2);
+}
+
+/// Files dropped on the Body tab, or picked for a part, go without asking.
+#[gpui_kit::test]
+fn regression_fb20261231a_a_picked_file_is_not_asked_about(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (handle, view, ws) = with_request("upload-picked", cx);
+    let (dropped, chosen) = (ws.root.join("dropped.txt"), ws.root.join("chosen.txt"));
+    std::fs::write(&dropped, "DROPPED").unwrap();
+    std::fs::write(&chosen, "CHOSEN").unwrap();
+    let addr = apitool_core::http::tests::echo_server();
+    act(&view, handle, cx, |v, _, _| {
+        v.wb.req_tab = ReqTab::Body;
+        let draft = &mut v.wb.open.as_mut().unwrap().draft;
+        (draft.method, draft.url) = ("POST".into(), addr);
+        draft.body = Body::Multipart {
+            parts: vec![KeyValue::new("chosen", "")],
+        };
+    });
+    let table = view.read_with(cx, |v, _| v.body.multipart.clone());
+    let path = chosen.display().to_string();
+    cx.update_window(handle.into(), |_, window, cx| {
+        table.update(cx, |t, cx| t.file_picked(0, &path, window, cx))
+    })
+    .unwrap();
+    settle(handle, cx);
+    act(&view, handle, cx, |v, window, cx| {
+        v.drop_files(&[dropped], window, cx)
+    });
+    click("send", handle, cx);
+    until(&view, handle, cx, |v| {
+        v.wb.dialog.is_some() || v.wb.pending.is_empty() && v.wb.response.is_some()
+    });
+    assert!(view.read_with(cx, |v, _| v.wb.dialog.is_none()));
+    let text = answered(&view, handle, cx);
+    assert!(
+        text.contains("DROPPED") && text.contains("CHOSEN"),
+        "{text}"
+    );
 }
 
 /// A row in the Vars tab, sent as the user would, lands in the selected environment.

@@ -421,8 +421,8 @@ fn decide(local: &Files, remote: &Files, base: &Files) -> (Vec<String>, Vec<Stri
 }
 
 /// Pulls what changed there, pushes what changed here; `resolution` settles what changed
-/// on both. `http` should be the requests' client, for its proxy. `passphrase` encrypts
-/// what `remote.share` ticks.
+/// on both. `http` is `net::Clients::checked`. `passphrase` encrypts what `remote.share`
+/// ticks.
 pub async fn sync(
     http: &reqwest::Client,
     ws: &Workspace,

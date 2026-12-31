@@ -110,7 +110,12 @@ fn shown(handle: Handle, cx: &mut TestAppContext, id: impl Into<gpui_kit::Elemen
         .unwrap()
 }
 
-fn label(handle: Handle, cx: &mut TestAppContext, id: &'static str) -> Option<String> {
+fn label(
+    handle: Handle,
+    cx: &mut TestAppContext,
+    id: impl Into<gpui_kit::ElementId>,
+) -> Option<String> {
+    let id = id.into();
     cx.update_window(handle.into(), |_, window, _| {
         window.find(id).label().map(str::to_owned)
     })
@@ -462,6 +467,72 @@ fn nats_subscribes_publishes_asks_and_disconnects(cx: &mut TestAppContext) {
     );
 }
 
+/// Connect asks too before a NATS server gets the login in a file nobody picked.
+#[gpui_kit::test]
+fn regression_fb20261231g_connect_asks_before_a_login_leaves(cx: &mut TestAppContext) {
+    let logins = apitool_core::nats::tests::Logins::default();
+    let port = apitool_core::nats::tests::server_noting(logins.clone());
+    let (handle, view, _) = stream_window("creds-ask", |r| nats(r, port, vec![]), cx);
+    let file = view.read_with(cx, |v, _| v.wb.ws.root.join("team.creds"));
+    std::fs::write(&file, apitool_core::nats::tests::CREDS).unwrap();
+    let real = file.canonicalize().unwrap().display().to_string();
+    let edit = |file: String, cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            v.wb.open.as_mut().unwrap().draft.settings.nats_creds = file
+        });
+    };
+    edit(file.display().to_string(), cx);
+    let connect = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| v.wb.stream = None);
+        settle(handle, cx);
+        click("send", handle, cx);
+        wait(&view, handle, cx, |v| {
+            v.wb.dialog.is_some() || !events(v).is_empty()
+        });
+    };
+    let sent = || logins.lock().unwrap().len();
+    connect(cx);
+    assert_eq!(sent(), 0, "signed in without being asked");
+    assert_eq!(
+        label(handle, cx, ("upload-value", 1usize)),
+        Some(real.clone())
+    );
+    let server = Some(format!("127.0.0.1:{port}"));
+    assert_eq!(label(handle, cx, ("upload-value", 0usize)), server);
+    click("upload-cancel", handle, cx);
+    wait(
+        &view,
+        handle,
+        cx,
+        |v| matches!(events(v).last(), Some(Event::Error(e)) if e.contains(&real)),
+    );
+    assert_eq!(sent(), 0);
+
+    let opened = |v: &ApiWindow| matches!(events(v).last(), Some(Event::Open(_)));
+    connect(cx);
+    click("upload-send", handle, cx);
+    wait(&view, handle, cx, opened);
+    assert_eq!(sent(), 1);
+    connect(cx);
+    assert!(view.read_with(cx, |v, _| opened(v)), "allowed before");
+
+    let chosen = file.with_file_name("chosen.creds");
+    std::fs::copy(&file, &chosen).unwrap();
+    tab(&view, ReqTab::Settings, handle, cx);
+    let form = view.read_with(cx, |v, _| v.settings.clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let path = chosen.display().to_string();
+        form.update(cx, |f, cx| f.creds_picked(path, window, cx))
+    })
+    .unwrap();
+    settle(handle, cx);
+    let used = draft(&view, cx).settings.nats_creds;
+    assert_eq!(used, chosen.display().to_string());
+    connect(cx);
+    assert!(view.read_with(cx, |v, _| opened(v)), "picked");
+    assert_eq!(sent(), 3);
+}
+
 /// JetStream and a key-value bucket against a real server: a row naming a stream reads
 /// it, a JetStream publish says where it was stored, the streams are listed, and the
 /// Key-value tab puts a value (its variable filled in) and gets it back.
@@ -598,6 +669,29 @@ fn grpc_streams_connect_take_messages_and_end(cx: &mut TestAppContext) {
             Event::Closed("OK".into()),
         ]
     );
+}
+
+/// A .proto on a share is read once the folder button chose it, and the next start knows:
+/// `load_uploads` is what it reads.
+#[gpui_kit::test]
+fn regression_fb20261231h_a_proto_on_a_share_is_read_once_picked(cx: &mut TestAppContext) {
+    let file = r"\\gpui-proto.test\share\a.proto";
+    let theirs = |r: &mut Request| (r.method, r.proto) = ("GRPC".into(), file.into());
+    let (handle, view, _) = stream_window("proto-share", theirs, cx);
+    let waits = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| match &v.wb.grpc_methods {
+            Some((_, Err(e))) => e.contains("only used once it's picked"),
+            _ => panic!("not looked for"),
+        })
+    };
+    assert!(waits(cx));
+    click("proto-browse", handle, cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![file.into()]));
+    settle(handle, cx);
+    assert!(!waits(cx));
+    assert_eq!(draft(&view, cx).proto, file);
+    let kept = view.read_with(cx, |v, _| v.wb.ws.load_uploads());
+    assert!(kept.contains("gpui-proto.test"), "{kept}");
 }
 
 /// A .proto path has room to be read, and typing one lists its methods.

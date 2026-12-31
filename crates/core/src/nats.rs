@@ -6,6 +6,7 @@
 //! settings don't apply, as they do for MQTT. TLS is the network settings' as for https.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::model::{Auth, NatsFrom, NatsSend, Request};
 use crate::net::Network;
 use crate::stream::Event;
+use crate::uploads;
 
 pub struct Publish {
     pub subject: String,
@@ -161,6 +163,16 @@ pub async fn session(
     }
 }
 
+/// The server that connecting to `url` reaches, as async-nats reads it: the scheme and the
+/// port may be left out.
+pub fn server(url: &str) -> Result<String, String> {
+    let at = url.trim().parse::<async_nats::ServerAddr>();
+    let at = at.map_err(|e| e.to_string())?;
+    let (port, url) = (at.port(), at.into_inner());
+    let host = url.host_str().ok_or("the URL has no host")?.to_lowercase();
+    Ok(format!("{host}:{port}"))
+}
+
 async fn connect(
     req: &Request,
     net: &Network,
@@ -223,9 +235,13 @@ async fn connect(
             );
         }
     };
-    if !req.settings.nats_creds.is_empty() {
-        options = (options.credentials_file(&req.settings.nats_creds).await)
-            .map_err(|e| format!("credentials file {}: {e}", req.settings.nats_creds))?;
+    let creds = &req.settings.nats_creds;
+    if !creds.is_empty() {
+        uploads::permit(req).await?;
+        let (mut file, mut login) = (uploads::open(creds, &server(url)?)?, String::new());
+        options = (file.read_to_string(&mut login))
+            .and_then(|_| options.credentials(&login))
+            .map_err(|e| format!("credentials file {creds}: {e}"))?;
     } else if !n.nkey.is_empty() {
         options = options.nkey(n.nkey.clone());
     }
@@ -703,19 +719,37 @@ pub mod tests {
     /// A message to `svc.echo` is answered on its reply subject, as a service would.
     /// Returns the port. One connection per accept, each on its own thread.
     pub fn server() -> u16 {
+        server_noting(Logins::default())
+    }
+
+    /// The CONNECT line of each client: what it signs in with.
+    pub type Logins = Arc<Mutex<Vec<String>>>;
+
+    pub fn server_noting(logins: Logins) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                std::thread::spawn(move || serve(stream));
+                let logins = logins.clone();
+                std::thread::spawn(move || serve(stream, logins));
             }
         });
         port
     }
 
-    fn serve(stream: TcpStream) {
+    /// A credentials file as `nsc` writes it; the seed is the one in async-nats' docs.
+    pub const CREDS: &str = "-----BEGIN NATS USER JWT-----
+eyJ0eXAiOiJqd3QiLCJhbGciOiJlZDI1NTE5.CANARY.c2ln
+------END NATS USER JWT------
+
+-----BEGIN USER NKEY SEED-----
+SUAIO3FHUX5PNV2LQIIP7TZ3N4L7TX3W53MQGEIVYFIGA635OZCKEYHFLM
+------END USER NKEY SEED------
+";
+
+    fn serve(stream: TcpStream, logins: Logins) {
         let mut out = stream.try_clone().unwrap();
-        let info = r#"{"server_id":"T","server_name":"test","version":"2.12.0","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576,"proto":1}"#;
+        let info = r#"{"server_id":"T","server_name":"test","version":"2.12.0","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576,"proto":1,"nonce":"bm9uY2U"}"#;
         write!(out, "INFO {info}\r\n").unwrap();
         let mut input = BufReader::new(stream);
         // sid -> subject
@@ -729,7 +763,7 @@ pub mod tests {
             let words: Vec<&str> = line.split_whitespace().collect();
             let Some(op) = words.first() else { continue };
             match op.to_ascii_uppercase().as_str() {
-                "CONNECT" => {}
+                "CONNECT" => logins.lock().unwrap().push(line.clone()),
                 "PING" => out.write_all(b"PONG\r\n").unwrap(),
                 "PONG" => {}
                 // SUB subject [queue] sid
@@ -994,6 +1028,72 @@ pub mod tests {
         // Dropping the sender is Disconnect.
         drop(tx);
         assert_eq!(next(&events), Event::Closed("disconnected".into()));
+    }
+
+    /// A request may name any file as its credentials, and any server: that one would get
+    /// the login in it and a signature under its own challenge, to sign in elsewhere with.
+    #[test]
+    fn regression_fb20261231g_a_login_goes_only_where_its_user_let_it() {
+        use crate::uploads::{Ask, Asker, allow, forget};
+        let dir = std::env::temp_dir().join(format!("apitool-creds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("team.creds");
+        std::fs::write(&file, CREDS).unwrap();
+        let file = file.canonicalize().unwrap();
+        let logins = Logins::default();
+        let port = server_noting(logins.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let connect = |creds: &str, asker: Option<Asker>| {
+            let mut req = request(port, &[]);
+            req.settings.nats_creds = creds.into();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let said = events.clone();
+            // Nothing to send: connected, it leaves again.
+            let (_, commands) = mpsc::unbounded_channel();
+            let run = session(req, Network::default(), commands, move |e| {
+                said.lock().unwrap().push(e)
+            });
+            match asker {
+                Some(asker) => rt.block_on(asker.scope(run)),
+                None => rt.block_on(run),
+            }
+            let first = events.lock().unwrap().remove(0);
+            (first, std::mem::take(&mut *logins.lock().unwrap()))
+        };
+        let path = file.display().to_string();
+        let refused = |(event, logins): (Event, Vec<String>), why: &str| {
+            assert_eq!(logins, Vec::<String>::new());
+            assert!(
+                matches!(&event, Event::Error(e) if e.contains(why)),
+                "{event:?}"
+            );
+        };
+        refused(connect(&path, None), &path);
+        refused(connect(r"\\files.test\share\x.creds", None), "network");
+        let (host, asked) = (format!("127.0.0.1:{port}"), Arc::new(Mutex::new(None)));
+        let seen = asked.clone();
+        let no = Asker::new(move |ask| {
+            *seen.lock().unwrap() = Some((ask.host.clone(), ask.files.clone()));
+        });
+        refused(connect(&path, Some(no)), &path);
+        let asked = asked.lock().unwrap().take().unwrap();
+        assert_eq!(asked, (host, vec![file.clone()]));
+
+        let signed_in = |(event, logins): (Event, Vec<String>)| {
+            assert!(matches!(event, Event::Open(_)), "{event:?}");
+            assert!(logins[0].contains("CANARY") && logins[0].contains("\"sig\":"));
+        };
+        let yes = Asker::new(|ask: Ask| {
+            allow("", &ask.host, &ask.files).unwrap();
+            ask.yes();
+        });
+        signed_in(connect(&path, Some(yes)));
+        signed_in(connect(&path, None));
+        forget(&file);
+        // A login that is typed in, and none at all, need no file.
+        assert!(matches!(connect("", None).0, Event::Open(_)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// async-nats asks the reconnect delay before its first dial too: Connect waited the

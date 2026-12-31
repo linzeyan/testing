@@ -183,7 +183,7 @@ impl log::Log for Logger {
 pub fn init(file: Option<PathBuf>) {
     let panics = file.is_some();
     if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = crate::store::create_dir(dir);
     }
     if let Some(file) = &file {
         let _ = PATH.set(file.clone());

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use apitool_core::http;
 use apitool_core::i18n::{t, tf};
 use apitool_core::model::{Body, KeyValue};
+use apitool_core::uploads;
 use apitool_core::workbench::body::{
     BINARY_KINDS, BODY_KINDS, MAX_EDIT, RAW_TYPES, binary_kind, binary_switched, body_kind,
     file_summary, json_error, raw_type, set_raw_type, switch_body, too_big,
@@ -173,12 +174,23 @@ impl ApiWindow {
         self.edited(window, cx);
     }
 
+    /// Files chosen for the open request: they go with it without asking.
+    fn picked(&self, files: &[String]) {
+        if let Some(open) = &self.wb.open {
+            for file in files {
+                uploads::picked(&open.path, file);
+                self.wb.ws.picked(file);
+            }
+        }
+    }
+
     /// Files dropped on the Body tab: a binary body's file, or multipart parts.
     pub fn drop_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         if self.wb.dialog.is_some() {
             return;
         }
         let paths: Vec<String> = paths.iter().map(|p| shown_path(p)).collect();
+        self.picked(&paths);
         match self.body_mut() {
             Some(Body::File { path }) => {
                 if let Some(last) = paths.last() {
@@ -196,6 +208,7 @@ impl ApiWindow {
         cx.spawn_in(window, async move |this, cx| {
             let paths = picked.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.picked(&paths);
                 if let Some(Body::Multipart { parts }) = this.body_mut() {
                     parts.extend(paths.iter().map(|p| file_part(p)));
                 }
@@ -210,6 +223,7 @@ impl ApiWindow {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(file) = picked.await.into_iter().next() {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.picked(std::slice::from_ref(&file));
                     if let Some(Body::File { path }) = this.body_mut() {
                         *path = file;
                     }
@@ -266,10 +280,13 @@ impl ApiWindow {
     pub(crate) fn multipart_event(
         &mut self,
         table: &Entity<KvTable>,
-        _: &KvEvent,
+        event: &KvEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let KvEvent::Picked(file) = event {
+            self.picked(std::slice::from_ref(file));
+        }
         let rows = table.read(cx).rows(cx);
         if let Some(Body::Multipart { parts }) = self.body_mut() {
             *parts = rows;
@@ -525,14 +542,15 @@ impl ApiWindow {
     fn multipart_editor(&self, parts: &[KeyValue], cx: &mut Context<Self>) -> Div {
         let missing = (parts.iter().filter(|p| p.enabled))
             .filter_map(|p| p.value.strip_prefix('@'))
-            .filter(|file| !file.contains("{{") && !Path::new(file).is_file())
-            .map(|file| Self::warning(tf("File not found: {}", &[&file])));
+            .filter(|file| !file.contains("{{"))
+            .filter_map(|file| uploads::look(file).err())
+            .map(Self::warning);
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(self.body_note(
-                t("A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here."),
+                t("A value starting with @ uploads that file, e.g. @files/photo.png (relative to the workspace). Or drop files here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent."),
                 cx,
             ))
             .child(
@@ -580,7 +598,7 @@ impl ApiWindow {
                     Err(e) => Self::warning(e),
                 });
                 col.child(self.body_note(
-                    t("The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here."),
+                    t("The file's bytes are the body, as they are. Content-Type comes from the extension unless set under Headers. Or drop a file here. A file you didn't pick, from outside the workspace's files folder, is asked about before it's sent."),
                     cx,
                 ))
                 .child(

@@ -20,17 +20,18 @@ use super::tasks::{
 };
 use super::text::{BytesView, failure_line, human_size};
 use super::vars::clip;
-use super::{Repaint, Workbench};
+use super::{Repaint, SharedClient, Workbench};
 use crate::graphql;
 use crate::i18n::{fill, t, tf};
 use crate::loadtest::{self, Stats};
 use crate::logfile::redact;
-use crate::model::Body;
+use crate::model::{Body, Request};
 use crate::net::{self, Network};
 use crate::runner::{self, Outcome, RunPlan, Vars};
 use crate::script::Changes;
 use crate::store::{self, Workspace};
 use crate::stream::{self, Event};
+use crate::uploads::{self, Asker};
 
 impl<I, U> Workbench<I, U> {
     pub fn save_body(&mut self, repaint: &Repaint) {
@@ -104,13 +105,10 @@ impl<I, U> Workbench<I, U> {
         let failed = t("Network settings: {}");
         self.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(c) => {
+            let result = match checked(&cell, net).await {
+                Ok(http) => {
                     let sync =
-                        crate::sync::sync(&c.http, &ws, &remote, &token, &passphrase, resolution);
+                        crate::sync::sync(&http, &ws, &remote, &token, &passphrase, resolution);
                     sync.await
                 }
                 Err(e) => Err(fill(failed, &[&e])),
@@ -323,6 +321,13 @@ impl<I, U> Workbench<I, U> {
         });
     }
 
+    /// `file` was chosen in Settings. The one already set may be chosen again, which leaves
+    /// nothing to apply, so the client is built anew here.
+    pub fn picked_setting(&mut self, file: &str) {
+        self.ws.picked(file);
+        self.client = crate::workbench::SharedClient::default();
+    }
+
     pub fn check_updates(&mut self, repaint: &Repaint) {
         self.update = Update::Checking;
         self.updates.checked = store::unix_now();
@@ -337,11 +342,8 @@ impl<I, U> Workbench<I, U> {
         let failed = t("Network settings: {}");
         self.rt.spawn(async move {
             // Through the proxy chosen for requests: a VDI may have no other way out.
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(clients) => crate::update::latest(&clients.http, edition).await,
+            let result = match checked(&cell, net).await {
+                Ok(http) => crate::update::latest(&http, edition).await,
                 Err(e) => Err(fill(failed, &[&e])),
             };
             let _ = tx.send(Msg::Latest(result));
@@ -360,11 +362,8 @@ impl<I, U> Workbench<I, U> {
         let edition = self.edition;
         let failed = t("Network settings: {}");
         self.rt.spawn(async move {
-            let result = match cell
-                .get_or_init(|| net::build_client_with_jar(net.0, net.1))
-                .await
-            {
-                Ok(clients) => crate::update::install(&clients.http, &release, edition).await,
+            let result = match checked(&cell, net).await {
+                Ok(http) => crate::update::install(&http, &release, edition).await,
                 Err(e) => Err(fill(failed, &[&e])),
             };
             let _ = tx.send(Msg::Installed(release, result));
@@ -404,6 +403,10 @@ impl<I, U> Workbench<I, U> {
             data: answers.unwrap_or_default(),
         };
         self.status.clear();
+        let mut all_vars = self.all_vars();
+        all_vars.extend(vars.data.clone());
+        self.allow_picked(&open.path, &open.draft, &all_vars);
+        let asker = self.asker(repaint);
         let (path, name, req, tx, repaint) = (
             open.path.clone(),
             open.name(),
@@ -419,7 +422,7 @@ impl<I, U> Workbench<I, U> {
             {
                 Ok(client) => {
                     let info = runner::Info::single(name);
-                    let run = runner::run(client.clone(), &info, req, vars);
+                    let run = asker.scope(runner::run(client.clone(), &info, req, vars));
                     match download {
                         Some(file) => {
                             crate::http::SINK
@@ -442,12 +445,60 @@ impl<I, U> Workbench<I, U> {
         });
     }
 
+    fn asker(&self, repaint: &Repaint) -> Asker {
+        let (tx, repaint) = (self.tx.clone(), repaint.clone());
+        Asker::new(move |ask| {
+            let _ = tx.send(Msg::Upload(ask));
+            repaint.now();
+        })
+    }
+
+    /// The files picked for `req` may go where it goes with these variables.
+    fn allow_picked(&self, path: &Path, req: &Request, vars: &HashMap<String, String>) {
+        let body = matches!(req.body, Body::File { .. } | Body::Multipart { .. });
+        if !body && req.method != "NATS" {
+            return;
+        }
+        if let Some((host, files)) = uploads::chosen(path, &req.resolved(vars).0) {
+            self.ws.allow_uploads(&host, &files);
+        }
+    }
+
+    /// The upload dialog's Allow: those files may go to that host from now on.
+    pub fn allow_upload(&mut self) {
+        let Some(Dialog::Upload(ask)) = self.dialog.take() else {
+            return;
+        };
+        self.ws.allow_uploads(&ask.host, &ask.files);
+        ask.yes();
+    }
+
+    /// Shows the next upload to ask about, when nothing else is being asked.
+    fn next_ask(&mut self) {
+        if matches!(&self.dialog, Some(Dialog::Upload(ask)) if ask.over()) {
+            self.dialog = None;
+        }
+        while self.dialog.is_none()
+            && let Some(ask) = self.asks.pop_front()
+        {
+            match ask.over() {
+                true => ask.yes(),
+                false => self.dialog = Some(Dialog::Upload(ask)),
+            }
+        }
+    }
+
     /// Streams skip scripts: pre-request/tests are per-response, a stream has no single response.
     pub fn connect(&mut self, repaint: &Repaint) {
         let Some(open) = &self.open else { return };
         let (method, url) = (&open.draft.method, redact(&open.draft.url));
         log::info!("connect {method} {url}");
-        let (req, _) = open.draft.resolved(&self.all_vars());
+        let all_vars = self.all_vars();
+        let (req, _) = open.draft.resolved(&all_vars);
+        if req.method == "NATS" {
+            self.allow_picked(&open.path, &open.draft, &all_vars);
+        }
+        let asker = self.asker(repaint);
         let socketio = req.method == "SOCKETIO";
         let grpc = (req.method == "GRPC").then(|| {
             (
@@ -491,7 +542,8 @@ impl<I, U> Workbench<I, U> {
                 .await
             {
                 Ok(client) => {
-                    stream::connect(client, tls, req, out_rx, pub_rx, nats_rx, emit).await
+                    let run = stream::connect(client, tls, req, out_rx, pub_rx, nats_rx, emit);
+                    asker.scope(run).await
                 }
                 Err(e) => emit(Event::Error(fill(failed, &[&e]))),
             }
@@ -569,6 +621,10 @@ impl<I, U> Workbench<I, U> {
                     {
                         run.finished = Some(run.started.elapsed());
                     }
+                    continue;
+                }
+                Msg::Upload(ask) => {
+                    self.asks.push_back(ask);
                     continue;
                 }
                 Msg::Schema(url, result) => {
@@ -733,6 +789,7 @@ impl<I, U> Workbench<I, U> {
                 p.keep(Some(shown()));
             }
         }
+        self.next_ask();
     }
 
     /// The port set (9090 at first, as Proxyman's) when free, so an app's proxy setting
@@ -911,7 +968,10 @@ impl<I, U> Workbench<I, U> {
         let (Some(open), Some(view)) = (&self.open, &self.load) else {
             return;
         };
-        let (req, _) = open.draft.resolved(&self.all_vars());
+        let all_vars = self.all_vars();
+        self.allow_picked(&open.path, &open.draft, &all_vars);
+        let (req, _) = open.draft.resolved(&all_vars);
+        let asker = self.asker(repaint);
         let stats = Arc::new(std::sync::Mutex::new(Stats::default()));
         let (vus, secs) = (view.vus, view.secs);
         let (cell, net, tx, s) = (
@@ -928,7 +988,9 @@ impl<I, U> Workbench<I, U> {
                 .await
             {
                 Ok(client) => {
-                    loadtest::run(client.clone(), req, vus, Duration::from_secs(secs), s).await
+                    let secs = Duration::from_secs(secs);
+                    let run = loadtest::run(client.clone(), req, vus, secs, s);
+                    asker.scope(run).await
                 }
                 Err(e) => {
                     let _ = tx.send(Msg::Status(fill(failed, &[&e])));
@@ -961,9 +1023,14 @@ impl<I, U> Workbench<I, U> {
         let Some(view) = &self.runner else { return };
         let mut requests = Vec::new();
         let mut error = String::new();
-        for loaded in (self.ws).load_requests(&setup.paths, self.active_env.as_deref()) {
+        let loaded = (self.ws).load_requests(&setup.paths, self.active_env.as_deref());
+        for (path, loaded) in setup.paths.iter().zip(loaded) {
             match loaded {
-                Ok(loaded) => requests.push(loaded),
+                Ok((name, req)) => {
+                    let vars = runner::scoped(&self.globals, &self.vars, &req.inherited.vars);
+                    self.allow_picked(path, &req, &vars);
+                    requests.push((name, req));
+                }
                 Err(e) => error = e,
             }
         }
@@ -991,6 +1058,7 @@ impl<I, U> Workbench<I, U> {
             }
             .into();
         }
+        let asker = self.asker(repaint);
         let view = self.runner.as_mut().expect("runner open");
         view.error = error;
         if !view.error.is_empty() {
@@ -1042,11 +1110,11 @@ impl<I, U> Workbench<I, U> {
                 }
             };
             let (item_tx, item_repaint) = (tx.clone(), repaint.clone());
-            let ran = runner::run_collection(client, plan, vars, move |item| {
+            let run = runner::run_collection(client, plan, vars, move |item| {
                 let _ = item_tx.send(Msg::RunItem(id, item));
                 item_repaint.after(BATCHED);
-            })
-            .await;
+            });
+            let ran = asker.scope(run).await;
             let (env, globals) = ran.unwrap_or_else(|e| {
                 let _ = tx.send(Msg::Status(fill(failed, &[&e])));
                 Default::default()
@@ -1106,5 +1174,135 @@ pub fn capture_view(repaint: &Repaint, ws: &Workspace) -> CaptureView {
         },
         ca_file: None,
         renewed: false,
+    }
+}
+
+/// The client for updates and sync, from the ones the requests share.
+async fn checked(
+    cell: &SharedClient,
+    (net, jar): (Network, Arc<crate::cookies::Jar>),
+) -> Result<reqwest::Client, String> {
+    let clients = cell.get_or_init(|| net::build_client_with_jar(net, jar));
+    clients.await.as_ref().map_err(Clone::clone)?.checked()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::http::tests::read_request;
+    use crate::update::{Edition, Release};
+
+    /// Between apitool and GitHub with a certificate nobody trusts, answering as a new
+    /// release: the proxy's URL, the certificate, and every request it could read.
+    fn on_path() -> (String, String, Arc<Mutex<Vec<String>>>) {
+        net::install_provider();
+        let own = rcgen::generate_simple_self_signed(vec!["api.github.com".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(own.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![own.cert.der().clone()], key.unwrap())
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                read_request(&mut s);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let mut conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut s);
+                let head = read_request(&mut tls);
+                if head.is_empty() {
+                    continue;
+                }
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                log.lock().unwrap().push(line);
+                let body =
+                    r#"{"tag_name":"v999.0.0","html_url":"https://github.com/x","assets":[]}"#;
+                let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length";
+                let _ = write!(tls, "{head}: {}\r\n\r\n{body}", body.len());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+        (url, own.cert.pem(), seen)
+    }
+
+    /// "Skip TLS certificate verification" is for the requests: what replaces apitool's own
+    /// programs, and the sync's token, never go by a certificate nobody vouches for.
+    #[test]
+    fn regression_fb20261231c_updates_and_sync_always_check_the_certificate() {
+        let (proxy_url, cert, seen) = on_path();
+        let dir = std::env::temp_dir().join(format!("apitool-on-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, cert).unwrap();
+        let repaint = Repaint::new(|_| ());
+        // What each of the three did, with the requests that got as far as being read.
+        let ask = |ca_file: String| {
+            let ws = crate::store::Workspace::open(dir.join("ws")).unwrap();
+            ws.set_sync_secret(crate::store::SYNC_TOKEN, "ghp_CANARY")
+                .unwrap();
+            let mut wb = Workbench::<(), ()>::new(ws, Edition::Egui);
+            wb.network = Network {
+                proxy: net::ProxyMode::Manual,
+                proxy_url: proxy_url.clone(),
+                insecure: true,
+                ca_file,
+                ..Default::default()
+            };
+            let wait = |wb: &mut Workbench<(), ()>, busy: fn(&Workbench<(), ()>) -> bool| {
+                let start = Instant::now();
+                while busy(wb) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+                    std::thread::sleep(Duration::from_millis(10));
+                    wb.receive(&repaint);
+                }
+                std::mem::take(&mut *seen.lock().unwrap())
+            };
+            wb.updates.install = false;
+            wb.check_updates(&repaint);
+            let mut read = vec![wait(&mut wb, |wb| matches!(wb.update, Update::Checking))];
+            if read[0].is_empty() {
+                let why = matches!(&wb.update, Update::Failed(e) if e.contains("certificate"));
+                assert!(why, "the reason is told");
+            }
+            let release = Release {
+                version: "999.0.0".into(),
+                page: String::new(),
+                archive: Some("https://api.github.com/apitool.tar.gz".into()),
+            };
+            wb.install_update(release, &repaint);
+            read.push(wait(&mut wb, |wb| {
+                matches!(wb.update, Update::Installing(_))
+            }));
+            assert!(matches!(wb.update, Update::Failed(_)), "nothing to install");
+            wb.remote.repo = "o/n".into();
+            wb.start_sync(&repaint, None);
+            read.push(wait(&mut wb, |wb| wb.syncing));
+            let plain = wb.client.get().unwrap().as_ref().unwrap().http.clone();
+            let get = async move { plain.get("https://api.github.com/mine").send().await };
+            assert!(wb.rt.block_on(get).is_ok(), "requests still go");
+            read.push(std::mem::take(&mut *seen.lock().unwrap()));
+            read
+        };
+        let read = ask(String::new());
+        assert_eq!(read[..3], [const { Vec::<String>::new() }; 3], "{read:?}");
+        assert_eq!(read[3], ["GET /mine HTTP/1.1"]);
+        let read = ask(ca.display().to_string());
+        assert!(
+            read.iter().all(|r| !r.is_empty()),
+            "the CA file and proxy: {read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

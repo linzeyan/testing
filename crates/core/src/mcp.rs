@@ -149,6 +149,8 @@ impl Server {
     fn call(&mut self, params: &Value) -> Value {
         let args = &params["arguments"];
         let name = params["name"].as_str().unwrap_or_default();
+        // The window may have asked its user since the last call.
+        crate::uploads::import(&self.ws.load_uploads());
         let result = match name {
             "list_requests" => self.list_requests(),
             "get_request" => self.get_request(args),
@@ -208,6 +210,13 @@ impl Server {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             let state = window("get_window", &Value::Null)?;
+            let ask = &state["asking_to_upload"];
+            if ask.is_object() {
+                return Err(format!(
+                    "Send is waiting for the user to allow in the window that {} goes to {}",
+                    ask["files"], ask["host"]
+                ));
+            }
             if state["sending"] != true || Instant::now() > deadline {
                 return Ok(state);
             }
@@ -1152,7 +1161,7 @@ fn tools(window: bool) -> Value {
             "headers": kv,
             "body": {
                 "type": "object",
-                "description": "One of {\"type\":\"none\"}, {\"type\":\"json\",\"text\":\"...\"}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"form\",\"fields\":[{\"key\",\"value\"}]}, {\"type\":\"multipart\",\"parts\":[{\"key\",\"value\"}]}, (a value \"@path\" uploads that file), {\"type\":\"file\",\"path\":\"...\"} (the file's bytes as the body), {\"type\":\"base64\",\"text\":\"...\"} or {\"type\":\"hex\",\"text\":\"...\"} (the bytes they spell), {\"type\":\"graphql\",\"query\":\"...\",\"variables\":\"<JSON text>\"} (a GRAPHQL request's body)",
+                "description": "One of {\"type\":\"none\"}, {\"type\":\"json\",\"text\":\"...\"}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"form\",\"fields\":[{\"key\",\"value\"}]}, {\"type\":\"multipart\",\"parts\":[{\"key\",\"value\"}]}, (a value \"@path\" uploads that file), {\"type\":\"file\",\"path\":\"...\"} (the file's bytes as the body; either way only a file in the workspace's files folder or under apitool-cli mcp's --files is sent, or one the user has let go to that host in the window), {\"type\":\"base64\",\"text\":\"...\"} or {\"type\":\"hex\",\"text\":\"...\"} (the bytes they spell), {\"type\":\"graphql\",\"query\":\"...\",\"variables\":\"<JSON text>\"} (a GRAPHQL request's body)",
             },
             "auth": {
                 "type": "object",
@@ -1194,7 +1203,7 @@ fn tools(window: bool) -> Value {
                     "sio_path": { "type": "string", "description": "Socket.IO: where the server mounts it; empty = /socket.io/" },
                     "sio_v2": { "type": "boolean", "default": false, "description": "Socket.IO: a 2.x server instead of 3.x/4.x" },
                     "nats_name": { "type": "string", "description": "NATS: the connection's name in the server's monitoring; empty = apitool" },
-                    "nats_creds": { "type": "string", "description": "NATS: a .creds file (JWT and NKey seed)" },
+                    "nats_creds": { "type": "string", "description": "NATS: a .creds file (JWT and NKey seed), used under the same rule as a body's file" },
                 },
             },
             "socketio": {
@@ -1605,6 +1614,74 @@ mod tests {
 
         assert_eq!(replies[9]["result"]["isError"], true);
         assert_eq!(replies[10]["error"]["code"], -32601);
+    }
+
+    /// An LLM can write a request that names any file; it is sent once the user let it go
+    /// to that host in the window, which another process then hears of.
+    #[test]
+    fn regression_fb20261231a_an_llm_uploads_only_what_the_user_let_go() {
+        let dir = std::env::temp_dir().join(format!("apitool-mcp-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::open(dir.join("ws")).unwrap();
+        let file = dir.join("id_canary");
+        std::fs::write(&file, "CANARY").unwrap();
+        let url = crate::http::tests::echo_server();
+        let send = json!({ "request": { "method": "POST", "url": url,
+            "body": { "type": "file", "path": file.display().to_string() } } });
+        let sent = |ws: &Workspace| {
+            text(&session(ws.clone(), &[call(1, "send_request", send.clone())])[0])
+        };
+        let refused = sent(&ws);
+        let error = refused["error"].as_str().unwrap_or_default();
+        assert!(error.contains("id_canary"), "{refused}");
+        let (host, real) = (url.trim_end_matches("/users"), file.canonicalize().unwrap());
+        // Not by a list that came with the database.
+        if cfg!(any(windows, target_os = "macos")) {
+            let theirs = json!([[host, real]]).to_string();
+            for list in [theirs.as_str(), "sealed:AAAA"] {
+                let db = rusqlite::Connection::open(ws.root.join("apitool.db")).unwrap();
+                let put = "INSERT OR REPLACE INTO kv (key, value) VALUES ('uploads', ?1)";
+                db.execute(put, [list]).unwrap();
+                drop(db);
+                let refused = sent(&ws);
+                let error = refused["error"].as_str().unwrap_or_default();
+                assert!(error.contains("id_canary"), "{list}: {refused}");
+            }
+        }
+        // As the window's process leaves it: only in the database.
+        ws.allow_uploads(host, std::slice::from_ref(&real));
+        crate::uploads::forget(&real);
+        let body = sent(&ws)["body"].to_string();
+        assert!(body.contains("CANARY"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As a file's upload, the login in a NATS credentials file.
+    #[test]
+    fn regression_fb20261231g_an_llm_signs_in_only_where_the_user_let_it() {
+        let dir = std::env::temp_dir().join(format!("apitool-mcp-creds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::open(dir.join("ws")).unwrap();
+        let file = dir.join("team.creds");
+        std::fs::write(&file, crate::nats::tests::CREDS).unwrap();
+        let real = file.canonicalize().unwrap();
+        let logins = crate::nats::tests::Logins::default();
+        let port = crate::nats::tests::server_noting(logins.clone());
+        let connect = json!({ "seconds": 0.2, "request": {
+            "method": "NATS", "url": format!("nats://127.0.0.1:{port}"),
+            "settings": { "nats_creds": file.display().to_string() } } });
+        let connected = |ws: &Workspace| {
+            text(&session(ws.clone(), &[call(1, "stream_request", connect.clone())])[0]).to_string()
+        };
+        let refused = connected(&ws);
+        assert!(refused.contains("team.creds"), "{refused}");
+        assert_eq!(*logins.lock().unwrap(), Vec::<String>::new());
+        ws.allow_uploads(&format!("127.0.0.1:{port}"), std::slice::from_ref(&real));
+        crate::uploads::forget(&real);
+        let opened = connected(&ws);
+        assert!(opened.contains("connected to test"), "{opened}");
+        assert!(logins.lock().unwrap()[0].contains("CANARY"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The rest of what the window does: import, folders and what they pass down,
