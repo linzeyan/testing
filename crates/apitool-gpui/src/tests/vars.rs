@@ -704,7 +704,7 @@ fn regression_fb20261231a_send_asks_before_a_file_leaves(cx: &mut TestAppContext
     let (handle, view, ws) = with_request("upload-asks", cx);
     let file = ws.root.join("id_canary");
     std::fs::write(&file, "CANARY").unwrap();
-    let real = file.canonicalize().unwrap().display().to_string();
+    let real = apitool_core::uploads::shown(&file.canonicalize().unwrap());
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = got.clone();
     let addr = apitool_core::http::tests::serve(move |raw| {

@@ -950,7 +950,8 @@ mod tests {
                 { "name": "a script", "request": { "method": "GET", "url": format!("http://{addr}/") },
                     "event": get("prerequest", format!(
                         "pm.sendRequest({{ url: 'http://{addr}/', method: 'POST', body: {{ mode: 'formdata', \
-                         formdata: [{{ key: 'f', value: '@{file}' }}] }} }}, function () {{}});")) },
+                         formdata: [{{ key: 'f', value: {} }}] }} }}, function () {{}});",
+                        json!(format!("@{file}")))) },
                 { "name": "an answer", "request": { "method": "GET", "url": format!("http://{addr}/") },
                     "event": get("test", "pm.environment.set('token', pm.response.json().token)".into()) },
                 { "name": "its use", "request": form(json!({ "key": "f", "type": "text", "value": "{{token}}" })) },

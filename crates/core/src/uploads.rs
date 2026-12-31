@@ -328,7 +328,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("apitool-up-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("files")).unwrap();
-        dir.canonicalize().unwrap()
+        shown(&dir.canonicalize().unwrap()).into()
     }
 
     fn asks(path: &Path, host: &str, own: &Path) -> bool {
@@ -380,7 +380,8 @@ mod tests {
         std::fs::write(&file, "a").unwrap();
         let own = dir.join("files");
         let of = |url| host(url).unwrap();
-        let kept = allow("", &of("https://One.test/up"), std::slice::from_ref(&file)).unwrap();
+        let real = file.canonicalize().unwrap();
+        let kept = allow("", &of("https://One.test/up"), &[real]).unwrap();
         assert!(!asks(&file, &of("one.test/other?x"), &own));
         for other in [
             "https://two.test",

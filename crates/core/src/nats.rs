@@ -1034,7 +1034,7 @@ SUAIO3FHUX5PNV2LQIIP7TZ3N4L7TX3W53MQGEIVYFIGA635OZCKEYHFLM
     /// the login in it and a signature under its own challenge, to sign in elsewhere with.
     #[test]
     fn regression_fb20261231g_a_login_goes_only_where_its_user_let_it() {
-        use crate::uploads::{Ask, Asker, allow, forget};
+        use crate::uploads::{Ask, Asker, allow, forget, shown};
         let dir = std::env::temp_dir().join(format!("apitool-creds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1061,7 +1061,7 @@ SUAIO3FHUX5PNV2LQIIP7TZ3N4L7TX3W53MQGEIVYFIGA635OZCKEYHFLM
             let first = events.lock().unwrap().remove(0);
             (first, std::mem::take(&mut *logins.lock().unwrap()))
         };
-        let path = file.display().to_string();
+        let path = shown(&file);
         let refused = |(event, logins): (Event, Vec<String>), why: &str| {
             assert_eq!(logins, Vec::<String>::new());
             assert!(

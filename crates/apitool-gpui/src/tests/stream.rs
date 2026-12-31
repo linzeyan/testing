@@ -475,7 +475,7 @@ fn regression_fb20261231g_connect_asks_before_a_login_leaves(cx: &mut TestAppCon
     let (handle, view, _) = stream_window("creds-ask", |r| nats(r, port, vec![]), cx);
     let file = view.read_with(cx, |v, _| v.wb.ws.root.join("team.creds"));
     std::fs::write(&file, apitool_core::nats::tests::CREDS).unwrap();
-    let real = file.canonicalize().unwrap().display().to_string();
+    let real = apitool_core::uploads::shown(&file.canonicalize().unwrap());
     let edit = |file: String, cx: &mut TestAppContext| {
         view.update(cx, |v, _| {
             v.wb.open.as_mut().unwrap().draft.settings.nats_creds = file

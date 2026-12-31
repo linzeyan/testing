@@ -15826,7 +15826,7 @@ mod ui_tests {
         let mut h = with_request("upload-asks");
         let file = h.state().wb.ws.root.join("id_canary");
         std::fs::write(&file, "CANARY").unwrap();
-        let real = file.canonicalize().unwrap().display().to_string();
+        let real = uploads::shown(&file.canonicalize().unwrap());
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = got.clone();
         let addr = crate::http::tests::serve(move |raw| {
@@ -15890,7 +15890,7 @@ mod ui_tests {
         for f in [&file, &chosen] {
             std::fs::write(f, crate::nats::tests::CREDS).unwrap();
         }
-        let real = file.canonicalize().unwrap().display().to_string();
+        let real = uploads::shown(&file.canonicalize().unwrap());
         let logins = crate::nats::tests::Logins::default();
         let port = crate::nats::tests::server_noting(logins.clone());
         let d = &mut h.state_mut().wb.open.as_mut().unwrap().draft;
