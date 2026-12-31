@@ -53,13 +53,13 @@ fn cookies_from_a_login_are_sent_back_and_can_be_deleted(cx: &mut TestAppContext
     paste_url(&view, &format!("http://{addr}/me"), handle, cx);
     let echoed = send(&view, handle, cx);
     assert!(echoed.contains("\r\ncookie: sid=abc\r\n"), "{echoed}");
-    assert!(ws.load_cookies().contains("sid"));
+    assert!(ws.load_cookies().unwrap().contains("sid"));
 
     open_jar(handle, cx);
     assert!(view.read_with(cx, |v, _| v.wb.cookie_manager));
     click_id(("cookie-delete", 0usize), handle, cx);
     assert!(view.read_with(cx, |v, _| v.wb.cookies.rows().is_empty()));
-    assert!(!ws.load_cookies().contains("sid"));
+    assert!(!ws.load_cookies().unwrap().contains("sid"));
     press("escape", handle, cx);
     assert!(
         !view.read_with(cx, |v, _| v.wb.cookie_manager),

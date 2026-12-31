@@ -375,7 +375,13 @@ pub fn url_edited(draft: &mut Request) -> Option<Result<String, String>> {
                 (draft.method, draft.url, draft.params) = (r.method, r.url, r.params);
                 (draft.headers, draft.body, draft.auth) = (r.headers, r.body, r.auth);
                 draft.settings = r.settings;
-                Ok(t("Imported curl command").to_owned())
+                Ok(match crate::uploads::named(draft) {
+                    0 => t("Imported curl command").to_owned(),
+                    files => tf(
+                        "Imported curl command; paths to files on this computer: {}",
+                        &[&files],
+                    ),
+                })
             }
             Err(e) => Err(tf("curl import: {}", &[&e])),
         }),

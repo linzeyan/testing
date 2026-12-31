@@ -79,6 +79,9 @@ pub struct Workbench<I, U> {
     pub repeat_secs: u64,
     /// Outlives client rebuilds; saved to the workspace after responses.
     pub cookies: Arc<Jar>,
+    /// The jar as the workspace has it. None: what it has couldn't be opened, and is taken
+    /// in before anything is saved over it.
+    pub saved_cookies: Option<String>,
     /// `auth::grants()` when OAuth tokens were last saved to the workspace.
     pub saved_grants: u64,
     pub cookie_manager: bool,
@@ -227,7 +230,6 @@ impl<I, U> Workbench<I, U> {
         let (tx, rx) = mpsc::channel();
         let state = ws.load_state();
         crate::logfile::set_level(state.log_level);
-        crate::auth::import(&ws.load_tokens());
         crate::uploads::import(&ws.load_uploads());
         let mut wb = Self {
             edition,
@@ -245,7 +247,8 @@ impl<I, U> Workbench<I, U> {
             closed: Vec::new(),
             repeat: None,
             repeat_secs: 5,
-            cookies: Arc::new(Jar::from_json(&ws.load_cookies())),
+            cookies: Default::default(),
+            saved_cookies: None,
             saved_grants: crate::auth::grants(),
             cookie_manager: false,
             code: false,
@@ -350,6 +353,7 @@ impl<I, U> Workbench<I, U> {
         }
         // Left pointing at a capture that's gone: apitool was killed while capturing.
         wb.restore_system_proxy();
+        wb.load_kept();
         wb
     }
 }

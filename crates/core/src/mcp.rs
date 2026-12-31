@@ -4,6 +4,7 @@
 //! relays stdio there). Hand-rolled JSON-RPC: the protocol surface used here (initialize,
 //! tools/list, tools/call) is tiny.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -58,7 +59,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub type Window = Box<dyn FnMut(&str, &Value) -> Result<Value, String> + Send>;
 
 pub fn serve(ws: Workspace, input: impl BufRead, mut out: impl Write) -> Result<(), String> {
-    crate::auth::import(&ws.load_tokens());
+    if let Err(e) = crate::auth::load(&ws) {
+        log::warn!("OAuth tokens not loaded: {e}");
+    }
     let mut saved = crate::auth::grants();
     let mut server = Server::new(ws, None)?;
     for line in input.lines() {
@@ -77,7 +80,7 @@ pub fn serve(ws: Workspace, input: impl BufRead, mut out: impl Write) -> Result<
         // stdout is for JSON-RPC only.
         if crate::auth::grants() != saved {
             saved = crate::auth::grants();
-            if let Err(e) = server.ws.save_tokens(&crate::auth::export()) {
+            if let Err(e) = crate::auth::save(&server.ws) {
                 log::warn!("OAuth tokens not kept: {e}");
             }
         }
@@ -165,6 +168,7 @@ impl Server {
             "stream_request" => self.stream_request(args),
             "list_environments" => self.list_environments(),
             "get_environment" => self.get_environment(args),
+            "reveal_secrets" => self.reveal_secrets(args),
             "set_variables" => self.set_variables(args),
             "send_request" => self.send_request(args),
             "run_collection" => self.run_collection(args),
@@ -372,6 +376,8 @@ impl Server {
             "requests": i.requests,
             "environments": i.environments,
             "globals": i.globals,
+            "scripts": i.scripts,
+            "file_paths": i.files,
             "not_carried_over": i.warnings,
         }))
     }
@@ -382,17 +388,20 @@ impl Server {
         let mut all = self.all_vars(&req, &self.vars(env.as_deref())?);
         // Secrets stay out of the model's context, as in get_environment: where one is the
         // value in effect, the snippet keeps its {{name}}.
-        if args["reveal_secrets"].as_bool() != Some(true) {
-            let scopes = env.as_deref().map(Some).into_iter().chain([None]);
-            for scope in scopes {
-                for kv in self.ws.load_env(scope)?.1 {
-                    if all.get(&kv.key) == Some(&kv.value) {
-                        all.insert(kv.key.clone(), format!("{{{{{}}}}}", kv.key));
-                    }
+        let scopes = env.as_deref().map(Some).into_iter().chain([None]);
+        for scope in scopes {
+            for kv in self.ws.load_env(scope)?.1 {
+                if all.get(&kv.key) == Some(&kv.value) {
+                    all.insert(kv.key.clone(), format!("{{{{{}}}}}", kv.key));
                 }
             }
         }
-        let (req, missing) = req.resolved(&all);
+        let (mut req, missing) = req.resolved(&all);
+        // The snippet would show the token Send last fetched.
+        if matches!(req.auth, model::Auth::OAuth2(_)) {
+            let token = "<OAuth 2.0 access token>".into();
+            req.auth = model::Auth::Bearer { token };
+        }
         let target = crate::codegen::pick(&req.method, args["target"].as_str().unwrap_or(""));
         let targets = crate::codegen::targets(&req.method);
         let code = crate::codegen::generate(target, req)?;
@@ -558,6 +567,21 @@ impl Server {
     }
 
     fn get_environment(&self, args: &Value) -> Result<Value, String> {
+        let mut env = self.variables(args)?;
+        for (_, value) in env["secret"].as_object_mut().into_iter().flatten() {
+            *value = MASK.into();
+        }
+        Ok(env)
+    }
+
+    /// A tool of its own, not marked read-only: a client may run those without asking.
+    fn reveal_secrets(&self, args: &Value) -> Result<Value, String> {
+        let env = self.variables(args)?;
+        Ok(json!({ "name": env["name"], "secret": env["secret"] }))
+    }
+
+    /// The variables of the environment `args` names, or the globals'; secrets as they are.
+    fn variables(&self, args: &Value) -> Result<Value, String> {
         let env = if args["globals"].as_bool() == Some(true) {
             None
         } else {
@@ -567,22 +591,15 @@ impl Server {
             )
         };
         let (shared, secret) = self.ws.load_env(env.as_deref())?;
-        let reveal = args["reveal_secrets"].as_bool() == Some(true);
-        let map = |kvs: Vec<model::KeyValue>, mask: bool| -> serde_json::Map<String, Value> {
-            kvs.into_iter()
-                .filter(|kv| kv.enabled)
-                .map(|kv| {
-                    (
-                        kv.key,
-                        Value::String(if mask { MASK.into() } else { kv.value }),
-                    )
-                })
+        let map = |kvs: Vec<model::KeyValue>| -> serde_json::Map<String, Value> {
+            (kvs.into_iter().filter(|kv| kv.enabled))
+                .map(|kv| (kv.key, Value::String(kv.value)))
                 .collect()
         };
         Ok(json!({
             "name": env.unwrap_or_else(|| "globals".into()),
-            "shared": map(shared, false),
-            "secret": map(secret, !reveal),
+            "shared": map(shared),
+            "secret": map(secret),
         }))
     }
 
@@ -798,14 +815,33 @@ impl Server {
 /// A stream event as tools report it, its text cut to `MAX_EVENT_TEXT`.
 pub fn event_json(at: Duration, event: &Event) -> Value {
     let (kind, text) = match event {
-        Event::Open(t) => ("open", t),
-        Event::Info(t) => ("info", t),
-        Event::In(t) => ("in", t),
-        Event::Out(t) => ("out", t),
-        Event::Closed(t) => ("closed", t),
-        Event::Error(t) => ("error", t),
+        Event::Open(t) => ("open", Cow::from(t)),
+        Event::Info(t) => ("info", t.into()),
+        Event::In(t) => ("in", t.into()),
+        Event::Out(t) => ("out", t.into()),
+        Event::Closed(t) => ("closed", t.into()),
+        // It may name the URL, secrets in its query filled in.
+        Event::Error(t) => ("error", crate::logfile::redact(t)),
     };
-    json!({ "ms": at.as_millis() as u64, "kind": kind, "text": cut(text, MAX_EVENT_TEXT) })
+    json!({ "ms": at.as_millis() as u64, "kind": kind, "text": cut(&text, MAX_EVENT_TEXT) })
+}
+
+/// Puts `MASK` for each of `secrets` wherever `shown` has it.
+pub fn mask(shown: &mut Value, secrets: &[String]) {
+    match shown {
+        Value::String(text) => {
+            for secret in secrets
+                .iter()
+                .filter(|s| text.contains(*s))
+                .collect::<Vec<_>>()
+            {
+                *text = text.replace(secret, MASK);
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(|v| mask(v, secrets)),
+        Value::Object(all) => all.values_mut().for_each(|v| mask(v, secrets)),
+        _ => {}
+    }
 }
 
 /// At most `max` bytes of `text`, cut at a character boundary.
@@ -1299,7 +1335,7 @@ fn tools(window: bool) -> Value {
         },
         {
             "name": "generate_code",
-            "description": "A code snippet that makes the request (variables filled in; secrets left as {{name}} unless reveal_secrets). HTTP has cURL, wget, HTTPie, PowerShell, HTTP, Python, JavaScript, Node.js, Go, Java, C#, PHP, Ruby, Rust, Swift and Kotlin; streams have their own clients. The reply lists the request's targets.",
+            "description": "A code snippet that makes the request (variables filled in; secrets left as {{name}}, an OAuth 2.0 token out). HTTP has cURL, wget, HTTPie, PowerShell, HTTP, Python, JavaScript, Node.js, Go, Java, C#, PHP, Ruby, Rust, Swift and Kotlin; streams have their own clients. The reply lists the request's targets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1307,7 +1343,6 @@ fn tools(window: bool) -> Value {
                     "request": request,
                     "target": { "type": "string", "description": "e.g. \"cURL\", \"Python (requests)\"; a language alone (\"Go\") picks its client. Default: the first" },
                     "environment": environment,
-                    "reveal_secrets": { "type": "boolean" },
                 },
             },
             "annotations": read_only,
@@ -1351,16 +1386,26 @@ fn tools(window: bool) -> Value {
         },
         {
             "name": "get_environment",
-            "description": "Read an environment's variables (or the globals). Secret values are masked unless reveal_secrets is true.",
+            "description": "Read an environment's variables (or the globals). Secret values are masked; reveal_secrets has them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "environment": environment,
                     "globals": { "type": "boolean", "description": "Read the globals instead" },
-                    "reveal_secrets": { "type": "boolean" },
                 },
             },
             "annotations": read_only,
+        },
+        {
+            "name": "reveal_secrets",
+            "description": "The values of an environment's secret variables (or the globals'), unmasked. Only when the user asked for the values themselves: requests are sent with them filled in anyway.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "environment": environment,
+                    "globals": { "type": "boolean", "description": "Read the globals instead" },
+                },
+            },
         },
         {
             "name": "set_variables",
@@ -1410,7 +1455,7 @@ fn tools(window: bool) -> Value {
     let in_window = json!([
         {
             "name": "get_window",
-            "description": "What the apitool window shows: its tabs, the open request with any unsaved edits, the active environment, whether a send is under way, the open request's response (status, headers, body, test results, console logs) or its live stream's latest events.",
+            "description": "What the apitool window shows: its tabs, the open request with any unsaved edits, the active environment, whether a send is under way, the open request's response (status, headers, body, test results, console logs) or its live stream's latest events; secret values masked.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
         },
@@ -1740,7 +1785,7 @@ mod tests {
                 call(
                     4,
                     "generate_code",
-                    json!({ "path": "Shop/list", "environment": "dev", "reveal_secrets": true }),
+                    json!({ "path": "Shop/list", "environment": "dev" }),
                 ),
                 call(
                     5,
@@ -1787,9 +1832,7 @@ mod tests {
             snippet.contains("Bearer {{token}}") && !snippet.contains("s3cret"),
             "{snippet}"
         );
-        let revealed = text(&replies[4]);
-        assert_eq!(revealed["target"], "cURL");
-        assert!(revealed["code"].as_str().unwrap().contains("Bearer s3cret"));
+        assert_eq!(text(&replies[4])["target"], "cURL", "the first by default");
 
         assert_eq!(text(&replies[5])["path"], "Archive/all items");
         assert_eq!(
@@ -1824,6 +1867,73 @@ mod tests {
         assert_eq!(history[0]["url"], "http://h.test/sent");
         assert_eq!(history[0]["status"], 204);
         assert!(history[0].get("request").is_none(), "only with full");
+    }
+
+    /// A client may run the tools marked read-only without asking its user, so whatever they
+    /// are called with, none gives a secret away: a secret variable's value, or the OAuth
+    /// token kept for a request. The one that does isn't marked.
+    #[test]
+    fn a_tool_marked_read_only_gives_no_secret_away() {
+        let dir = std::env::temp_dir().join(format!("apitool-mcp-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::open(dir.clone()).unwrap();
+        let secret = [model::KeyValue::new("token", "s3cret-env")];
+        ws.save_env(Some("dev"), &[], &secret).unwrap();
+        let secret = [model::KeyValue::new("key", "s3cret-global")];
+        ws.save_env(None, &[], &secret).unwrap();
+        let kept = json!({ "ClientCredentials\nhttp://idp.mcp.test/token\nci\n\n":
+            { "token": "s3cret-oauth", "expires": 4102444800u64, "refresh": null } });
+        ws.save_tokens(&kept.to_string()).unwrap();
+        let mut request = Request {
+            url: "http://h.test/{{token}}?key={{key}}".into(),
+            ..Default::default()
+        };
+        let plain = ws.request_path("users/plain").unwrap();
+        ws.save_request(&plain, &request).unwrap();
+        ws.append_history(&crate::store::HistoryEntry::new(
+            ws.key(&plain),
+            200,
+            1,
+            request.clone(),
+        ))
+        .unwrap();
+        request.auth = model::Auth::OAuth2(model::OAuth2 {
+            token_url: "http://idp.mcp.test/token".into(),
+            client_id: "ci".into(),
+            ..Default::default()
+        });
+        let signed = ws.request_path("users/signed").unwrap();
+        ws.save_request(&signed, &request).unwrap();
+
+        let list = tools(false);
+        let read_only = (list.as_array().unwrap().iter())
+            .filter(|t| t["annotations"]["readOnlyHint"] == true)
+            .map(|t| t["name"].as_str().unwrap());
+        let mut calls = Vec::new();
+        for name in read_only {
+            for (path, globals) in [("users/plain", false), ("users/signed", true)] {
+                let path = if name == "get_folder" { "users" } else { path };
+                let args = json!({ "path": path, "environment": "dev", "globals": globals,
+                    "full": true, "reveal_secrets": true });
+                calls.push(call(calls.len() as u64, name, args));
+            }
+        }
+        for reply in session(ws.clone(), &calls) {
+            let tool = &calls[reply["id"].as_u64().unwrap() as usize]["params"];
+            assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+            assert!(!reply.to_string().contains("s3cret"), "{tool}: {reply}");
+        }
+
+        let asked = session(
+            ws,
+            &[
+                call(0, "reveal_secrets", json!({ "environment": "dev" })),
+                call(1, "reveal_secrets", json!({ "globals": true })),
+            ],
+        );
+        assert_eq!(text(&asked[0])["secret"], json!({ "token": "s3cret-env" }));
+        assert_eq!(text(&asked[1])["secret"], json!({ "key": "s3cret-global" }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Socket.IO request's path and version reach the wire from MCP as from the window:

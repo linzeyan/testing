@@ -116,6 +116,19 @@ fn files(req: &Request) -> Vec<&str> {
     }
 }
 
+/// How many files the body of `req` names, as saved: in rows switched off too.
+pub fn named(req: &Request) -> usize {
+    let is_path = |path: &&str| !path.trim().is_empty();
+    match &req.body {
+        Body::File { path } => Some(path.as_str()).filter(is_path).iter().count(),
+        Body::Multipart { parts } => (parts.iter())
+            .filter_map(|p| p.value.strip_prefix('@'))
+            .filter(is_path)
+            .count(),
+        _ => 0,
+    }
+}
+
 /// `\\server\share`, `\\?\…`, `\\.\pipe\…`: on Windows only asking about one makes a
 /// connection there, with this user's name and password hash.
 pub fn remote(path: &str) -> bool {

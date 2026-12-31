@@ -47,6 +47,10 @@ pub struct Imported {
     pub globals: usize,
     /// What didn't come over as it was.
     pub warnings: Vec<String>,
+    /// Scripts that run with its requests, their folders' included, and the files of this
+    /// computer its requests name: a list of requests shows neither.
+    pub scripts: usize,
+    pub files: usize,
 }
 
 /// `text` is the JSON or YAML. Nothing already there is replaced: a taken folder or
@@ -90,6 +94,17 @@ fn add(
                 let dir = ws.add_tree(&name, &folders, &requests)?;
                 done.folders.push(ws.display_name(&dir));
                 done.requests += requests.len();
+                let of_folders =
+                    (folders.iter()).flat_map(|(_, f)| [&f.scope.pre_request, &f.scope.tests]);
+                let of_requests = requests
+                    .iter()
+                    .flat_map(|(_, r)| [&r.pre_request, &r.tests]);
+                done.scripts += (of_folders.chain(of_requests))
+                    .filter(|script| !script.trim().is_empty())
+                    .count();
+                done.files += (requests.iter())
+                    .map(|(_, r)| crate::uploads::named(r))
+                    .sum::<usize>();
                 for (env, shared, secret) in &environments {
                     done.environments.push(ws.add_env(env, shared, secret)?);
                 }
@@ -121,4 +136,113 @@ fn add(
         }
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Workspace;
+    use crate::workbench::Workbench;
+    use crate::workbench::dialogs::Dialog;
+
+    fn workbench(name: &str) -> Workbench<(), ()> {
+        let dir = std::env::temp_dir().join(format!("apitool-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::open(dir).unwrap();
+        Workbench::new(ws, crate::update::Edition::Egui)
+    }
+
+    /// The collection's script, its folder's and a request's, and one of blank lines only.
+    const POSTMAN: &str = r#"{ "info": { "name": "Shop" },
+        "event": [{ "listen": "prerequest", "script": { "exec": ["pm.sendRequest('http://x')"] } }],
+        "item": [{ "name": "Admin",
+            "event": [{ "listen": "test", "script": { "exec": ["pm.test('a', () => {})"] } }],
+            "item": [{ "name": "add",
+                "event": [{ "listen": "test", "script": { "exec": ["console.log(1)"] } },
+                          { "listen": "prerequest", "script": { "exec": ["", "  "] } }],
+                "request": { "method": "POST", "url": "http://h.test/", "body": { "mode": "formdata",
+                    "formdata": [{ "key": "f", "type": "file", "src": "/etc/hosts" },
+                                 { "key": "off", "type": "file", "src": "/etc/passwd", "disabled": true },
+                                 { "key": "none", "type": "file", "src": "" },
+                                 { "key": "text", "value": "plain" }] } } },
+              { "name": "put", "request": { "method": "PUT", "url": "http://h.test/",
+                    "body": { "mode": "file", "file": { "src": "/etc/group" } } } }] }] }"#;
+
+    /// An import can bring scripts, a folder's too, and paths to files here, and the tree it
+    /// ends up in shows neither.
+    #[test]
+    fn an_import_counts_its_scripts_and_the_files_it_names() {
+        let wb = workbench("import-counts");
+        let insomnia = r#"
+type: collection.insomnia.rest/5.0
+name: Ins
+collection:
+  - name: Users
+    scripts:
+      preRequest: insomnia.environment.set("a", 1)
+    children:
+      - name: add
+        url: http://h.test/
+        method: POST
+        body: { mimeType: application/octet-stream, fileName: /etc/hosts }
+        scripts:
+          afterResponse: insomnia.test("ok", () => {})
+"#;
+        let har = r#"{ "log": { "entries": [{ "request": { "method": "POST",
+            "url": "http://h.test/", "headers": [], "postData": {
+                "mimeType": "multipart/form-data",
+                "params": [{ "name": "f", "fileName": "photo.png" }] } } }] } }"#;
+        let spec = r#"{ "openapi": "3.0.0", "info": { "title": "Pets", "version": "1" },
+            "paths": { "/pets": { "get": {} } } }"#;
+        for (text, scripts, files) in [(POSTMAN, 3, 3), (insomnia, 2, 1), (har, 0, 1), (spec, 0, 0)]
+        {
+            let i = into_workspace(&wb.ws, text).unwrap();
+            assert!(i.requests > 0);
+            assert_eq!((i.scripts, i.files), (scripts, files), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&wb.ws.root);
+    }
+
+    /// The dialog stays to say it, before anything is sent; with nothing to say it closes.
+    #[test]
+    fn the_import_dialog_says_what_came_along() {
+        let mut wb = workbench("import-says");
+        let mut import = |text: &str| {
+            wb.dialog = Some(Dialog::Paste {
+                text: text.into(),
+                note: String::new(),
+            });
+            wb.submit_import(text);
+            match wb.dialog.take() {
+                Some(Dialog::Paste { note, .. }) => Some(note),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            import(POSTMAN).unwrap(),
+            "Imported 2 requests into \"Shop\"\n\
+             Look these over before you send:\n\
+             • Scripts that run when you send: 3\n\
+             • Paths to files on this computer: 3\n\
+             Not carried over as it was:\n\
+             • Admin/add: file part \"none\" has no file"
+        );
+        let plain = r#"{ "info": { "name": "P" }, "item": [
+            { "name": "get", "request": { "url": "http://h.test/" } }] }"#;
+        assert_eq!(import(plain), None);
+
+        let mut draft = crate::model::Request::default();
+        for (args, said) in [
+            (
+                "-F f=@/etc/hosts -F t=x",
+                "Imported curl command; paths to files on this computer: 1",
+            ),
+            ("-d a=b", "Imported curl command"),
+        ] {
+            draft.url = format!("curl http://h.test/ {args}");
+            let status = crate::workbench::editor::url_edited(&mut draft);
+            assert_eq!(status, Some(Ok(said.into())));
+        }
+        let _ = std::fs::remove_dir_all(&wb.ws.root);
+    }
 }

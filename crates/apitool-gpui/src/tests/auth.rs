@@ -263,7 +263,7 @@ fn a_granted_oauth_token_is_saved_to_the_workspace(cx: &mut TestAppContext) {
         cx,
     );
     assert_eq!(send(&view, handle, cx), Some(200));
-    let kept = view.read_with(cx, |v, _| v.wb.ws.load_tokens());
+    let kept = view.read_with(cx, |v, _| v.wb.ws.load_tokens().unwrap());
     assert!(kept.contains("gpui-1"), "{kept}");
 
     assert!(found("auth-token-forget", handle, cx), "the token shows");
@@ -276,7 +276,7 @@ fn a_granted_oauth_token_is_saved_to_the_workspace(cx: &mut TestAppContext) {
     settle(handle, cx);
     click_id("auth-token-forget", handle, cx);
     assert!(!found("auth-token-forget", handle, cx));
-    let kept = view.read_with(cx, |v, _| v.wb.ws.load_tokens());
+    let kept = view.read_with(cx, |v, _| v.wb.ws.load_tokens().unwrap());
     assert!(!kept.contains("gpui-1"), "{kept}");
     // Picked under the secret, for providers that take the client only that way.
     click_id((SharedString::from("auth-client-auth"), 1usize), handle, cx);

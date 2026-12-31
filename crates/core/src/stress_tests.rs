@@ -430,6 +430,21 @@ fn stress_cookies() {
     });
     measure("cookies.rows", load, 10, || jar.rows().len());
     measure("cookies.for_url", load, 50, || jar.for_url(&url(7)).len());
+
+    // As after every response.
+    let load = "200 cookies on 200 hosts";
+    let jar = crate::cookies::Jar::from_json("");
+    (0..200).for_each(|i| {
+        jar.set(&url(i), &format!("c{i}"), &"v".repeat(100))
+            .unwrap()
+    });
+    let root = fresh("cookies");
+    let ws = Workspace::open(root.clone()).unwrap();
+    ws.save_cookies(&jar.to_json().unwrap()).unwrap();
+    measure("cookies.save_200", load, 200, || {
+        ws.save_cookies(&jar.to_json().unwrap()).unwrap()
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

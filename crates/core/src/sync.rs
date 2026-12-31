@@ -147,7 +147,7 @@ impl Kind {
                 }
             }
             Kind::Cookies => {
-                let jar: Vec<Value> = serde_json::from_str(&ws.load_cookies()).unwrap_or_default();
+                let jar: Vec<Value> = serde_json::from_str(&ws.load_cookies()?).unwrap_or_default();
                 for cookie in jar {
                     let raw = cookie["raw_cookie"].as_str().unwrap_or_default();
                     let name = raw.split(['=', ';']).next().unwrap_or_default().trim();
@@ -156,7 +156,7 @@ impl Kind {
                 }
             }
             Kind::Tokens => {
-                out = serde_json::from_str(&ws.load_tokens()).unwrap_or_default();
+                out = serde_json::from_str(&ws.load_tokens()?).unwrap_or_default();
             }
         }
         Ok(out)
@@ -357,6 +357,21 @@ struct Base {
 struct Seen {
     file: String,
     records: Files,
+}
+
+/// The cookies or tokens kept here (`key` in the database) were sealed on another computer
+/// and don't open: the next sync takes in what the repository has, instead of deleting it
+/// there as gone from here.
+pub fn forget_seen(ws: &Workspace, key: &str) -> Result<(), String> {
+    let json = |e: serde_json::Error| e.to_string();
+    let Some(base) = ws.remote_base() else {
+        return Ok(());
+    };
+    let mut base: Base = serde_json::from_str(&base).map_err(json)?;
+    match base.carried.remove(&format!(".apitool/{key}.enc")) {
+        Some(_) => ws.set_remote_base(&serde_json::to_string(&base).map_err(json)?),
+        None => Ok(()),
+    }
 }
 
 /// One kind going along in this sync.
@@ -1446,8 +1461,8 @@ mod tests {
         assert_eq!(sync(&b, &remote, "pass", None), synced(5, 0));
         assert_eq!(secret(&b), [KeyValue::new("token", "s3cret")]);
         assert_eq!(urls(&b), BTreeSet::from(["http://h.test/sent-a".into()]));
-        assert!(b.load_cookies().contains("c00kie"));
-        assert!(b.load_tokens().contains("t0ken-a"));
+        assert!(b.load_cookies().unwrap().contains("c00kie"));
+        assert!(b.load_tokens().unwrap().contains("t0ken-a"));
 
         // Sends on both add up, and clearing the history clears it there too.
         b.append_history(&sent("http://h.test/sent-b")).unwrap();
@@ -1476,7 +1491,26 @@ mod tests {
         assert_eq!(secret(&b), [KeyValue::new("token", "b2")]);
         sync(&b, &remote, "pass", Some(Resolution::UseRemote)).unwrap();
         assert_eq!(secret(&b), [KeyValue::new("token", "a2")]);
-        assert!(b.load_tokens().contains("t0ken-b2"));
+        assert!(b.load_tokens().unwrap().contains("t0ken-b2"));
+
+        // b's database moved to another computer, where what it sealed doesn't open: the
+        // next sync brings the sign-ins back there, and takes them from nobody.
+        if cfg!(any(windows, target_os = "macos")) {
+            b.set_sync_secret("cookies", "of another computer").unwrap();
+            b.set_sync_secret("oauth-tokens", "of another computer")
+                .unwrap();
+            assert_eq!(b.load_cookies(), Ok(String::new()));
+            assert_eq!(b.load_tokens(), Ok(String::new()));
+            let jar = crate::cookies::Jar::default();
+            jar.set(&site, "new", "since").unwrap();
+            b.save_cookies(&jar.to_json().unwrap()).unwrap();
+            for ws in [&b, &a] {
+                sync(ws, &remote, "pass", None).unwrap();
+                let jar = ws.load_cookies().unwrap();
+                assert!(jar.contains("c00kie") && jar.contains("since"), "{jar}");
+                assert!(ws.load_tokens().unwrap().contains("t0ken-b2"));
+            }
+        }
     }
 
     #[test]

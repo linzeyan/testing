@@ -1,10 +1,17 @@
-//! Environment secrets are sealed with the OS before they reach apitool.db, so a copied,
-//! synced or backed-up database doesn't give them away. Windows uses DPAPI (bound to the
-//! signed-in user, nothing to keep); macOS AES-256-GCM with a key in the login keychain.
-//! Elsewhere they stay plain: there is no OS store to lean on without a D-Bus stack.
+//! Environment secrets, cookies and OAuth tokens are sealed with the OS before they reach
+//! apitool.db, so a copied, synced or backed-up database doesn't give them away. Windows
+//! uses DPAPI (bound to the signed-in user, nothing to keep); macOS AES-256-GCM with a key
+//! in the login keychain. Elsewhere they stay plain: there is no OS store to lean on
+//! without a D-Bus stack.
 //! What can't be unsealed is an error, never an empty list that a save would then write.
 
 pub const PREFIX: &str = "sealed:";
+
+#[cfg(test)]
+thread_local! {
+    /// The OS seals and opens nothing on this thread, as with a locked keychain.
+    pub static REFUSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// `plain` as stored: sealed where the OS can, else as it is.
 pub fn seal(plain: &str) -> Result<String, String> {
@@ -14,6 +21,8 @@ pub fn seal(plain: &str) -> Result<String, String> {
 /// As `seal`; only `open_own` opens it, with the same `purpose`.
 pub fn seal_for(purpose: &str, plain: &str) -> Result<String, String> {
     use base64::Engine as _;
+    #[cfg(test)]
+    refused()?;
     match os::seal(plain.as_bytes(), purpose.as_bytes())? {
         Some(blob) => Ok(format!(
             "{PREFIX}{}",
@@ -43,10 +52,20 @@ pub fn open_own(purpose: &str, stored: &str) -> Result<String, String> {
 
 fn unsealed(b64: &str, purpose: &str) -> Result<String, String> {
     use base64::Engine as _;
+    #[cfg(test)]
+    refused()?;
     let blob =
         (base64::engine::general_purpose::STANDARD.decode(b64)).map_err(|e| e.to_string())?;
     let plain = os::open(&blob, purpose.as_bytes())?;
     String::from_utf8(plain).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+fn refused() -> Result<(), String> {
+    match REFUSES.get() {
+        true => Err("keychain: refused".into()),
+        false => Ok(()),
+    }
 }
 
 #[cfg(windows)]

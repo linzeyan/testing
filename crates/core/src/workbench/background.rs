@@ -687,8 +687,15 @@ impl<I, U> Workbench<I, U> {
                                 self.refresh_from_disk();
                                 // The clients hold the jar and `auth` the tokens: both take
                                 // in what the sync merged into the workspace.
-                                self.cookies.reload(&self.ws.load_cookies());
-                                crate::auth::replace(&self.ws.load_tokens());
+                                let kept = self.ws.load_cookies();
+                                match kept.and_then(|c| Ok((c, self.ws.load_tokens()?))) {
+                                    Ok((cookies, tokens)) => {
+                                        self.cookies.reload(&cookies);
+                                        self.saved_cookies = Some(cookies);
+                                        crate::auth::replace(&tokens);
+                                    }
+                                    Err(e) => self.fail(tf("Sync: {}", &[&e])),
+                                }
                             }
                         }
                         Ok(Outcome::Conflicts(paths)) => {
@@ -1234,6 +1241,102 @@ mod tests {
             }
         });
         (url, own.cert.pem(), seen)
+    }
+
+    /// The keychain was locked when the window opened: once it opens, what this session
+    /// signed in to joins the cookies and tokens kept, instead of replacing them.
+    #[test]
+    fn cookies_and_tokens_outlive_a_locked_keychain() {
+        use crate::vault::REFUSES;
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("apitool-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = crate::store::Workspace::open(dir.clone()).unwrap();
+        let sign_in = |jar: &crate::cookies::Jar, host: &str| {
+            let url = format!("http://{host}/").parse().unwrap();
+            jar.set(&url, "sid", host).unwrap();
+        };
+        let earlier = crate::cookies::Jar::default();
+        sign_in(&earlier, "earlier.test");
+        ws.save_cookies(&earlier.to_json().unwrap()).unwrap();
+        let token = r#"{"locked":{"token":"kept-t0ken","expires":4102444800,"refresh":null}}"#;
+        ws.save_tokens(token).unwrap();
+
+        REFUSES.set(true);
+        let mut wb = Workbench::<(), ()>::new(ws, Edition::Egui);
+        assert!(wb.failed.contains("not loaded"), "{}", wb.failed);
+        wb.failed.clear();
+        wb.save_cookies();
+        assert_eq!(
+            wb.failed, "",
+            "nothing to save yet, after a response without cookies"
+        );
+        sign_in(&wb.cookies, "now.test");
+        wb.save_cookies();
+        assert!(wb.failed.contains("refused"), "{}", wb.failed);
+        assert!(crate::auth::save(&wb.ws).is_err());
+
+        REFUSES.set(false);
+        wb.save_cookies();
+        crate::auth::save(&wb.ws).unwrap();
+        let hosts = |json: &str| -> Vec<String> {
+            let rows = crate::cookies::Jar::from_json(json).rows();
+            rows.into_iter().map(|r| r.domain).collect()
+        };
+        let kept = wb.ws.load_cookies().unwrap();
+        assert_eq!(hosts(&kept), ["earlier.test", "now.test"]);
+        assert!(wb.ws.load_tokens().unwrap().contains("kept-t0ken"));
+
+        REFUSES.set(true);
+        wb.failed.clear();
+        wb.save_cookies();
+        assert_eq!(wb.failed, "", "a jar that didn't change isn't sealed again");
+
+        let mut wb = Workbench::<(), ()>::new(wb.ws.clone(), Edition::Egui);
+        REFUSES.set(false);
+        wb.confirmed(super::super::dialogs::Doomed::Cookies);
+        sign_in(&wb.cookies, "after.test");
+        wb.save_cookies();
+        let kept = wb.ws.load_cookies().unwrap();
+        assert_eq!(hosts(&kept), ["after.test"], "Delete all took them too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// get_window is marked read-only: what it shows of a send has no secret in it, though a
+    /// failed one names the URL, a script logs what it likes and a server may echo.
+    #[test]
+    fn get_window_gives_no_secret_away() {
+        let dir = std::env::temp_dir().join(format!("apitool-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = crate::store::Workspace::open(dir.clone()).unwrap();
+        let secrets = [("token", "s3cret"), ("flag", "on"), ("none", "")];
+        let secrets = secrets.map(|(k, v)| crate::model::KeyValue::new(k, v));
+        ws.save_env(Some("dev"), &[], &secrets).unwrap();
+        let mut wb = Workbench::<(), ()>::new(ws, Edition::Egui);
+        let failed = "error sending request for url (http://h.test/bots3cret/?key=s3%63ret)";
+        wb.response = Some(Shown {
+            result: Err(failed.into()),
+            tests: Vec::new(),
+            logs: Vec::new(),
+            past: None,
+        });
+        let error = &wb.window_state()["response"]["error"];
+        let want = "error sending request for url (http://h.test/bot•••/?…)";
+        assert_eq!(error, want);
+
+        let event = crate::mcp::event_json(Duration::ZERO, &Event::Error(failed.into()));
+        let mut shown = serde_json::json!({ "logs": ["got s3cret"], "events": [event],
+            "headers": [["x-echo", "s3cret"]], "status": 200 });
+        crate::mcp::mask(&mut shown, &["s3cret".into()]);
+        assert_eq!(
+            shown,
+            serde_json::json!({ "logs": ["got •••"],
+                "events": [{ "ms": 0, "kind": "error", "text": want }],
+                "headers": [["x-echo", "•••"]], "status": 200 })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// "Skip TLS certificate verification" is for the requests: what replaces apitool's own

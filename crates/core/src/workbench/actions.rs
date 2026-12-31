@@ -16,7 +16,9 @@ use super::switcher::{Go, switch_targets};
 use super::tabs::{FolderTab, ReqTab};
 use super::tasks::{McpHost, Pending};
 use super::text::{human_size, leaf_name};
+use crate::cookies::Jar;
 use crate::i18n::{t, tf};
+use crate::logfile::redact;
 use crate::model::{Example, Inherited, KeyValue, Request, Source};
 use crate::net;
 use crate::runner::{self, Outcome};
@@ -176,11 +178,13 @@ impl<I, U> Workbench<I, U> {
         Ok(())
     }
 
-    /// The window as `get_window` reports it: what the user sees of the open request.
+    /// The window as `get_window` reports it: what the user sees of the open request. That
+    /// tool is marked read-only, so no secret's value is in it: an error names the URL it
+    /// was filled into, a script may log it and a server send it back.
     pub fn window_state(&self) -> serde_json::Value {
         use serde_json::{Value, json};
         let open = self.open.as_ref();
-        let response = match &self.response {
+        let mut response = match &self.response {
             Some(Shown {
                 result: Ok(view),
                 tests,
@@ -199,10 +203,10 @@ impl<I, U> Workbench<I, U> {
                     "logs": logs,
                 })
             }
-            Some(Shown { result: Err(e), .. }) => json!({ "error": e }),
+            Some(Shown { result: Err(e), .. }) => json!({ "error": redact(e) }),
             None => Value::Null,
         };
-        let stream = (self.stream.as_ref())
+        let mut stream = (self.stream.as_ref())
             .filter(|s| open.is_some_and(|o| o.path == s.path))
             .map(|s| {
                 let log = s.log.lock().unwrap();
@@ -212,6 +216,16 @@ impl<I, U> Workbench<I, U> {
                     .collect();
                 json!({ "connected": s.live, "events": events })
             });
+        // Sent from any environment, not only the active one. Shorter ones are in any text.
+        let envs = std::iter::once(None).chain(self.envs.iter().map(|e| Some(e.as_str())));
+        let secrets: Vec<String> = (envs.filter_map(|env| self.ws.load_env(env).ok()))
+            .flat_map(|(_, secret)| secret.into_iter().map(|kv| kv.value))
+            .filter(|value| value.trim().len() >= 4)
+            .collect();
+        crate::mcp::mask(&mut response, &secrets);
+        stream
+            .iter_mut()
+            .for_each(|s| crate::mcp::mask(s, &secrets));
         json!({
             "tabs": self.tabs.iter().map(|t| self.ws.display_name(&t.path)).collect::<Vec<_>>(),
             "open": open.map(|o| self.ws.display_name(&o.path)),
@@ -850,11 +864,43 @@ impl<I, U> Workbench<I, U> {
         self.failed = self.status.clone();
     }
 
+    /// The cookies and OAuth tokens of earlier runs.
+    pub fn load_kept(&mut self) {
+        let cookies = self.ws.load_cookies().map(|json| {
+            self.cookies.reload(&json);
+            self.saved_cookies = Some(json);
+        });
+        if let Err(e) = cookies.and(crate::auth::load(&self.ws)) {
+            let e = tf("Cookies and OAuth tokens not loaded: {}", &[&e]);
+            // The environments' secrets need the same keychain, and matter more.
+            match self.failed.is_empty() {
+                true => self.fail(e),
+                false => log::warn!("{e}"),
+            }
+        }
+    }
+
     pub fn save_cookies(&mut self) {
-        let saved = self.cookies.to_json();
-        if let Err(e) = saved.and_then(|json| self.ws.save_cookies(&json)) {
+        if let Err(e) = self.keep_cookies() {
             self.fail(e);
         }
+    }
+
+    fn keep_cookies(&mut self) -> Result<(), String> {
+        if self.saved_cookies.is_none() {
+            if self.cookies.rows().is_empty() {
+                return Ok(());
+            }
+            let kept = Jar::from_json(&self.ws.load_cookies()?);
+            kept.store_all(&self.cookies);
+            self.cookies.reload(&kept.to_json()?);
+        }
+        let json = self.cookies.to_json()?;
+        if self.saved_cookies.as_ref() != Some(&json) {
+            self.ws.save_cookies(&json)?;
+            self.saved_cookies = Some(json);
+        }
+        Ok(())
     }
 
     /// The cookie manager's Delete: gone from the jar and from the workspace.
@@ -935,7 +981,7 @@ impl<I, U> Workbench<I, U> {
             return;
         }
         self.saved_grants = grants;
-        if let Err(e) = self.ws.save_tokens(&crate::auth::export()) {
+        if let Err(e) = crate::auth::save(&self.ws) {
             self.fail(e);
         }
     }
@@ -1194,36 +1240,25 @@ impl<I, U> Workbench<I, U> {
         }
     }
 
-    /// Closes the dialog when everything came over; else it stays to say what didn't.
+    /// Closes the dialog when everything came over and nothing with it that a look at the
+    /// requests wouldn't show; else it stays to say so.
     pub fn submit_import(&mut self, input: &str) {
         let result = self.import_text(input);
         let Some(Dialog::Paste { text, note }) = &mut self.dialog else {
             return;
         };
         match result {
-            Ok(warnings) if warnings.is_empty() => self.dialog = None,
-            Ok(warnings) => {
-                const SHOWN: usize = 12;
-                let mut lines: Vec<String> = warnings
-                    .iter()
-                    .take(SHOWN)
-                    .map(|w| format!("• {w}"))
-                    .collect();
-                if warnings.len() > SHOWN {
-                    lines.push(tf("… and {} more", &[&(warnings.len() - SHOWN)]));
-                }
+            Ok(said) if said.is_empty() => self.dialog = None,
+            Ok(said) => {
                 text.clear();
-                *note = tf(
-                    "{}. Not carried over as it was:\n{}",
-                    &[&self.status, &lines.join("\n")],
-                );
+                *note = format!("{}\n{}", self.status, said.join("\n"));
             }
             Err(e) => *note = e,
         }
     }
 
     /// `input` is the JSON, or the path to its file or folder (quoted, as Explorer's "Copy
-    /// as path" gives it). What didn't come over as it was comes back to show the user.
+    /// as path" gives it). What to show the user about it comes back, in lines.
     pub fn import_text(&mut self, input: &str) -> Result<Vec<String>, String> {
         let input = input.trim();
         // One line that isn't JSON is a path; YAML is never a single line worth importing.
@@ -1253,7 +1288,25 @@ impl<I, U> Workbench<I, U> {
             self.status += &tf(" and {} globals", &[&i.globals]);
         }
         self.reload();
-        Ok(i.warnings)
+        let mut said = Vec::new();
+        if i.scripts + i.files > 0 {
+            said.push(t("Look these over before you send:").to_owned());
+        }
+        if i.scripts > 0 {
+            said.push(tf("• Scripts that run when you send: {}", &[&i.scripts]));
+        }
+        if i.files > 0 {
+            said.push(tf("• Paths to files on this computer: {}", &[&i.files]));
+        }
+        if !i.warnings.is_empty() {
+            const SHOWN: usize = 12;
+            said.push(t("Not carried over as it was:").to_owned());
+            said.extend(i.warnings.iter().take(SHOWN).map(|w| format!("• {w}")));
+            if i.warnings.len() > SHOWN {
+                said.push(tf("… and {} more", &[&(i.warnings.len() - SHOWN)]));
+            }
+        }
+        Ok(said)
     }
 
     pub fn export(&mut self, dir: &Path, format: Format, to: &Path) {
@@ -1518,6 +1571,8 @@ impl<I, U> Workbench<I, U> {
             },
             Doomed::Cookies => {
                 self.cookies.clear();
+                // Those that couldn't be opened go too.
+                self.saved_cookies = Some(String::new());
                 self.save_cookies();
             }
             Doomed::Ca => match self.new_capture_ca() {

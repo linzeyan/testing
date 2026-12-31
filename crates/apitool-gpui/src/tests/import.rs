@@ -66,7 +66,8 @@ fn a_postman_file_dropped_on_the_dialog_is_imported(cx: &mut TestAppContext) {
     let (ws, _) = workspace("import-drop", "https://example.test/users");
     let file = ws.root.join("shop.postman_collection.json");
     let shop = r#"{ "info": { "name": "Shop" }, "item": [
-        { "name": "list", "request": { "method": "GET", "url": "{{base}}/items" } },
+        { "name": "list", "request": { "method": "GET", "url": "{{base}}/items" },
+          "event": [{ "listen": "test", "script": { "exec": ["pm.response.json()"] } }] },
         { "name": "signed", "request": { "method": "GET", "url": "{{base}}/s",
                                          "auth": { "type": "asap", "asap": [] } } } ] }"#;
     std::fs::write(&file, shop).unwrap();
@@ -77,6 +78,7 @@ fn a_postman_file_dropped_on_the_dialog_is_imported(cx: &mut TestAppContext) {
     assert_eq!(ws.load_requests_in(&shop, None).unwrap().len(), 2);
     let said = note(&view, cx).expect("the dialog stays to say what didn't come over");
     assert!(said.contains("signed: asap auth"), "{said}");
+    assert!(said.contains("Scripts that run when you send: 1"), "{said}");
 
     let env = r#"{ "name": "Prod", "values": [{ "key": "host", "value": "h" }] }"#;
     for _ in 0..2 {

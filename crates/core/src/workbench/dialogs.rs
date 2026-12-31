@@ -99,7 +99,8 @@ pub enum Dialog {
     Sync,
     /// Files changed both in the synced repository and here since the last sync.
     RemoteConflict(Vec<String>),
-    /// Pasted JSON or a file path; `note` says what went wrong or didn't come over.
+    /// Pasted JSON or a file path; `note` says what went wrong, came
+    /// along or didn't come over.
     Paste {
         text: String,
         note: String,

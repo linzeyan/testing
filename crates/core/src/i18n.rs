@@ -799,6 +799,20 @@ const ZH_TW: &[(&str, &str)] = &[
     ),
     ("Import a collection or spec", "匯入集合或規格"),
     ("Imported curl command", "已匯入 curl 指令"),
+    (
+        "Imported curl command; paths to files on this computer: {}",
+        "已匯入 curl 指令；指到這台電腦檔案的路徑：{} 個",
+    ),
+    ("Look these over before you send:", "傳送前請先看過這些："),
+    (
+        "• Scripts that run when you send: {}",
+        "• 傳送時會執行的指令碼：{} 個",
+    ),
+    (
+        "• Paths to files on this computer: {}",
+        "• 指到這台電腦檔案的路徑：{} 個",
+    ),
+    ("Not carried over as it was:", "以下未能照原樣匯入："),
     ("Imported environment \"{}\"", "已匯入環境「{}」"),
     ("Imported {} environments", "已匯入 {} 個環境"),
     ("Imported {} globals", "已匯入 {} 個全域變數"),
@@ -1584,6 +1598,10 @@ const ZH_TW: &[(&str, &str)] = &[
     ),
     ("Variables in scope", "可用的變數"),
     ("Variables not loaded: {}", "變數未載入：{}"),
+    (
+        "Cookies and OAuth tokens not loaded: {}",
+        "Cookie 和 OAuth token 未載入：{}",
+    ),
     ("Verify TLS certificate", "驗證 TLS 憑證"),
     ("Version", "版本"),
     ("Virtual users", "虛擬使用者"),
@@ -1690,10 +1708,6 @@ const ZH_TW: &[(&str, &str)] = &[
     (
         "{} was deleted on disk; Save recreates it",
         "{} 已從磁碟刪除；儲存會重新建立",
-    ),
-    (
-        "{}. Not carried over as it was:\n{}",
-        "{}。以下未能照原樣匯入：\n{}",
     ),
     ("{}/{} tests", "{}/{} 項測試"),
     ("{}: no data rows", "{}：沒有資料列"),

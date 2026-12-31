@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -35,6 +36,11 @@ const DB: &str = "apitool.db";
 /// per-machine files of older workspaces stay out of it.
 const GITIGNORE: &str = "apitool.db\napitool.db-journal\n*.secret.toml\n.state.toml\n.history.jsonl\n.cookies.json\n*.tmp\napitool.log*\n.window.ron\n";
 const SECRET_SUFFIX: &str = ".secret";
+/// Rows of `kv` that are sealed, each under its key as the purpose.
+const COOKIES: &str = "cookies";
+const TOKENS: &str = "oauth-tokens";
+/// The row of `kv` there while the file may still hold what was sealed as plain text.
+const PLAIN_LEFT: &str = "plain-left";
 const HISTORY: &str = ".history.jsonl";
 /// Starts with a dot, so it is never taken for a request.
 const FOLDER: &str = ".folder.toml";
@@ -363,6 +369,8 @@ pub struct Workspace {
     /// What `responses` last listed: a kept response never changes, and its size takes
     /// reading all of it.
     listed: Arc<Mutex<Vec<ResponseMeta>>>,
+    /// The last `load_tokens` failed: what is kept isn't in what a save would write.
+    tokens_unread: Arc<AtomicBool>,
 }
 
 /// `$var/apitool`, or `~/default/apitool` when `var` isn't set (or is relative, which the
@@ -674,6 +682,7 @@ impl Workspace {
                 seen: Default::default(),
                 written: Default::default(),
                 listed: Default::default(),
+                tokens_unread: Default::default(),
             };
             let imported = ws.import(&root, true).and_then(|_| {
                 // In step with what was just read, so the first `sync` doesn't ask.
@@ -692,6 +701,7 @@ impl Workspace {
             seen: Default::default(),
             written: Default::default(),
             listed: Default::default(),
+            tokens_unread: Default::default(),
         };
         ws.ignore()?;
         ws.seal_secrets();
@@ -707,37 +717,51 @@ impl Workspace {
         let db = self.db();
         let pragma = |p: &str| db.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, i64>(0));
         let orphans = "DELETE FROM responses WHERE path NOT IN (SELECT path FROM requests)";
+        let plain_left = "SELECT count(*) FROM kv WHERE key = ?1";
+        let plain_left = || db.query_row(plain_left, [PLAIN_LEFT], |r| r.get(0));
         let tidied = (db.execute(orphans, []))
             .and_then(|_| Ok((pragma("freelist_count")?, pragma("page_count")?)))
             // Rewriting the whole file pays off once a quarter of it is free.
-            .and_then(|(free, all)| match free * 4 > all {
+            .and_then(|(free, all)| match free * 4 > all || plain_left()? {
                 true => db.execute_batch("VACUUM"),
                 false => Ok(()),
-            });
+            })
+            .and_then(|()| db.execute("DELETE FROM kv WHERE key = ?1", [PLAIN_LEFT]));
         if let Err(e) = tidied {
             log::warn!("tidying the workspace: {e}");
         }
     }
 
-    /// Seals secrets stored plain: from before sealing, or from a system without it. A
+    /// Seals what is stored plain: from before sealing, or from a system without it. A
     /// keychain that fails is reported and tried again next time; the workspace opens.
     fn seal_secrets(&self) {
-        let db = self.db();
-        let plain = (db.prepare("SELECT name, secret FROM envs WHERE secret NOT LIKE 'sealed:%'"))
-            .and_then(|mut q| {
+        let secrets = (
+            "SELECT name, secret FROM envs WHERE secret NOT LIKE 'sealed:%'",
+            "UPDATE envs SET secret = ?3 WHERE name = ?1 AND secret = ?2",
+        );
+        let kept = (
+            "SELECT key, value FROM kv WHERE key IN ('cookies', 'oauth-tokens')
+             AND value NOT LIKE 'sealed:%'",
+            "UPDATE kv SET value = ?3 WHERE key = ?1 AND value = ?2",
+        );
+        for ((plain, update), own) in [(secrets, false), (kept, true)] {
+            let db = self.db();
+            let plain = db.prepare(plain).and_then(|mut q| {
                 let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
                 rows.collect::<rusqlite::Result<Vec<(String, String)>>>()
             });
-        for (name, secret) in plain.unwrap_or_default() {
-            match crate::vault::seal(&secret) {
-                Ok(sealed) if sealed != secret => {
-                    let update = "UPDATE envs SET secret = ?2 WHERE name = ?1";
-                    if let Err(e) = db.execute(update, [&name, &sealed]) {
-                        log::warn!("sealing secrets: {e}");
-                    }
+            drop(db);
+            for (name, plain) in plain.unwrap_or_default() {
+                let sealed = match crate::vault::seal_for(if own { &name } else { "" }, &plain) {
+                    Ok(sealed) if sealed == plain => continue,
+                    Ok(sealed) => sealed,
+                    Err(e) => return log::warn!("sealing secrets: {e}"),
+                };
+                let updated = (self.put(PLAIN_LEFT, ""))
+                    .and_then(|()| sql(self.db().execute(update, [&name, &plain, &sealed])));
+                if let Err(e) = updated {
+                    log::warn!("sealing secrets: {e}");
                 }
-                Ok(_) => {}
-                Err(e) => return log::warn!("sealing secrets: {e}"),
             }
         }
     }
@@ -937,6 +961,29 @@ impl Workspace {
         .map(drop)
     }
 
+    /// What `put_sealed` keeps under `key`; empty when there is nothing, or something sealed
+    /// on another computer. An error when the OS can't open anything now: what is there
+    /// mustn't be taken for nothing and saved over.
+    fn get_sealed(&self, key: &str) -> Result<String, String> {
+        let kept = self.get(key).unwrap_or_default();
+        if !kept.starts_with(crate::vault::PREFIX) {
+            return Ok(kept);
+        }
+        crate::vault::seal_for(key, key)?;
+        crate::vault::open_own(key, &kept).or_else(|e| {
+            log::warn!("the {key} kept here can't be used: {e}");
+            crate::sync::forget_seen(self, key)?;
+            Ok(String::new())
+        })
+    }
+
+    fn put_sealed(&self, key: &str, json: &str) -> Result<(), String> {
+        let sealed = crate::vault::seal_for(key, json).map_err(|e| {
+            format!("cookies and OAuth tokens aren't saved unencrypted, and sealing failed: {e}")
+        })?;
+        self.put(key, &sealed)
+    }
+
     /// Oldest first, at most `MAX_HISTORY` (appending trims).
     pub fn load_history(&self) -> Vec<HistoryEntry> {
         let db = self.db();
@@ -1098,12 +1145,12 @@ impl Workspace {
     }
 
     /// The cookie jar as `Jar::to_json` wrote it; empty when there is none yet.
-    pub fn load_cookies(&self) -> String {
-        self.get("cookies").unwrap_or_default()
+    pub fn load_cookies(&self) -> Result<String, String> {
+        self.get_sealed(COOKIES)
     }
 
     pub fn save_cookies(&self, json: &str) -> Result<(), String> {
-        self.put("cookies", json)
+        self.put_sealed(COOKIES, json)
     }
 
     /// The repository's tree at the last sync (`sync::Base`, JSON).
@@ -1148,12 +1195,18 @@ impl Workspace {
     }
 
     /// OAuth tokens as `auth::export` wrote them; empty when there are none yet.
-    pub fn load_tokens(&self) -> String {
-        self.get("oauth-tokens").unwrap_or_default()
+    pub fn load_tokens(&self) -> Result<String, String> {
+        let kept = self.get_sealed(TOKENS);
+        self.tokens_unread.store(kept.is_err(), Ordering::Relaxed);
+        kept
+    }
+
+    pub fn tokens_unread(&self) -> bool {
+        self.tokens_unread.load(Ordering::Relaxed)
     }
 
     pub fn save_tokens(&self, json: &str) -> Result<(), String> {
-        self.put("oauth-tokens", json)
+        self.put_sealed(TOKENS, json)
     }
 
     /// The files that may go to a host, as `uploads::allow` wrote them on this computer.
@@ -3754,6 +3807,76 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Cookies and OAuth tokens sign in as the user. No byte of them is plain in apitool.db,
+    /// nor of what an older version saved there over time, and that stays signed in.
+    #[test]
+    fn cookies_and_tokens_are_sealed_and_leave_no_plain_copy_in_the_file() {
+        let root = fresh("sealed-kept");
+        let ws = Workspace::open(root.clone()).unwrap();
+        let seals = cfg!(any(windows, target_os = "macos"));
+        let plain = |root: &Path| {
+            let file = fs::read(root.join(DB)).unwrap();
+            file.windows(6).any(|w| w == b"CANARY")
+        };
+        let old = |i: usize| format!(r#"["CANARY-{i}-{}"]"#, "x".repeat(i * 997 % 9000));
+        for i in 0..40 {
+            ws.put(COOKIES, &old(i)).unwrap();
+            ws.put(TOKENS, &old(i + 1)).unwrap();
+        }
+        assert!(plain(&root));
+        drop(ws);
+        let ws = Workspace::open(root.clone()).unwrap();
+        assert_eq!(ws.load_cookies().unwrap(), old(39));
+        assert_eq!(ws.load_tokens().unwrap(), old(40));
+        assert_eq!(plain(&root), !seals);
+        assert_eq!(ws.get(PLAIN_LEFT), None, "rebuilt once, not at each start");
+
+        ws.save_cookies("[\"CANARY\"]").unwrap();
+        ws.save_tokens("{\"CANARY\":1}").unwrap();
+        assert_eq!(plain(&root), !seals);
+        assert_eq!(ws.load_cookies().unwrap(), "[\"CANARY\"]");
+        assert_eq!(ws.load_tokens().unwrap(), "{\"CANARY\":1}");
+
+        // Another computer's, or one in the other's place: none, and the next save goes.
+        let foreign = format!("sealed:{}", "Zm9v".repeat(9));
+        for other in [Some(foreign), ws.get(TOKENS).filter(|_| seals)] {
+            ws.put(COOKIES, &other.unwrap_or_default()).unwrap();
+            assert_eq!(ws.load_cookies().unwrap(), "");
+        }
+        ws.save_cookies("[]").unwrap();
+        assert_eq!(ws.load_cookies().unwrap(), "[]");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// While the keychain refuses, what is kept is an error and not nothing, it isn't
+    /// replaced, and what was never sealed stays usable until it can be.
+    #[test]
+    fn a_keychain_that_refuses_costs_no_cookies_or_tokens() {
+        use crate::vault::REFUSES;
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let root = fresh("sealed-refused");
+        let ws = Workspace::open(root.clone()).unwrap();
+        ws.save_cookies("[1]").unwrap();
+        ws.put(TOKENS, "{}").unwrap();
+        drop(ws);
+        REFUSES.set(true);
+        let ws = Workspace::open(root.clone()).unwrap();
+        assert!(ws.load_cookies().is_err());
+        assert_eq!(ws.load_tokens().unwrap(), "{}");
+        for saved in [ws.save_cookies("[2]"), ws.save_tokens("{\"a\":1}")] {
+            assert!(saved.unwrap_err().contains("aren't saved unencrypted"));
+        }
+        drop(ws);
+        REFUSES.set(false);
+        let ws = Workspace::open(root.clone()).unwrap();
+        assert_eq!(ws.load_cookies().unwrap(), "[1]");
+        assert_eq!(ws.load_tokens().unwrap(), "{}");
+        assert!(ws.get(TOKENS).unwrap().starts_with(crate::vault::PREFIX));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Somebody else's database may hold a list of uploads already, and have this computer
     /// seal one for it. Only what was allowed here counts; a list that doesn't open is an
     /// empty one, and the next yes replaces it.
@@ -4150,7 +4273,7 @@ mod tests {
         upgraded.request.name = "list".into();
         assert_eq!(ws.load_history(), [upgraded]);
         assert_eq!(ws.load_history()[0].display(), "api/list");
-        assert_eq!(ws.load_cookies(), "[]");
+        assert_eq!(ws.load_cookies().unwrap(), "[]");
         assert_eq!(ws.load_state().active_env.as_deref(), Some("dev"));
         drop(ws);
 

@@ -12885,7 +12885,8 @@ mod ui_tests {
         h.state_mut().wb.req_tab = ReqTab::Body;
         let file = h.state().wb.ws.root.join("shop.postman_collection.json");
         let shop = r#"{ "info": { "name": "Shop" }, "item": [
-            { "name": "list", "request": { "method": "GET", "url": "{{base}}/items" } },
+            { "name": "list", "request": { "method": "GET", "url": "{{base}}/items" },
+              "event": [{ "listen": "test", "script": { "exec": ["pm.response.json()"] } }] },
             { "name": "signed", "request": { "method": "GET", "url": "{{base}}/s",
                                              "auth": { "type": "asap", "asap": [] } } } ] }"#;
         std::fs::write(&file, shop).unwrap();
@@ -12903,6 +12904,9 @@ mod ui_tests {
             panic!("the dialog stays to say what didn't come over");
         };
         assert!(note.contains("signed: asap auth"), "{note}");
+        assert!(note.contains("Scripts that run when you send: 1"), "{note}");
+        let said = h.query_by_label_contains("Scripts that run when you send: 1");
+        assert!(said.is_some(), "in the dialog, before anything is sent");
         assert_eq!(draft(&h).body, parts);
 
         // A second import of the same environment never replaces the first, which may
@@ -13831,7 +13835,7 @@ mod ui_tests {
             shown.text
         );
         // Survives a restart.
-        let saved = h.state().wb.ws.load_cookies();
+        let saved = h.state().wb.ws.load_cookies().unwrap();
         assert!(saved.contains("sid"), "{saved}");
 
         h.get_by_label("Cookies").click();
@@ -13840,7 +13844,7 @@ mod ui_tests {
         h.get_by_label("Delete").click();
         h.run();
         assert!(h.state().wb.cookies.rows().is_empty());
-        assert!(!h.state().wb.ws.load_cookies().contains("sid"));
+        assert!(!h.state().wb.ws.load_cookies().unwrap().contains("sid"));
 
         // A dialog like the others: Esc closes it.
         h.key_press(Key::Escape);
@@ -14724,7 +14728,7 @@ mod ui_tests {
         wait(&mut h, |app| {
             app.wb.pending.is_empty() && app.wb.response.is_some()
         });
-        let kept = h.state().wb.ws.load_tokens();
+        let kept = h.state().wb.ws.load_tokens().unwrap();
         assert!(kept.contains("gui-1"), "{kept}");
 
         h.state_mut().wb.req_tab = ReqTab::Auth;
@@ -14734,7 +14738,7 @@ mod ui_tests {
         button(&h, "Forget").click();
         h.run();
         assert!(h.query_by_label_contains("Token gui-1").is_none());
-        let kept = h.state().wb.ws.load_tokens();
+        let kept = h.state().wb.ws.load_tokens().unwrap();
         assert!(!kept.contains("gui-1"), "{kept}");
         // Picked under the secret, for providers that take the client only that way.
         h.get_by_label("Basic Auth header").click();

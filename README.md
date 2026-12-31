@@ -468,6 +468,10 @@ empty tree): paste it, give its path or drop the file (or folder).
 | Insomnia v4 JSON / v5 YAML | Folders with their headers, auth and scripts; `{{ _.x }}` as `{{x}}`; the base environment as collection variables and each sub-environment as an environment |
 | HAR from browser devtools | A folder per host, each response kept as the request's example |
 
+The dialog stays open to say how many scripts and how many paths to files on this computer
+came along, before anything is sent, and what didn't come over as it was. With nothing to
+say it closes.
+
 Right-click a folder or collection > "Copy as" or "Export" for every format the other clients
 import:
 
@@ -622,9 +626,11 @@ Exit code: `0` all passed, `1` something failed, `2` could not run.
 
 `apitool-cli mcp` lets an LLM client list, read, write, move, delete, send and run requests,
 edit folders and variables, import collections and specs, generate code, read the history
-and listen to streams (SSE, WebSocket, Socket.IO, MQTT, gRPC) in the workspace. Secret
-values are masked unless asked for, in snippets too. It uploads files, and signs in to NATS
-with a `.creds` file, under the same rule as the command line; `--files <dir>` works here too.
+and listen to streams (SSE, WebSocket, Socket.IO, MQTT, gRPC) in the workspace. The tools
+marked read-only mask secret values and OAuth tokens, in snippets too; `reveal_secrets`,
+which isn't marked so, returns an environment's secret values. It uploads files, and signs in
+to NATS with a `.creds` file, under the same rule as the command line; `--files <dir>` works
+here too.
 
 Settings > MCP gives the setup to copy for Claude Code, Claude Desktop or Cursor:
 
@@ -666,9 +672,11 @@ The workspace keeps everything in one SQLite file, `apitool.db`. The collections
 environments and globals are also written beside it as TOML for git (`collections/`,
 `environments/`, `globals.toml`), kept in step both ways without anything to click.
 
-Secret values, history, cookies and OAuth tokens stay in the database. Secret values are
-sealed by the OS (DPAPI on Windows, a login-keychain key on macOS, plain on Linux), so a
-database copied to another user or machine can't open them. The list of files you allowed to
+Secret values, history, cookies and OAuth tokens stay in the database. Secret values, cookies
+and OAuth tokens are sealed by the OS (DPAPI on Windows, a login-keychain key on macOS, plain
+on Linux), so a database copied to another user or machine can't open them: there you sign in
+again. History and past responses aren't sealed; a past response holds the headers that were
+sent, tokens and cookies included. The list of files you allowed to
 go to a host is sealed too, and only one sealed on this computer counts. Linux seals nothing:
 there, a list in a workspace from somebody else counts as yours. On macOS and Linux no other
 account can read the database, nor the default workspace, log and cache folders; a workspace

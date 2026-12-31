@@ -120,7 +120,9 @@ fn run(args: Vec<String>) -> Result<bool, String> {
     let junit = junit.as_deref().map(absolute).transpose()?;
 
     let ws = store::open_workspace(workspace)?;
-    crate::auth::import(&ws.load_tokens());
+    if let Err(e) = crate::auth::load(&ws) {
+        log::warn!("OAuth tokens not loaded: {e}");
+    }
     crate::uploads::import(&ws.load_uploads());
     let grants = crate::auth::grants();
     if let Some(name) = env.as_ref().filter(|n| !ws.env_names().contains(n)) {
@@ -188,8 +190,10 @@ fn run(args: Vec<String>) -> Result<bool, String> {
         }
     }))?;
     println!("\n{total} requests, {failed} failed; {tests} tests, {tests_failed} failed");
-    if crate::auth::grants() != grants {
-        ws.save_tokens(&crate::auth::export())?;
+    if crate::auth::grants() != grants
+        && let Err(e) = crate::auth::save(&ws)
+    {
+        log::warn!("OAuth tokens not kept: {e}");
     }
     if let Some(path) = junit {
         std::fs::write(&path, runner::junit(&suites))
@@ -414,7 +418,7 @@ mod tests {
         workspace.save_request(&path, &request).unwrap();
         let args = vec!["r".into(), "--workspace".into(), ws.display().to_string()];
         assert_eq!(run(args), Ok(true));
-        let kept = workspace.load_tokens();
+        let kept = workspace.load_tokens().unwrap();
         assert!(kept.contains("kept-1"), "{kept}");
         let _ = std::fs::remove_dir_all(&ws);
     }

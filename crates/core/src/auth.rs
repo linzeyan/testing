@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::http::error_chain;
 use crate::model::{Grant, OAuth2};
+use crate::store::Workspace;
 
 /// Tokens by grant parameters. The workspace keeps them across runs (see `export`).
 static TOKENS: LazyLock<Mutex<HashMap<String, Cached>>> = LazyLock::new(Default::default);
@@ -45,6 +46,21 @@ struct Kept {
 
 fn unix_now() -> u64 {
     (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs())
+}
+
+/// Takes in the tokens `ws` keeps.
+pub fn load(ws: &Workspace) -> Result<(), String> {
+    import(&ws.load_tokens()?);
+    Ok(())
+}
+
+/// In place of those `ws` keeps, but never of some that couldn't be opened when they were
+/// loaded: those are taken in first.
+pub fn save(ws: &Workspace) -> Result<(), String> {
+    if ws.tokens_unread() {
+        load(ws)?;
+    }
+    ws.save_tokens(&export())
 }
 
 /// The tokens worth keeping as JSON, so the next start doesn't sign in again: those still
